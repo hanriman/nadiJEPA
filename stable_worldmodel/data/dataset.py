@@ -1,6 +1,7 @@
 """Dataset classes for episode-based reinforcement learning data."""
 
 import logging
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -34,11 +35,20 @@ class HDF5Dataset:
         keys_to_merge: dict[str, list[str] | str] | None = None,
         cache_dir: str | Path | None = None,
         level1: dict | None = None,
+        variable_length: bool = False,
+        max_level1_frames: int = 32,
+        min_level1_frames: int = 4,
+        clip_start_stride: int = 1,
         **level_kwargs,
     ) -> None:
         self.h5_path = Path(cache_dir or get_cache_dir(), f'{name}.h5')
         self.h5_file: h5py.File | None = None
+        self._h5_pid: int | None = None
         self._cache: dict[str, np.ndarray] = {}
+        self.variable_length = bool(variable_length)
+        self.max_level1_frames = int(max_level1_frames)
+        self.min_level1_frames = int(min_level1_frames)
+        self.clip_start_stride = max(1, int(clip_start_stride))
 
         with h5py.File(self.h5_path, 'r') as f:
             self.lengths, self.offsets = f['ep_len'][:], f['ep_offset'][:]
@@ -52,18 +62,53 @@ class HDF5Dataset:
 
         self._setup_levels(level1, **level_kwargs)
 
-        self.clip_indices = [
-            (ep, start)
-            for ep, length in enumerate(self.lengths)
-            if length >= self.last_level['span']
-            for start in range(length - self.last_level['span'] + 1)
-        ]
+        if self.variable_length:
+            frameskip = int(self.level1['frameskip'])
+            min_span = self.min_level1_frames * frameskip
+            self.last_level['span'] = min_span
+            self.clip_indices = [
+                (ep, start)
+                for ep, length in enumerate(self.lengths)
+                if int(length) >= min_span
+                for start in range(0, int(length) - min_span + 1, self.clip_start_stride)
+            ]
+        else:
+            self.clip_indices = [
+                (ep, start)
+                for ep, length in enumerate(self.lengths)
+                if length >= self.last_level['span']
+                for start in range(
+                    0, length - self.last_level['span'] + 1, self.clip_start_stride
+                )
+            ]
 
         self.transform = None
 
         if keys_to_merge:
             for target, source in keys_to_merge.items():
                 self.merge_col(source, target)
+
+        # Close handle after init/merge_col so forked DataLoader workers never inherit
+        # an open libhdf5 file descriptor.
+        self._close()
+
+    def _close(self) -> None:
+        if self.h5_file is not None:
+            try:
+                self.h5_file.close()
+            except Exception:
+                pass
+            self.h5_file = None
+            self._h5_pid = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state['h5_file'] = None
+        state['_h5_pid'] = None
+        return state
+
+    def __del__(self) -> None:
+        self._close()
 
     def _setup_levels(self, level1: dict | None, **level_kwargs) -> None:
         def _normalize_level(level_cfg: dict | None, level_name: str) -> dict | None:
@@ -168,27 +213,41 @@ class HDF5Dataset:
         return chunk
 
     def _open(self) -> None:
-        if self.h5_file is None:
+        pid = os.getpid()
+        if self.h5_file is None or self._h5_pid != pid:
+            if self.h5_file is not None and self._h5_pid == pid:
+                self._close()
             self.h5_file = h5py.File(
                 self.h5_path, 'r', swmr=True, rdcc_nbytes=256 * 1024 * 1024
             )
+            self._h5_pid = pid
 
     def _load_slice_with_levels(self, ep_dix: int, start: int) -> dict:
+        frameskip = int(self.level1['frameskip'])
+        if self.variable_length:
+            ep_len = int(self.lengths[ep_dix])
+            avail_frames = max(0, (ep_len - int(start)) // frameskip)
+            valid_frames = min(self.max_level1_frames, avail_frames)
+            actual_span = valid_frames * frameskip
+        else:
+            actual_span = int(self.last_level['span'])
+            valid_frames = actual_span // frameskip
+
         # Return the full level-1 sequence covering the largest span; the model
         # derives the higher levels from it.
         level1_steps = self._load_slice(
             ep_idx=ep_dix,
             start=start,
-            end=start + self.last_level['span'],
-            frameskip=self.level1['frameskip'],
+            end=start + actual_span,
+            frameskip=frameskip,
             apply_transform=False,
         )
 
-        assert level1_steps['action'].shape[0] % self.level1['frameskip'] == 0
-        level1_frames = level1_steps['action'].shape[0] // self.level1['frameskip']
+        assert level1_steps['action'].shape[0] % frameskip == 0
+        level1_frames = level1_steps['action'].shape[0] // frameskip
         action_dim = level1_steps['action'].shape[-1]
         level1_steps['action'] = level1_steps['action'].reshape(
-            level1_frames, self.level1['frameskip'], action_dim
+            level1_frames, frameskip, action_dim
         )
 
         if self.transform:
@@ -198,6 +257,17 @@ class HDF5Dataset:
             level1_steps['action'] = level1_steps['action'].reshape(
                 level1_steps['action'].shape[0], -1
             )
+
+        if self.variable_length:
+            pad_len = self.max_level1_frames - level1_frames
+            if pad_len > 0:
+                for col, val in list(level1_steps.items()):
+                    if torch.is_tensor(val) and val.ndim >= 1 and val.size(0) == level1_frames:
+                        pad = val.new_zeros((pad_len, *val.shape[1:]))
+                        level1_steps[col] = torch.cat([val, pad], dim=0)
+            valid_mask = torch.zeros(self.max_level1_frames, dtype=torch.bool)
+            valid_mask[:level1_frames] = True
+            level1_steps['valid_mask'] = valid_mask
 
         return {f'{col}_level1': steps for col, steps in level1_steps.items()}
 
@@ -216,10 +286,21 @@ class HDF5Dataset:
         )
         steps = {}
         for col in self._keys:
-            src = self._cache if col in self._cache else self.h5_file
-            data = src[col][g_start:g_end]
-            if col != 'action':
-                data = data[:: frameskip]
+            if col in self._cache:
+                data = self._cache[col][g_start:g_end]
+                if col != 'action':
+                    data = data[::frameskip]
+            else:
+                dset = self.h5_file[col]
+                if col != 'action' and frameskip > 1:
+                    # Per-frame indexed reads avoid both 5x contiguous over-reads and
+                    # libhdf5's 65-110x slower strided-hyperslab scatter-gather path.
+                    data = np.stack(
+                        [dset[k] for k in range(int(g_start), int(g_end), int(frameskip))],
+                        axis=0,
+                    )
+                else:
+                    data = dset[g_start:g_end]
 
             if data.dtype == np.object_ or data.dtype.kind in ('S', 'U'):
                 val = data[0] if len(data) > 0 else b''

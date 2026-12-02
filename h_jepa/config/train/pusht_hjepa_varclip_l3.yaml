@@ -1,0 +1,31 @@
+# Push-T Arm 1b: Fixed-Stride H-JEPA (L=3) + Variable-Length Clip Loader (T1=32, 0% rejection).
+defaults:
+- pusht_hjepa_l3
+- _self_
+
+output_model_name: pusht_hjepa_varclip_l3
+
+data:
+  dataset:
+    variable_length: true
+    max_level1_frames: 32
+    min_level1_frames: 4
+    clip_start_stride: 1
+
+trainer:
+  precision: auto
+
+level1:
+  predictor:
+    max_seq_len: 32
+    use_rope: false
+
+level2:
+  predictor:
+    max_seq_len: 32
+    use_rope: false
+
+level3:
+  predictor:
+    max_seq_len: 32
+    use_rope: false

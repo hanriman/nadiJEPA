@@ -2,6 +2,33 @@ import torch
 from torch.nn import functional as F
 
 from loss import compute_effective_rank, sadl_supply_loss
+from models.module import build_causal_padding_mask
+
+
+def masked_mse_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Mean squared error averaged strictly over valid (B, T) transition positions."""
+    sq_err = (pred - target).square()
+    # Reduce over all feature dims (dim >= 2)
+    if sq_err.ndim > 2:
+        sq_err = sq_err.mean(dim=tuple(range(2, sq_err.ndim)))
+    w = valid_mask.to(device=sq_err.device, dtype=sq_err.dtype)
+    denom = w.sum()
+    if float(denom.item()) <= 0.0:
+        return pred.sum() * 0.0
+    return (sq_err * w).sum() / denom
+
+
+def _zero_touch_module(module: torch.nn.Module, ref: torch.Tensor) -> torch.Tensor:
+    """Attach zero-weighted touch to all trainable params so DDP(find_unused_parameters=False) stays safe."""
+    acc = ref.sum() * 0.0
+    for p in module.parameters():
+        if p.requires_grad:
+            acc = acc + p.sum() * 0.0
+    return acc
 
 
 def _should_compute_erank(module, stage: str) -> bool:
@@ -107,6 +134,98 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         jepa = self.model.get_level(level)
         emb = output[f"embed_{level}"]
         act_emb = output[f"action_{level}"]
+        valid_mask = output.get(f"valid_mask_{level}", None)
+
+        if valid_mask is not None:
+            # Variable-length masked teacher-forced prediction over full padded sequence
+            vm = valid_mask.to(device=emb.device, dtype=torch.bool)
+            if emb.size(1) >= 2:
+                trans_mask = vm[:, :-1] & vm[:, 1:]
+                attn_mask = build_causal_padding_mask(vm[:, :-1])
+                teacher_pred = jepa.predict(emb[:, :-1], act_emb[:, :-1], attn_mask=attn_mask)
+                pred_emb = teacher_pred
+                tgt_emb = emb[:, 1:]
+            else:
+                trans_mask = vm.new_zeros((emb.size(0), 0))
+                teacher_pred = None
+                pred_emb = emb[:, :0]
+                tgt_emb = emb[:, :0]
+
+            with torch.no_grad():
+                if pred_emb.size(1) > 0 and bool(trans_mask.any().item()):
+                    output[f"mse_loss{level_suffix}"] = masked_mse_loss(pred_emb, tgt_emb, trans_mask)
+                    l1_elem = F.smooth_l1_loss(pred_emb, tgt_emb, reduction="none")
+                    if l1_elem.ndim > 2:
+                        l1_elem = l1_elem.mean(dim=tuple(range(2, l1_elem.ndim)))
+                    w_t = trans_mask.to(dtype=l1_elem.dtype)
+                    output[f"l1_loss{level_suffix}"] = (l1_elem * w_t).sum() / w_t.sum().clamp_min(1.0)
+                else:
+                    output[f"mse_loss{level_suffix}"] = emb.new_tensor(0.0)
+                    output[f"l1_loss{level_suffix}"] = emb.new_tensor(0.0)
+                valid_states = emb[vm]
+                if valid_states.size(0) > 0:
+                    output[f"dim_mean_loss{level_suffix}"] = valid_states.mean()
+                    output[f"dim_std_loss{level_suffix}"] = valid_states.std(unbiased=False)
+                    output[f"dim_min_loss{level_suffix}"] = valid_states.min()
+                    output[f"dim_max_loss{level_suffix}"] = valid_states.max()
+
+            level_loss = None
+            for component, component_cfg in _loss_components(level_cfg.loss).items():
+                component_emb = output[_component_key(component, level)]
+                component_loss = None
+                tgt_component = (
+                    component_emb.detach()
+                    if level_cfg.wm.get("detach_pred_target")
+                    else component_emb
+                )
+
+                if _loss_term_enabled(component_cfg, "pred"):
+                    if teacher_pred is not None and bool(trans_mask.any().item()):
+                        pred_loss = masked_mse_loss(
+                            _pred_component(teacher_pred, output, level, component),
+                            tgt_component[:, 1:],
+                            trans_mask,
+                        )
+                    else:
+                        pred_loss = _zero_touch_module(jepa, component_emb)
+                    output[_component_loss_key("teacher_forcing", component, level_suffix)] = pred_loss
+                    output[_component_loss_key("pred", component, level_suffix)] = pred_loss
+                    component_loss = _loss_term_weight(component_cfg, "pred") * pred_loss
+
+                if _loss_term_enabled(component_cfg, "sigreg"):
+                    sigreg = getattr(self, _sigreg_module_name(component, level))
+                    sigreg_loss = sigreg(component_emb.flatten(2), mask=vm)
+                    output[_component_loss_key("sigreg", component, level_suffix)] = sigreg_loss
+                    weighted_sigreg_loss = _loss_term_weight(component_cfg, "sigreg") * sigreg_loss
+                    component_loss = (
+                        weighted_sigreg_loss
+                        if component_loss is None
+                        else component_loss + weighted_sigreg_loss
+                    )
+
+                if component_loss is None:
+                    continue
+                output[f"{component}_loss{level_suffix}"] = component_loss
+                level_loss = component_loss if level_loss is None else level_loss + component_loss
+
+            if _should_compute_erank(self, stage):
+                output[f"erank{level_suffix}"] = compute_effective_rank(emb, mask=vm, center=False)
+
+            sadl_cfg = level_cfg.get("sadl", None)
+            if sadl_cfg and bool(sadl_cfg.get("enabled", False)):
+                sadl_weight = float(sadl_cfg.get("weight", 0.01))
+                s_loss = sadl_supply_loss(emb, mask=vm)
+                output[f"sadl_loss{level_suffix}"] = s_loss
+                level_loss = (
+                    s_loss * sadl_weight if level_loss is None else level_loss + sadl_weight * s_loss
+                )
+
+            if level_loss is None:
+                continue
+            output[f"loss{level_suffix}"] = level_loss
+            _check_finite_level_loss(self, level_loss, level, stage, cfg)
+            total_loss = level_loss if total_loss is None else total_loss + level_loss
+            continue
 
         nsteps = level_cfg.wm.get("nsteps", None)
         if nsteps is not None:
@@ -334,6 +453,13 @@ def create_world_model(cfg):
             predictor = CausalTransformerPredictor(input_dim=embed_dim, **predictor_cfg)
         else:
             predictor_projector_cfg = predictor_cfg.pop("projector")
+            var_len = bool(cfg.data.dataset.get("variable_length", False)) or bool(
+                cfg.get("dynamic_chunking", False)
+            )
+            if var_len and "max_seq_len" not in predictor_cfg:
+                predictor_cfg["max_seq_len"] = int(
+                    cfg.data.dataset.get("max_level1_frames", 32)
+                )
             predictor = ProjectedPredictor(
                 ARPredictor(
                     num_frames=level_cfg.wm.history_size,
