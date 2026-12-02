@@ -41,6 +41,7 @@ train = [
     "transformers>=4.50.0",
     "stable-pretraining==0.1.7",  # training only; main_hjepa.ResumableManager needs 0.1.7
     "datasets>=4",  # stable-pretraining leaves it unpinned and pip otherwise backtracks to 1.x
+    "huggingface-hub>=0.25.0",
     "lightning>=2.5",
     "torchmetrics",
     "hydra-core",
@@ -49,6 +50,15 @@ train = [
     "decord",
     "scikit-learn",
     "matplotlib",
+]
+
+pusht = [
+    "pygame",
+    "pymunk",
+    "shapely",
+    "opencv-python",
+    "imageio",
+    "huggingface-hub>=0.25.0",
 ]
 
 env = [
@@ -71,6 +81,7 @@ dev = [
   "ipdb",
   "pytest",
   "pytest-cov>=7.0.0",
+  "nbformat",
   "ruff",
   "twine",
   "mkdocs-shadcn",
