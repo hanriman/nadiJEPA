@@ -3,8 +3,8 @@ revision = 5
 requires-python = "==3.11.*"
 resolution-markers = [
     "python_full_version >= '3.11.5' and sys_platform != 'emscripten'",
-    "python_full_version < '3.11.5' and sys_platform != 'emscripten'",
     "python_full_version >= '3.11.5' and sys_platform == 'emscripten'",
+    "python_full_version < '3.11.5' and sys_platform != 'emscripten'",
     "python_full_version < '3.11.5' and sys_platform == 'emscripten'",
 ]
 
@@ -1038,7 +1038,7 @@ env = [
 pusht = [
     { name = "huggingface-hub" },
     { name = "imageio" },
-    { name = "opencv-python" },
+    { name = "opencv-python-headless" },
     { name = "pygame" },
     { name = "pymunk" },
     { name = "shapely" },
@@ -1101,7 +1101,7 @@ requires-dist = [
     { name = "numpy" },
     { name = "ogbench", marker = "extra == 'env'", specifier = "==1.2.1" },
     { name = "opencv-python", marker = "extra == 'env'" },
-    { name = "opencv-python", marker = "extra == 'pusht'" },
+    { name = "opencv-python-headless", marker = "extra == 'pusht'" },
     { name = "pygame", marker = "extra == 'env'" },
     { name = "pygame", marker = "extra == 'pusht'" },
     { name = "pymunk", marker = "extra == 'env'" },

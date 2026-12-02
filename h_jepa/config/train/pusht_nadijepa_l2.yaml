@@ -1,0 +1,67 @@
+# Push-T: NadiJEPA L=2 (Pure-U-Net Temporal H-Net Hierarchical JEPA).
+defaults:
+- pusht_hjepa_l2
+- _self_
+
+output_model_name: pusht_nadijepa_l2
+dynamic_chunking: true
+
+nadijepa:
+  mamba_backend: auto
+  target_ratio: 2.0
+  enc_layers: 2
+  dec_layers: 1
+  d_state: 64
+  d_conv: 4
+  expand: 2
+  headdim: 64
+  ngroups: 1
+  chunk_size: 64
+  dechunk_weight: 1.0
+  ratio_weight: 0.03
+  dur_weight: 0.05
+  hnet_lr: 1.0e-04
+  use_topdown_adaln: true
+  use_chunk_context_residual: true
+
+data:
+  dataset:
+    variable_length: true
+    max_level1_frames: 32
+    min_level1_frames: 4
+    clip_start_stride: 1
+
+trainer:
+  precision: auto
+
+optimizer:
+  type: AdamW
+  lr: 5.0e-05
+  weight_decay: 0.001
+  warmup_ratio: 0.01
+
+planning_eval:
+  config_name: pusht_nadijepa_l2
+
+level1:
+  lr: 5.0e-05
+  predictor:
+    max_seq_len: 32
+    use_rope: false
+
+level2:
+  lr: 1.5e-05
+  hnet_lr: 1.0e-04
+  dc:
+    target_ratio: 2.0
+  action_encoder:
+    type: causal_segment
+    output_dim: 4
+    input_dim: ${level1.wm.embed_dim}
+    d_model: 128
+    nhead: 4
+    ffn_dim: 256
+    queue_size: 4000
+  predictor:
+    max_seq_len: 32
+    use_rope: false

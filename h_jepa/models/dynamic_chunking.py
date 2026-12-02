@@ -506,3 +506,271 @@ def compression_ratio_loss(
             raise ValueError(f"target_ratio N must be > 1.0, got {target_ratio}")
         loss = (N / (N - 1.0)) * ((N - 1.0) * F_l * G_l + (1.0 - F_l) * (1.0 - G_l))
         return loss, F_l.detach()
+
+
+def _zero_init_linear(in_features: int, out_features: int) -> nn.Linear:
+    layer = nn.Linear(int(in_features), int(out_features))
+    nn.init.zeros_(layer.weight)
+    nn.init.zeros_(layer.bias)
+    return layer
+
+
+def causal_ema_smooth(
+    u_tilde: torch.Tensor,
+    p_chk: torch.Tensor,
+) -> torch.Tensor:
+    """Strictly causal EMA smoothing across gathered chunk anchors in float32.
+
+    u_bar_0 = u_tilde_0
+    u_bar_k = p_chk_k * u_tilde_k + (1 - p_chk_k) * u_bar_{k-1}   (k >= 1)
+    """
+    device_type = u_tilde.device.type if u_tilde.device.type in ("cuda", "cpu") else "cpu"
+    orig_dtype = u_tilde.dtype
+    with torch.amp.autocast(device_type=device_type, enabled=False):
+        u_f = u_tilde.float()
+        p_f = p_chk.float().unsqueeze(-1)  # (B, K, 1)
+        K = u_f.size(1)
+        if K == 0:
+            return u_tilde
+        bars = [u_f[:, 0]]
+        cur = u_f[:, 0]
+        for k in range(1, K):
+            pk = p_f[:, k]
+            cur = pk * u_f[:, k] + (1.0 - pk) * cur
+            bars.append(cur)
+        u_bar = torch.stack(bars, dim=1)
+    return u_bar.to(orig_dtype)
+
+
+class ResidualDechunker(nn.Module):
+    """Causal EMA smoother, STE upsampler, and residual Mamba-2 dechunking decoder D_hnet^(l)."""
+
+    def __init__(
+        self,
+        d_model: int,
+        action_dim_prev: int,
+        num_layers: int = 1,
+        d_state: int = 64,
+        d_conv: int = 4,
+        expand: int = 2,
+        headdim: int = 64,
+        ngroups: int = 1,
+        chunk_size: int = 64,
+        mamba_backend: BackendType = "auto",
+    ):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.action_dim_prev = int(action_dim_prev)
+        self.zero_proj_pred = _zero_init_linear(self.d_model, self.d_model)
+        self.action_norm = RMSNorm(self.action_dim_prev)
+        self.in_proj = nn.Linear(self.d_model + self.action_dim_prev, self.d_model)
+        self.mamba = Mamba2Stack(
+            d_model=self.d_model,
+            num_layers=num_layers,
+            d_state=d_state,
+            d_conv=d_conv,
+            expand=expand,
+            headdim=headdim,
+            ngroups=ngroups,
+            chunk_size=chunk_size,
+            backend=mamba_backend,
+        )
+        self.zero_proj_dec = _zero_init_linear(self.d_model, self.d_model)
+
+    def allocate_inference_cache(
+        self, batch_size: int, dtype: torch.dtype | None = None
+    ) -> Mamba2Cache:
+        return self.mamba.allocate_inference_cache(batch_size, dtype=dtype)
+
+    def make_chunk_summary(
+        self,
+        z_chk: torch.Tensor,
+        z_hat: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Strictly causal chunk summary u_tilde_k = sg[z_k] + zero_proj_pred(sg[z_hat_k])."""
+        if z_hat is None or z_hat.size(1) == 0:
+            z_hat_aligned = z_chk[:, :1]
+        else:
+            z_hat_aligned = torch.cat([z_chk[:, :1], z_hat], dim=1)
+        return z_chk.detach() + self.zero_proj_pred(z_hat_aligned.detach())
+
+    def step_ema_anchor(
+        self,
+        u_bar_prev: torch.Tensor | None,
+        z_new: torch.Tensor,
+        z_hat_new: torch.Tensor | None,
+        p_new: torch.Tensor,
+    ) -> torch.Tensor:
+        """Single-step online EMA update when a boundary fires at level l."""
+        z_hat_use = z_new if z_hat_new is None else z_hat_new
+        u_tilde = z_new.detach() + self.zero_proj_pred(z_hat_use.detach())
+        if u_bar_prev is None:
+            return u_tilde
+        orig_dtype = u_tilde.dtype
+        p_f = p_new.float().unsqueeze(-1)
+        u_bar = p_f * u_tilde.float() + (1.0 - p_f) * u_bar_prev.float()
+        return u_bar.to(orig_dtype)
+
+    def step_dechunk(
+        self,
+        u_bar_cur: torch.Tensor,
+        a_prev_t: torch.Tensor,
+        cache: Mamba2Cache,
+    ) -> tuple[torch.Tensor, Mamba2Cache]:
+        """Single-step online dechunking matching parallel forward (STE value == 1.0).
+
+        Note: `a_prev_t` is NOT detached here during test-time candidate planning so gradients
+        can flow cleanly from lower-level dynamics rollouts through AdaLN conditioning if desired,
+        or callers can pass detached executed actions and differentiable candidate actions.
+        """
+        a_in = self.action_norm(a_prev_t)
+        dec_in = self.in_proj(torch.cat([u_bar_cur, a_in], dim=-1))
+        dec_out, next_cache = self.mamba.step(dec_in, cache)
+        c_t = u_bar_cur + self.zero_proj_dec(dec_out)
+        return c_t, next_cache
+
+    def forward(
+        self,
+        z_chk: torch.Tensor,
+        z_hat: torch.Tensor | None,
+        p_chk: torch.Tensor,
+        p_full: torch.Tensor,
+        b_full: torch.Tensor,
+        a_prev_full: torch.Tensor,
+        valid_mask_prev: torch.Tensor | None,
+        y_target_full: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            z_chk: (B, K, d) gathered boundary states
+            z_hat: (B, K-1, d) predicted next boundary states (or empty when K == 1)
+            p_chk: (B, K) boundary probabilities at selected chunks
+            p_full: (B, T_prev) dense router probabilities
+            b_full: (B, T_prev) dense boolean boundaries
+            a_prev_full: (B, T_prev, d_a_prev) shifted lower actions (a_{-1} = 0)
+            valid_mask_prev: Optional boolean mask (B, T_prev)
+            y_target_full: Optional dense slow states Y^(l) (B, T_prev, d) for L_dechunk
+
+        Returns:
+            c_topdown: (B, T_prev, d) slow-to-fast context tensor
+            u_bar: (B, K, d) causally smoothed chunk anchors
+            loss_dechunk: scalar bottleneck MSE loss (0 if y_target_full is None)
+        """
+        B, T_prev = b_full.shape
+        K = z_chk.size(1)
+        vm = (
+            torch.ones(B, T_prev, device=z_chk.device, dtype=torch.bool)
+            if valid_mask_prev is None
+            else valid_mask_prev.to(device=z_chk.device, dtype=torch.bool)
+        )
+
+        # 1. Strictly causal chunk summary & float32 causal EMA smoothing
+        u_tilde = self.make_chunk_summary(z_chk, z_hat)
+        u_bar = causal_ema_smooth(u_tilde, p_chk)
+
+        # 2. Causal upsampling with STE confidence gate (exact zero-NaN form of p^b (1-p)^(1-b))
+        chunk_id = (b_full.long().cumsum(dim=1) - 1).clamp(min=0, max=max(0, K - 1))
+        u_up = u_bar.gather(1, chunk_id.unsqueeze(-1).expand(-1, -1, self.d_model))
+
+        p_f = p_full.float()
+        c_ste = torch.where(b_full.bool(), p_f, 1.0 - p_f)
+        ste_scale = (c_ste + (1.0 - c_ste).detach()).to(dtype=u_up.dtype).unsqueeze(-1)
+        z_tilde = ste_scale * u_up
+        z_tilde = z_tilde * vm.to(dtype=z_tilde.dtype).unsqueeze(-1)
+
+        # 3. Residual causal Mamba-2 extrapolator (no skip from uncompressed z^(l-1))
+        a_norm = self.action_norm(a_prev_full.detach())
+        dec_in = self.in_proj(torch.cat([z_tilde, a_norm], dim=-1))
+        dec_out = self.mamba(dec_in, valid_mask=vm)
+        c_topdown = z_tilde + self.zero_proj_dec(dec_out)
+        c_topdown = c_topdown * vm.to(dtype=c_topdown.dtype).unsqueeze(-1)
+
+        # 4. Bottleneck dechunking loss against detached Y^(l)
+        if y_target_full is not None:
+            sq_err = (c_topdown - y_target_full.detach()).square().mean(dim=-1)  # (B, T_prev)
+            w = vm.to(dtype=sq_err.dtype)
+            denom = w.sum()
+            loss_dechunk = (
+                (sq_err * w).sum() / denom if float(denom.item()) > 0.0 else c_topdown.sum() * 0.0
+            )
+        else:
+            loss_dechunk = c_topdown.sum() * 0.0
+
+        return c_topdown, u_bar, loss_dechunk
+
+
+class DynamicChunkStage(nn.Module):
+    """Complete dynamic chunking + residual dechunking stage for upper level l >= 2."""
+
+    def __init__(
+        self,
+        level: int,
+        d_model: int,
+        d_prev: int,
+        action_dim_prev: int,
+        macro_action_dim: int = 4,
+        target_ratio: float = 2.0,
+        enc_layers: int = 2,
+        dec_layers: int = 1,
+        d_state: int = 64,
+        d_conv: int = 4,
+        expand: int = 2,
+        headdim: int = 64,
+        ngroups: int = 1,
+        chunk_size: int = 64,
+        duration_hidden_dim: int = 128,
+        mamba_backend: BackendType = "auto",
+    ):
+        super().__init__()
+        self.level = int(level)
+        self.d_model = int(d_model)
+        self.d_prev = int(d_prev)
+        self.target_ratio = float(target_ratio)
+
+        self.outer_encoder = OuterMambaEncoder(
+            d_model=d_model,
+            action_dim_prev=action_dim_prev,
+            num_layers=enc_layers,
+            d_state=d_state,
+            d_conv=d_conv,
+            expand=expand,
+            headdim=headdim,
+            ngroups=ngroups,
+            chunk_size=chunk_size,
+            mamba_backend=mamba_backend,
+        )
+        self.router = CosineRouter(d_model=d_model)
+        self.duration_head = ScalarDurationHead(
+            state_dim=d_model, action_dim=macro_action_dim, hidden_dim=duration_hidden_dim
+        )
+        self.dechunker = ResidualDechunker(
+            d_model=d_model,
+            action_dim_prev=action_dim_prev,
+            num_layers=dec_layers,
+            d_state=d_state,
+            d_conv=d_conv,
+            expand=expand,
+            headdim=headdim,
+            ngroups=ngroups,
+            chunk_size=chunk_size,
+            mamba_backend=mamba_backend,
+        )
+        # Strictly zero-initialized residuals (Section 4.2 norm balance & zero-init discipline)
+        self.zero_proj_in = _zero_init_linear(d_model, d_model)
+        self.zero_proj_adaln = _zero_init_linear(d_model, d_prev)
+
+    def hnet_parameters(self):
+        """Parameters belonging to H-Net outer routing/dechunking (stage-specific higher LR)."""
+        for module in (
+            self.outer_encoder,
+            self.router,
+            self.dechunker,
+            self.zero_proj_in,
+            self.zero_proj_adaln,
+        ):
+            yield from module.parameters()
+
+    def wm_parameters(self):
+        """Parameters belonging to upper world-model head (duration head)."""
+        yield from self.duration_head.parameters()
+
