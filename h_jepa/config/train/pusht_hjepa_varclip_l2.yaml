@@ -15,12 +15,18 @@ data:
 trainer:
   precision: auto
 
+optimizer:
+  type: AdamW
+  lr: 5.0e-05
+  weight_decay: 0.001
+  warmup_ratio: 0.01
+
 level1:
   predictor:
     max_seq_len: 32
-    use_rope: false
+    use_rope: true
 
 level2:
   predictor:
     max_seq_len: 32
-    use_rope: false
+    use_rope: true

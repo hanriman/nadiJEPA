@@ -254,7 +254,7 @@ class HJEPA(nn.Module):
 					cond = cond + upper_stage.zero_proj_adaln(c_topdown[:, : K_l - 1])
 
 				attn_mask = build_causal_padding_mask(vm_l[:, :-1])
-				z_hat = jepa.predict(x_pred, cond, attn_mask=attn_mask)
+				z_hat = jepa.predict(x_pred, cond, attn_mask=attn_mask, valid_mask=trans_mask)
 			else:
 				trans_mask = vm_l.new_zeros((B, 0))
 				z_hat = z_l[:, :0]

@@ -24,6 +24,7 @@ import numpy as np
 from scipy.stats import pearsonr, spearmanr
 from sklearn.linear_model import RidgeCV
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -108,18 +109,73 @@ def _ridge_probe(
     X_val: np.ndarray,
     y_val: np.ndarray,
 ) -> dict[str, float]:
-    """Episode-disjoint closed-form RidgeCV returning R^2 and NMSE."""
+    """Episode-disjoint closed-form RidgeCV returning variance-weighted R^2, NMSE, and macro NMSE."""
     if X_train.shape[0] < 4 or X_val.shape[0] < 4:
-        return {"r2": float("nan"), "nmse": float("nan")}
+        return {"r2": float("nan"), "nmse": float("nan"), "macro_nmse": float("nan")}
     alphas = np.logspace(-3, 4, 15)
     reg = RidgeCV(alphas=alphas)
     reg.fit(X_train, y_train)
     pred = reg.predict(X_val)
-    mse = float(np.mean((pred - y_val) ** 2))
-    var = float(np.var(y_val))
-    nmse = mse / max(var, 1e-8)
+    y_v = y_val if y_val.ndim == 2 else y_val[:, None]
+    p_v = pred if pred.ndim == 2 else pred[:, None]
+    col_mse = np.mean((p_v - y_v) ** 2, axis=0)
+    col_var = np.var(y_v, axis=0)
+    # Per-column total variance avoids inflating the denominator with between-column mean offsets
+    total_var = float(np.mean(col_var))
+    mse = float(np.mean(col_mse))
+    nmse = mse / max(total_var, 1e-8)
     r2 = 1.0 - nmse
-    return {"r2": float(r2), "nmse": float(nmse), "alpha": float(reg.alpha_)}
+    macro_nmse = float(np.mean(col_mse / np.maximum(col_var, 1e-8)))
+    return {
+        "r2": float(r2),
+        "nmse": float(nmse),
+        "macro_nmse": float(macro_nmse),
+        "alpha": float(reg.alpha_),
+    }
+
+
+def _compute_l1_topdown_adaln_seq(
+    model: torch.nn.Module,
+    z0_l1: torch.Tensor,
+    a_emb_seq: torch.Tensor,
+) -> torch.Tensor | None:
+    """Roll out NadiJEPA's Level 2->1 residual Mamba-2 dechunker for AdaLN conditioning parity.
+
+    Args:
+        z0_l1: (d1,) starting Level-1 state
+        a_emb_seq: (1, H, d1) Level-1 action embeddings (may require_grad for GD audit)
+    Returns:
+        c_adaln: (1, H, d1) top-down AdaLN offset, or None if not applicable.
+    """
+    if (
+        not getattr(model, "dynamic_chunking", False)
+        or not getattr(model, "use_topdown_adaln", False)
+        or int(getattr(model, "num_levels", 1)) < 2
+    ):
+        return None
+    from nadi_solver import _encode_upper_state
+
+    H = a_emb_seq.size(1)
+    if H <= 0:
+        return None
+    stage2 = model.get_dc_stage(2)
+    device = a_emb_seq.device
+    dtype = a_emb_seq.dtype
+    with torch.no_grad():
+        y0 = _encode_upper_state(model, 2, z0_l1.detach().unsqueeze(0))  # (1, d2)
+        p0 = torch.ones(1, device=device, dtype=torch.float32)
+        u_bar0 = stage2.dechunker.step_ema_anchor(None, y0, y0, p0)
+        dec_cache = stage2.dechunker.allocate_inference_cache(1, dtype=dtype)
+        a_zero = torch.zeros(1, stage2.dechunker.action_dim_prev, device=device, dtype=dtype)
+        c0, dec_cache = stage2.dechunker.step_dechunk(u_bar0, a_zero, dec_cache)
+
+    c_list = [c0.detach()]
+    dec_cache = dec_cache.detach_clone()
+    u_bar_det = u_bar0.detach()
+    for tau in range(1, H):
+        c_tau, dec_cache = stage2.dechunker.step_dechunk(u_bar_det, a_emb_seq[:, tau - 1], dec_cache)
+        c_list.append(c_tau)
+    return stage2.zero_proj_adaln(torch.stack(c_list, dim=1))
 
 
 def _compute_rollout_metrics(
@@ -141,12 +197,15 @@ def _compute_rollout_metrics(
                 continue
             var_accum.append(z_seq.detach().cpu().numpy())
             H = min(max_horizon, T - 1)
+            a_win = a_emb[:H].unsqueeze(0)  # (1, H, d)
+            c_adaln = _compute_l1_topdown_adaln_seq(model, z_seq[0], a_win)
+            cond_seq = a_win if c_adaln is None else (a_win + c_adaln)
             cur = z_seq[:1].unsqueeze(0)  # (1, 1, d)
             for h in range(1, H + 1):
                 ctx = min(cur.size(1), max_ctx)
                 x_in = cur[:, -ctx:]
-                a_in = a_emb[max(0, h - ctx) : h].unsqueeze(0)
-                pred_next = jepa1.predict(x_in, a_in)[:, -1:]  # (1, 1, d)
+                c_in = cond_seq[:, max(0, h - ctx) : h]
+                pred_next = jepa1.predict(x_in, c_in)[:, -1:]  # (1, 1, d)
                 cur = torch.cat([cur, pred_next], dim=1)
                 mse_h = float(F.mse_loss(pred_next[0, 0], z_seq[h]).item())
                 per_h_sq[h].append(mse_h)
@@ -236,50 +295,53 @@ def _gd_landscape_audit(
     def _rollout_cost(z0: torch.Tensor, goal: torch.Tensor, act_seq: torch.Tensor) -> torch.Tensor:
         # act_seq: (1, H, d_raw)
         a_emb = jepa1.action_embed(act_seq)
+        c_adaln = _compute_l1_topdown_adaln_seq(model, z0, a_emb)
+        cond_seq = a_emb if c_adaln is None else (a_emb + c_adaln)
         cur = z0.unsqueeze(0).unsqueeze(0)  # (1, 1, d)
         for t in range(act_seq.size(1)):
             ctx = min(cur.size(1), max_ctx)
-            pred_next = jepa1.predict(cur[:, -ctx:], a_emb[:, max(0, t + 1 - ctx) : t + 1])[:, -1:]
+            pred_next = jepa1.predict(cur[:, -ctx:], cond_seq[:, max(0, t + 1 - ctx) : t + 1])[:, -1:]
             cur = torch.cat([cur, pred_next], dim=1)
         return F.mse_loss(cur[0, -1], goal)
 
     sampled = 0
-    for z_seq, a_seq in zip(ep_z1, ep_a1_raw):
-        if sampled >= max_samples:
-            break
-        if z_seq.size(0) <= horizon:
-            continue
-        z0 = z_seq[0].detach()
-        goal = z_seq[horizon].detach()
-        a_gt = a_seq[:horizon].detach().unsqueeze(0)  # (1, H, d_raw)
+    with torch.enable_grad(), sdpa_kernel(SDPBackend.MATH):
+        for z_seq, a_seq in zip(ep_z1, ep_a1_raw):
+            if sampled >= max_samples:
+                break
+            if z_seq.size(0) <= horizon:
+                continue
+            z0 = z_seq[0].detach()
+            goal = z_seq[horizon].detach()
+            a_gt = a_seq[:horizon].detach().unsqueeze(0)  # (1, H, d_raw)
 
-        with torch.no_grad():
-            c_gt = float(_rollout_cost(z0, goal, a_gt).item())
+            with torch.no_grad():
+                c_gt = float(_rollout_cost(z0, goal, a_gt).item())
 
-        a_opt = torch.zeros_like(a_gt, requires_grad=True)
-        opt = torch.optim.AdamW([a_opt], lr=lr)
-        init_gn = 0.0
-        final_c = c_gt
-        for step in range(gd_steps):
-            opt.zero_grad()
-            c = _rollout_cost(z0, goal, a_opt)
-            c.backward()
-            if step == 0 and a_opt.grad is not None:
-                init_gn = float(a_opt.grad.norm().item())
-            opt.step()
-            final_c = float(c.item())
+            a_opt = torch.zeros_like(a_gt, requires_grad=True)
+            opt = torch.optim.AdamW([a_opt], lr=lr)
+            init_gn = 0.0
+            final_c = c_gt
+            for step in range(gd_steps):
+                opt.zero_grad()
+                c = _rollout_cost(z0, goal, a_opt)
+                c.backward()
+                if step == 0 and a_opt.grad is not None:
+                    init_gn = float(a_opt.grad.norm().item())
+                opt.step()
+                final_c = float(c.item())
 
-        with torch.no_grad():
-            cos = float(
-                F.cosine_similarity(
-                    a_opt.detach().reshape(1, -1), a_gt.reshape(1, -1), eps=1e-8
-                ).item()
-            )
-        cost_gt_list.append(c_gt)
-        gd_final_list.append(final_c)
-        init_grad_norms.append(init_gn)
-        cos_sims.append(cos)
-        sampled += 1
+            with torch.no_grad():
+                cos = float(
+                    F.cosine_similarity(
+                        a_opt.detach().reshape(1, -1), a_gt.reshape(1, -1), eps=1e-8
+                    ).item()
+                )
+            cost_gt_list.append(c_gt)
+            gd_final_list.append(final_c)
+            init_grad_norms.append(init_gn)
+            cos_sims.append(cos)
+            sampled += 1
 
     out: dict[str, Any] = {
         "n_audited": sampled,
@@ -325,38 +387,43 @@ def _nadijepa_boundary_diagnostics(
         T = pix.size(0)
         if T < 4:
             continue
-        T_use = min(T, 32)
-        vm = torch.ones(1, T_use, device=pix.device, dtype=torch.bool)
-        out = model.forward_dynamic_chunking(
-            {
-                "pixels_level1": pix[:T_use].unsqueeze(0),
-                "action_level1": act[:T_use].unsqueeze(0),
-                "valid_mask_level1": vm,
-            }
-        )
-        for lvl in range(2, model.num_levels + 1):
-            per_level_rates[lvl].append(float(out[f"boundary_rate_level{lvl}"].item()))
-            dt = out[f"chunk_dt_{lvl}"][0]
-            tm = out[f"trans_mask_{lvl}"][0]
-            valid_dts = dt[tm].detach().cpu().tolist()
-            per_level_dts[lvl].extend(int(x) for x in valid_dts)
+        # Evaluate full episode in non-overlapping 32-frame windows (respecting max_seq_len=32)
+        win_size = 32
+        for w_start in range(0, T, win_size):
+            w_end = min(T, w_start + win_size)
+            T_use = w_end - w_start
+            if T_use < 4:
+                continue
+            vm = torch.ones(1, T_use, device=pix.device, dtype=torch.bool)
+            out = model.forward_dynamic_chunking(
+                {
+                    "pixels_level1": pix[w_start:w_end].unsqueeze(0),
+                    "action_level1": act[w_start:w_end].unsqueeze(0),
+                    "valid_mask_level1": vm,
+                }
+            )
+            for lvl in range(2, model.num_levels + 1):
+                per_level_rates[lvl].append(float(out[f"boundary_rate_level{lvl}"].item()))
+                dt = out[f"chunk_dt_{lvl}"][0]
+                tm = out[f"trans_mask_{lvl}"][0]
+                valid_dts = dt[tm].detach().cpu().tolist()
+                per_level_dts[lvl].extend(int(x) for x in valid_dts)
 
-        # Contact/block-motion onset alignment on Push-T (state[:, 2:4] is block_xy when dim >= 4)
-        if st.shape[-1] >= 4 and T_use >= 4:
-            block_xy = st[:T_use, 2:4]
-            disp = np.linalg.norm(np.diff(block_xy, axis=0), axis=-1)  # (T_use - 1,)
-            moving = disp > 1e-3
-            b2 = out["router_b_2"][0, 1:T_use].detach().cpu().numpy().astype(bool)
-            # Contact onset / motion transition frames
-            onset = np.zeros_like(moving)
-            onset[0] = moving[0]
-            onset[1:] = moving[1:] != moving[:-1]
-            if onset.any():
-                contact_hits += int(b2[onset].sum())
-                contact_total += int(onset.sum())
-            if (~onset).any():
-                bg_hits += int(b2[~onset].sum())
-                bg_total += int((~onset).sum())
+            # Contact/block-motion onset alignment on Push-T (state[:, 2:4] is block_xy when dim >= 4)
+            if st.shape[-1] >= 4 and T_use >= 4:
+                block_xy = st[w_start:w_end, 2:4]
+                disp = np.linalg.norm(np.diff(block_xy, axis=0), axis=-1)  # (T_use - 1,)
+                moving = disp > 1e-3
+                b2 = out["router_b_2"][0, 1:T_use].detach().cpu().numpy().astype(bool)
+                onset = np.zeros_like(moving)
+                onset[0] = moving[0]
+                onset[1:] = moving[1:] != moving[:-1]
+                if onset.any():
+                    contact_hits += int(b2[onset].sum())
+                    contact_total += int(onset.sum())
+                if (~onset).any():
+                    bg_hits += int(b2[~onset].sum())
+                    bg_total += int((~onset).sum())
 
     levels_summary = {}
     for lvl in range(2, model.num_levels + 1):

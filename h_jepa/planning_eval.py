@@ -47,15 +47,54 @@ def generation_provenance():
     }
 
 
+def _load_yaml_with_defaults(yaml_path: Path, _seen: set[Path] | None = None) -> DictConfig:
+    """Load an eval YAML config, recursively resolving Hydra-style `defaults:` without touching GlobalHydra."""
+    resolved = yaml_path.resolve()
+    seen = set() if _seen is None else set(_seen)
+    if resolved in seen:
+        raise ValueError(f"Circular defaults reference in eval config: {resolved}")
+    seen.add(resolved)
+
+    raw = OmegaConf.load(resolved)
+    defaults = raw.get("defaults", None)
+    if not defaults:
+        return raw
+
+    raw_dict = OmegaConf.to_container(raw, resolve=False)
+    defaults_list = raw_dict.pop("defaults", None) or []
+    self_cfg = OmegaConf.create(raw_dict)
+
+    merged_parts = []
+    seen_self = False
+    for entry in defaults_list:
+        if entry == "_self_":
+            merged_parts.append(self_cfg)
+            seen_self = True
+        elif isinstance(entry, str):
+            base_name = entry if entry.endswith(".yaml") else f"{entry}.yaml"
+            merged_parts.append(_load_yaml_with_defaults(resolved.parent / base_name, seen))
+        elif isinstance(entry, dict):
+            for group, name in entry.items():
+                if name is None:
+                    continue
+                base_name = str(name) if str(name).endswith(".yaml") else f"{name}.yaml"
+                merged_parts.append(
+                    _load_yaml_with_defaults(resolved.parent / str(group) / base_name, seen)
+                )
+    if not seen_self:
+        merged_parts.append(self_cfg)
+    return OmegaConf.merge(*merged_parts)
+
+
 def load_eval_config(config_name: str | None = None, config_path: str | None = None):
     if config_path is not None:
-        return OmegaConf.load(config_path)
+        return _load_yaml_with_defaults(Path(config_path))
 
     if config_name is None:
         raise ValueError("Either config_name or config_path must be provided.")
 
     eval_dir = Path(__file__).parent / "config" / "eval"
-    return OmegaConf.load(eval_dir / f"{config_name}.yaml")
+    return _load_yaml_with_defaults(eval_dir / f"{config_name}.yaml")
 
 
 def _resolve_existing_path(path: str | Path) -> Path:

@@ -266,12 +266,104 @@ def test_cascading_async_wakeup_l3_and_every_step_mode():
     assert rec_l1["highest_replan_level"] == 3
 
     # Arm 5: every_step_replan=True forces all levels to replan on every tick even when b2=0
+    # WITHOUT corrupting chunk boundaries, EMA anchors, or Level 3's Mamba-2 cadence!
+    solver_casc = _build_l3_test_solver(every_step_replan=False)
     solver_all = _build_l3_test_solver(every_step_replan=True)
+    # Match initial RNG states and inputs across both solvers
+    solver_casc.solve(info, steps_taken=0, eval_budget=90)
     solver_all.solve(info, steps_taken=0, eval_budget=90)
+    solver_casc.caches[2].tau_plan = 10
+    solver_casc.caches[3].tau_plan = 10
     solver_all.caches[2].tau_plan = 10
     solver_all.caches[3].tau_plan = 10
+
+    # Sync executed L1 action embedding so step 1 observes identical transition
+    solver_all.last_l1_action_emb = solver_casc.last_l1_action_emb.clone()
+
+    out_casc = solver_casc.solve(
+        info, steps_taken=5, eval_budget=90, forced_router_pulse={2: False, 3: False}
+    )
     out_all = solver_all.solve(
         info, steps_taken=5, eval_budget=90, forced_router_pulse={2: False, 3: False}
     )
+    assert out_casc["highest_replan_level"] == 1
     assert out_all["highest_replan_level"] == 3
     assert solver_all.replan_counts == {1: 2, 2: 2, 3: 2}
+    # Chunk boundary state and L3 Mamba-2 cache MUST remain identical between Arm 5 and Arm 6!
+    assert solver_all.caches[2].elapsed == solver_casc.caches[2].elapsed == 1
+    assert len(solver_all.caches[2].a_exec_buf) == len(solver_casc.caches[2].a_exec_buf) == 1
+    assert torch.allclose(solver_all.caches[2].u_bar_cur, solver_casc.caches[2].u_bar_cur, atol=1e-6)
+    for s_a, s_c in zip(
+        solver_all.caches[3].enc_cache.ssm_states, solver_casc.caches[3].enc_cache.ssm_states
+    ):
+        assert torch.equal(s_a, s_c)
+
+
+def test_soft_arrival_duration_prior_responsive_at_d192():
+    """At d=192, soft-arrival logits must stay well-scaled so Gaussian prior pi(tau) guides arrival."""
+    from nadi_solver import compute_soft_arrival_cost
+
+    torch.manual_seed(12)
+    B, S, H, D = 1, 8, 6, 192
+    z_lifted = torch.randn(B, S, H, D)
+    subgoal = torch.randn(B, D)
+
+    _, w_early = compute_soft_arrival_cost(
+        z_lifted, subgoal, expected_dur=1.5, elapsed=0, sigma_dur=1.5, tau_temp=0.25
+    )
+    _, w_late = compute_soft_arrival_cost(
+        z_lifted, subgoal, expected_dur=5.5, elapsed=0, sigma_dur=1.5, tau_temp=0.25
+    )
+    taus = torch.arange(1, H + 1, dtype=w_early.dtype)
+    mean_tau_early = float((w_early * taus).sum(dim=-1).mean().item())
+    mean_tau_late = float((w_late * taus).sum(dim=-1).mean().item())
+    # Entropy must be non-zero (no collapsed one-hot argmin) and expected arrival must shift cleanly
+    entropy_early = float((-(w_early * w_early.clamp_min(1e-12).log()).sum(dim=-1)).mean().item())
+    assert entropy_early > 0.2, f"Softmax collapsed at d=192: entropy={entropy_early:.4f}"
+    assert mean_tau_late > mean_tau_early + 1.0, (
+        f"Duration prior ineffective: early={mean_tau_early:.2f}, late={mean_tau_late:.2f}"
+    )
+
+
+def test_l3_tau_plan_surprise_and_multi_env_batch_slicing():
+    """Verify L3 last_pred_z_lower + tau_plan updates, receding_horizon guard, and n_envs > batch_size."""
+    solver = _build_l3_test_solver(every_step_replan=False)
+    info = {
+        "pixels": torch.randn(1, 1, 3, 32, 32),
+        "goal": torch.randn(1, 1, 3, 32, 32),
+    }
+    solver.solve(info, steps_taken=0, eval_budget=90)
+    assert solver.caches[2].last_pred_z_lower is not None
+    assert solver.caches[3].last_pred_z_lower is not None
+    assert solver.caches[2].tau_plan >= 1
+    assert solver.caches[3].tau_plan >= 1
+
+    # Multi-env batching: n_envs=2 with GradientSolver batch_size=1 must slice upper_cache cleanly
+    plan_cfg = HierarchicalPlanConfig(
+        receding_horizon=1,
+        levels=(
+            PlanConfig(horizon=4, receding_horizon=1, action_block=5, action_cost_weight=0.2),
+            PlanConfig(horizon=4, receding_horizon=1, action_block=1, action_dim=4, action_cost_weight=0.2),
+            PlanConfig(horizon=4, receding_horizon=1, action_block=1, action_dim=4),
+        ),
+    )
+    action_space_2 = gym.spaces.Box(low=-1.0, high=1.0, shape=(2, 2), dtype=np.float32)
+    solver.configure(action_space=action_space_2, n_envs=2, config=plan_cfg)
+    info2 = {
+        "pixels": torch.randn(2, 1, 3, 32, 32),
+        "goal": torch.randn(2, 1, 3, 32, 32),
+    }
+    out2 = solver.solve(info2, steps_taken=0, eval_budget=90)
+    assert out2["actions"].shape[0] == 2
+
+    # Misconfigured receding_horizon > 1 must fail fast
+    bad_cfg = HierarchicalPlanConfig(
+        receding_horizon=2,
+        levels=(
+            PlanConfig(horizon=4, receding_horizon=2, action_block=5),
+            PlanConfig(horizon=4, receding_horizon=2, action_block=1, action_dim=4),
+            PlanConfig(horizon=4, receding_horizon=2, action_block=1, action_dim=4),
+        ),
+    )
+    with pytest.raises(ValueError, match="receding_horizon=1"):
+        solver.configure(action_space=action_space_2, n_envs=2, config=bad_cfg)

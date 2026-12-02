@@ -81,6 +81,23 @@ def _ddp_sigreg_worker(rank: int, world_size: int, init_file: str, out_file: str
         loss_masked_ddp.backward()
         grad_w_masked_ddp = linear.weight.grad.detach().clone()
         grad_b_masked_ddp = linear.bias.grad.detach().clone()
+        ddp_linear.zero_grad()
+
+        # 4) Masked DDP with DIFFERENT dynamic chunk lengths T across ranks (rank 0: T=3, rank 1: T=6)
+        x_dyn_full = torch.randn(B_total, 6, D)
+        mask_dyn_full = torch.zeros(B_total, 6, dtype=torch.bool)
+        mask_dyn_full[:8, :3] = True
+        mask_dyn_full[8:, :6] = True
+        if rank == 0:
+            x_dyn_rank = x_dyn_full[:8, :3]
+            m_dyn_rank = mask_dyn_full[:8, :3]
+        else:
+            x_dyn_rank = x_dyn_full[8:, :6]
+            m_dyn_rank = mask_dyn_full[8:, :6]
+        out_dyn = ddp_linear(x_dyn_rank)
+        loss_dyn_ddp = sigreg(out_dyn, mask=m_dyn_rank, proj_matrix=A)
+        loss_dyn_ddp.backward()
+        grad_w_dyn_ddp = linear.weight.grad.detach().clone()
 
         if rank == 0:
             torch.save(
@@ -92,8 +109,12 @@ def _ddp_sigreg_worker(rank: int, world_size: int, init_file: str, out_file: str
                     "loss_masked_ddp": float(loss_masked_ddp.item()),
                     "grad_w_masked_ddp": grad_w_masked_ddp,
                     "grad_b_masked_ddp": grad_b_masked_ddp,
+                    "loss_dyn_ddp": float(loss_dyn_ddp.item()),
+                    "grad_w_dyn_ddp": grad_w_dyn_ddp,
                     "x_full": x_full,
                     "mask_full": mask_full,
+                    "x_dyn_full": x_dyn_full,
+                    "mask_dyn_full": mask_dyn_full,
                     "A": A,
                     "state_dict": linear.state_dict(),
                 },
@@ -145,6 +166,16 @@ def test_sigreg_2rank_gloo_ddp_parity(tmp_path: Path):
     )
     assert torch.allclose(
         res["grad_b_masked_ddp"], ref_linear.bias.grad, atol=1e-5, rtol=1e-5
+    )
+
+    # Uneven dynamic-T reference (rank 0 T=3 vs rank 1 T=6)
+    ref_linear.zero_grad()
+    out_dyn_full = ref_linear(res["x_dyn_full"])
+    loss_dyn_ref = sigreg(out_dyn_full, mask=res["mask_dyn_full"], proj_matrix=A)
+    loss_dyn_ref.backward()
+    assert abs(res["loss_dyn_ddp"] - float(loss_dyn_ref.item())) < 1e-5
+    assert torch.allclose(
+        res["grad_w_dyn_ddp"], ref_linear.weight.grad, atol=1e-5, rtol=1e-5
     )
 
 

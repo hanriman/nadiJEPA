@@ -146,13 +146,50 @@ class ProjectedPredictor(nn.Module):
         self.predictor = predictor
         self.projector = projector or nn.Identity()
 
-    def forward(self, emb, act_emb, attn_mask=None):
+    def forward(self, emb, act_emb, attn_mask=None, valid_mask=None):
         if attn_mask is not None:
             preds = self.predictor(emb, act_emb, attn_mask=attn_mask)
         else:
             preds = self.predictor(emb, act_emb)
-        preds = self.projector(rearrange(preds, "b t d -> (b t) d"))
-        return rearrange(preds, "(b t) ... -> b t ...", b=emb.size(0))
+        if valid_mask is None:
+            proj = self.projector(rearrange(preds, "b t d -> (b t) d"))
+            return rearrange(proj, "(b t) ... -> b t ...", b=emb.size(0))
+
+        vm = valid_mask.to(device=preds.device, dtype=torch.bool)
+        if bool(vm.all().item()):
+            proj = self.projector(rearrange(preds, "b t d -> (b t) d"))
+            return rearrange(proj, "(b t) ... -> b t ...", b=emb.size(0))
+
+        B, T = vm.shape
+        valid_preds = preds[vm]
+        n_valid = int(valid_preds.size(0))
+        if n_valid == 0:
+            out_dim = emb.size(-1)
+            dummy = preds.sum() * 0.0
+            for p in self.projector.parameters():
+                if p.requires_grad:
+                    dummy = dummy + p.sum() * 0.0
+            return preds.new_zeros((B, T, out_dim)) + dummy
+
+        if n_valid == 1 and self.training:
+            bn_states = [
+                (m, m.training)
+                for m in self.projector.modules()
+                if isinstance(m, nn.modules.batchnorm._BatchNorm)
+            ]
+            try:
+                for m, _ in bn_states:
+                    m.eval()
+                proj_valid = self.projector(valid_preds)
+            finally:
+                for m, was_tr in bn_states:
+                    m.train(was_tr)
+        else:
+            proj_valid = self.projector(valid_preds)
+
+        full = proj_valid.new_zeros((B, T, *proj_valid.shape[1:]))
+        full[vm] = proj_valid
+        return full
 
 
 class JEPA(nn.Module):
@@ -560,7 +597,17 @@ class JEPA(nn.Module):
                 latent_actions = self.action_encoder(info["action"])
             else:
                 latent_actions = self.action_encoder(info["action"], action_mask)
-            self._update_latent_action_queue(latent_actions)
+            queue_valid_mask = None
+            if valid_mask is not None and latent_actions.ndim == 3:
+                vm = valid_mask.to(device=latent_actions.device, dtype=torch.bool)
+                if vm.size(1) == latent_actions.size(1):
+                    if vm.size(1) >= 2:
+                        queue_valid_mask = F.pad(vm[:, :-1] & vm[:, 1:], (0, 1), value=False)
+                    else:
+                        queue_valid_mask = torch.zeros_like(vm)
+                    if action_mask is not None and action_mask.ndim == 3:
+                        queue_valid_mask = queue_valid_mask & (~action_mask.any(dim=-1))
+            self._update_latent_action_queue(latent_actions, valid_mask=queue_valid_mask)
             action_emb = self.action_embed(latent_actions)
             if valid_mask is not None and action_emb.size(1) == valid_mask.size(1):
                 action_emb = action_emb * valid_mask.to(
@@ -570,12 +617,15 @@ class JEPA(nn.Module):
 
         return info
 
-    def predict(self, emb, act_emb, attn_mask=None):
+    def predict(self, emb, act_emb, attn_mask=None, valid_mask=None):
         """Predict next state embedding
         emb: (B, T, D)
         act_emb: (B, T, A_emb)
         attn_mask: Optional boolean causal+padding mask (B, 1, T, T)
+        valid_mask: Optional boolean mask (B, T) filtering projector BatchNorm1d inputs
         """
+        if valid_mask is not None and isinstance(self.predictor, ProjectedPredictor):
+            return self.predictor(emb, act_emb, attn_mask=attn_mask, valid_mask=valid_mask)
         if attn_mask is not None:
             return self.predictor(emb, act_emb, attn_mask=attn_mask)
         return self.predictor(emb, act_emb)

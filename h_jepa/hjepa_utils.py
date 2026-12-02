@@ -300,7 +300,9 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             if emb.size(1) >= 2:
                 trans_mask = vm[:, :-1] & vm[:, 1:]
                 attn_mask = build_causal_padding_mask(vm[:, :-1])
-                teacher_pred = jepa.predict(emb[:, :-1], act_emb[:, :-1], attn_mask=attn_mask)
+                teacher_pred = jepa.predict(
+                    emb[:, :-1], act_emb[:, :-1], attn_mask=attn_mask, valid_mask=trans_mask
+                )
                 pred_emb = teacher_pred
                 tgt_emb = emb[:, 1:]
             else:

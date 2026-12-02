@@ -27,6 +27,41 @@ import torch.nn.functional as F
 from models.mamba2_wrapper import Mamba2Cache
 
 
+def _encode_upper_state(
+    hjepa: nn.Module,
+    target_level: int,
+    z_lower: torch.Tensor,
+) -> torch.Tensor:
+    """Encode states from level (target_level - 1) to target_level for both ProjectedEncoder & FusionEncoder.
+
+    Args:
+        z_lower: (..., d_{target_level - 1})
+    Returns:
+        y_upper: (..., d_{target_level})
+    """
+    jepa_l = hjepa.get_level(target_level)
+    enc = jepa_l.encoder
+    lead_shape = z_lower.shape[:-1]
+    flat = z_lower.reshape(-1, z_lower.size(-1))
+    if hasattr(enc, "pixel_encoder") and hasattr(enc, "proprio_encoder"):
+        pixel_dims = getattr(hjepa, "pixel_embed_dims", None) or {}
+        if (target_level - 1) in pixel_dims:
+            pixel_dim = int(pixel_dims[target_level - 1])
+        else:
+            # Fallback: infer from pixel_encoder's base encoder input_dim
+            pixel_dim = int(getattr(enc.pixel_encoder.encoder, "input_dim", flat.size(-1) // 2))
+        pix_in = flat[:, :pixel_dim].unsqueeze(1)
+        pro_in = flat[:, pixel_dim:].unsqueeze(1)
+        out = enc.encode_info(
+            {"state_in": pix_in, enc.proprio_key: pro_in},
+            key="state_in",
+            allow_cls_token=True,
+        )["embed"]
+    else:
+        out = enc(flat, allow_cls_token=True)
+    return out.reshape(*lead_shape, -1)
+
+
 def compute_soft_arrival_cost(
     z_lifted: torch.Tensor,
     subgoal: torch.Tensor,
@@ -56,7 +91,7 @@ def compute_soft_arrival_cost(
         cost: (B, S) differentiable scalar cost per candidate sample.
         weights: (B, S, H) normalized arrival probabilities w_tau.
     """
-    B, S, H, _ = z_lifted.shape
+    B, S, H, D = z_lifted.shape
     sg = subgoal.detach()
     if sg.ndim == 2:
         sg = sg.view(B, 1, 1, -1)
@@ -65,9 +100,12 @@ def compute_soft_arrival_cost(
         sg = sg.unsqueeze(2)
 
     d_tau = (z_lifted - sg).square().sum(dim=-1)  # (B, S, H)
+    # Normalize by latent dim D inside softmax logits so d_tau_mean / tau_temp is O(1)
+    # and does not drown out the Gaussian duration prior log_pi (sigma_dur ~ 1.5).
+    d_tau_mean = d_tau / float(max(1, D))
     taus = torch.arange(1, H + 1, device=z_lifted.device, dtype=z_lifted.dtype)
     log_pi = -((taus + float(elapsed) - float(expected_dur)) ** 2) / (2.0 * float(sigma_dur) ** 2)
-    logits = log_pi.view(1, 1, H) - d_tau / max(1e-6, float(tau_temp))
+    logits = log_pi.view(1, 1, H) - d_tau_mean / max(1e-6, float(tau_temp))
     weights = F.softmax(logits, dim=-1)  # (B, S, H)
 
     term = d_tau
@@ -95,12 +133,16 @@ class LevelInferenceCache:
     h_cur: torch.Tensor | None = None
     u_bar_cur: torch.Tensor | None = None
     c_cur: torch.Tensor | None = None
+    z_chunk_start: torch.Tensor | None = None
+    h_chunk_start: torch.Tensor | None = None
     a_exec_buf: list[torch.Tensor] = field(default_factory=list)
+    plan_a_exec_buf: list[torch.Tensor] = field(default_factory=list)
     subgoal: torch.Tensor | None = None
     target_macro_action: torch.Tensor | None = None
     expected_dur: float = 2.0
     tau_plan: int = 2
     elapsed: int = 0
+    plan_elapsed: int = 0
     last_pred_z_lower: torch.Tensor | None = None
     surprise_history: list[float] = field(default_factory=list)
 
@@ -131,10 +173,12 @@ class NadiLevelCostModel(nn.Module):
         self.tau_temp = float(tau_temp)
         self.predictor_calls: int = 0
         self.estimated_flops: float = 0.0
+        self._last_soft_arrival_weights: torch.Tensor | None = None
 
     def reset_compute_counters(self) -> None:
         self.predictor_calls = 0
         self.estimated_flops = 0.0
+        self._last_soft_arrival_weights = None
 
     def get_latent_action_queue(self) -> torch.Tensor | None:
         return self.model.get_latent_action_queue()
@@ -142,13 +186,55 @@ class NadiLevelCostModel(nn.Module):
     def _lift_pointwise_to_level(self, states: torch.Tensor, target_level: int) -> torch.Tensor:
         """Lift states (B, S, H, d) from self.level to target_level pointwise via E^(l)."""
         cur = states
-        B, S, H, _ = cur.shape
         for lvl in range(self.level + 1, target_level + 1):
-            upper_jepa = self.hjepa.get_level(lvl)
-            flat = cur.reshape(B * S * H, -1)
-            encoded = upper_jepa.encoder(flat, allow_cls_token=True)
-            cur = encoded.reshape(B, S, H, -1)
+            cur = _encode_upper_state(self.hjepa, lvl, cur)
         return cur
+
+    def _extract_upper_dec_context(
+        self,
+        info_dict: dict,
+        B: int,
+        S: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, Mamba2Cache] | None:
+        """Extract batch-sliced (u_bar, c0, dec_cache) of shape (B*S, ...) for top-down rollout."""
+        # Preferred path: tensor keys expanded & sliced automatically by GradientSolver
+        if "upper_u_bar" in info_dict and "upper_c_cur" in info_dict:
+            u_raw = info_dict["upper_u_bar"].detach().to(device)
+            c_raw = info_dict["upper_c_cur"].detach().to(device)
+            if u_raw.ndim == 2:
+                u_bar = u_raw.repeat_interleave(S, dim=0)
+                c0 = c_raw.repeat_interleave(S, dim=0)
+            else:
+                u_bar = u_raw.reshape(B * S, -1)
+                c0 = c_raw.reshape(B * S, -1)
+            n_layers = int(info_dict.get("upper_dec_num_layers", 0))
+            conv_states, ssm_states = [], []
+            for i in range(n_layers):
+                cs = info_dict[f"upper_dec_conv_{i}"].detach().to(device)
+                ss = info_dict[f"upper_dec_ssm_{i}"].detach().to(device)
+                if cs.ndim == 3:
+                    cs = cs.repeat_interleave(S, dim=0)
+                    ss = ss.repeat_interleave(S, dim=0)
+                else:
+                    cs = cs.reshape(B * S, *cs.shape[2:])
+                    ss = ss.reshape(B * S, *ss.shape[2:])
+                conv_states.append(cs.clone())
+                ssm_states.append(ss.clone())
+            return u_bar, c0, Mamba2Cache(conv_states=conv_states, ssm_states=ssm_states)
+
+        # Fallback path: direct LevelInferenceCache (used by standalone callers/unit tests)
+        upper_cache: LevelInferenceCache | None = info_dict.get("upper_cache", None)
+        if (
+            upper_cache is None
+            or upper_cache.u_bar_cur is None
+            or upper_cache.c_cur is None
+        ):
+            return None
+        dec_cache = upper_cache.dec_cache.detach_clone().expand_batch(S)
+        u_bar = upper_cache.u_bar_cur.detach().to(device).repeat_interleave(S, dim=0)
+        c0 = upper_cache.c_cur.detach().to(device).repeat_interleave(S, dim=0)
+        return u_bar, c0, dec_cache
 
     def rollout(self, info_dict: dict, action_candidates: torch.Tensor) -> dict:
         """Roll out F^(l) over H steps with live h_0 residual (l>=2) and top-down AdaLN context."""
@@ -185,22 +271,13 @@ class NadiLevelCostModel(nn.Module):
 
         # Top-down causal context rollout via cloned residual Mamba-2 dechunker (exact train-test parity)
         c_topdown_seq = None
-        if (
-            self.level < self.hjepa.num_levels
-            and bool(getattr(self.hjepa, "use_topdown_adaln", False))
-            and info_dict.get("upper_cache", None) is not None
+        if self.level < self.hjepa.num_levels and bool(
+            getattr(self.hjepa, "use_topdown_adaln", False)
         ):
-            upper_cache: LevelInferenceCache = info_dict["upper_cache"]
-            upper_stage = self.hjepa.get_dc_stage(self.level + 1)
-            if upper_cache.u_bar_cur is not None and upper_cache.c_cur is not None:
-                # Clone persistent SSM cache and expand to parallel candidates (B*S)
-                dec_cache = upper_cache.dec_cache.detach_clone().expand_batch(S)
-                u_bar = (
-                    upper_cache.u_bar_cur.detach()
-                    .to(device)
-                    .repeat_interleave(S, dim=0)
-                )  # (BS, d_upper)
-                c0 = upper_cache.c_cur.detach().to(device).repeat_interleave(S, dim=0)
+            upper_ctx = self._extract_upper_dec_context(info_dict, B, S, device)
+            if upper_ctx is not None:
+                u_bar, c0, dec_cache = upper_ctx
+                upper_stage = self.hjepa.get_dc_stage(self.level + 1)
                 c_list = [c0]
                 for tau in range(1, H):
                     c_tau, dec_cache = upper_stage.dechunker.step_dechunk(
@@ -286,6 +363,7 @@ class NadiLevelCostModel(nn.Module):
                 pred_macro_actions=pred_macro,
                 target_macro_action=target_macro,
             )
+            self._last_soft_arrival_weights = weights.detach()
             info_dict["_last_soft_arrival_weights"] = weights.detach()
             return cost
 
@@ -340,8 +418,14 @@ class NadiHierarchicalSolver:
         self.last_l1_pred_next: torch.Tensor | None = None
         self.replan_counts: dict[int, int] = {l: 0 for l in range(1, hjepa.num_levels + 1)}
         self.episode_step_count: int = 0
+        self._skipped_goal_level: int | None = None
 
     def configure(self, *, action_space: gym.Space, n_envs: int, config: Any) -> None:
+        if int(getattr(config, "receding_horizon", 1)) != 1:
+            raise ValueError(
+                "NadiHierarchicalSolver requires receding_horizon=1 so persistent Mamba-2 caches "
+                f"advance in lockstep with every executed Level-1 block; got {config.receding_horizon}."
+            )
         self._n_envs = int(n_envs)
         self._config = config
         self._action_dim = int(np.prod(action_space.shape[1:]))
@@ -361,6 +445,7 @@ class NadiHierarchicalSolver:
         self.last_l1_pred_next = None
         self.replan_counts = {l: 0 for l in range(1, self.hjepa.num_levels + 1)}
         self.episode_step_count = 0
+        self._skipped_goal_level = None
 
     @property
     def n_envs(self) -> int:
@@ -444,8 +529,12 @@ class NadiHierarchicalSolver:
                 h_cur=h0,
                 u_bar_cur=u_bar0,
                 c_cur=c0,
+                z_chunk_start=y0.detach(),
+                h_chunk_start=h0.detach(),
                 a_exec_buf=[],
+                plan_a_exec_buf=[],
                 elapsed=0,
+                plan_elapsed=0,
             )
 
     def step_online_cascade(
@@ -457,10 +546,14 @@ class NadiHierarchicalSolver:
     ) -> int:
         """Execute Section 5.4 bottom-up asynchronous wakeup cascade.
 
+        Note: `every_step_replan` is intentionally NOT OR'd into boundary detection here so
+        Ablation Arm 5 preserves exact router chunk boundaries, EMA anchors, and Level-3
+        Mamba-2 timescale while forcing full top-down replanning in `solve()`.
+
         Returns:
-            highest_replan_level in {1, ..., L}
+            cascade_level in {1, ..., L}
         """
-        highest_replan_level = 1
+        cascade_level = 1
         z_lower = z_new_l1
         a_exec_lower = a_exec_l1_emb
 
@@ -470,13 +563,15 @@ class NadiHierarchicalSolver:
                 stage = self.hjepa.get_dc_stage(level)
                 cache = self.caches[level]
 
-                y_l = jepa_l.encoder(z_lower, allow_cls_token=True)
+                y_l = _encode_upper_state(self.hjepa, level, z_lower)
                 h_t, cache.enc_cache = stage.outer_encoder.step(y_l, a_exec_lower, cache.enc_cache)
                 p_t, b_router, cache.k_prev = stage.router.step(h_t, cache.k_prev)
                 cache.h_cur = h_t
 
                 cache.a_exec_buf.append(a_exec_lower.detach())
+                cache.plan_a_exec_buf.append(a_exec_lower.detach())
                 cache.elapsed += 1
+                cache.plan_elapsed += 1
 
                 if forced_router_pulse is not None and level in forced_router_pulse:
                     router_fired = bool(forced_router_pulse[level])
@@ -490,7 +585,7 @@ class NadiHierarchicalSolver:
                     math.isfinite(self.surprise_kappa)
                     and cache.last_pred_z_lower is not None
                 ):
-                    y_pred = jepa_l.encoder(cache.last_pred_z_lower, allow_cls_token=True)
+                    y_pred = _encode_upper_state(self.hjepa, level, cache.last_pred_z_lower)
                     err = float((y_l - y_pred).norm(p=2, dim=-1).mean().item())
                     if len(cache.surprise_history) >= 3:
                         mu = float(np.mean(cache.surprise_history))
@@ -499,8 +594,8 @@ class NadiHierarchicalSolver:
                             surprise_fired = True
                     cache.surprise_history.append(err)
 
-                triggered = self.every_step_replan or router_fired or sched_fired or surprise_fired
-                if not triggered:
+                boundary_triggered = router_fired or sched_fired or surprise_fired
+                if not boundary_triggered:
                     # Stay inside active chunk: step dechunker cache & stop cascading upward!
                     cache.c_cur, cache.dec_cache = stage.dechunker.step_dechunk(
                         cache.u_bar_cur, a_exec_lower, cache.dec_cache
@@ -508,24 +603,53 @@ class NadiHierarchicalSolver:
                     break
 
                 # Boundary pulse triggered at level l -> wake level l and continue upward
-                highest_replan_level = max(highest_replan_level, level)
+                cascade_level = max(cascade_level, level)
                 a_exec_seq = torch.stack(cache.a_exec_buf, dim=1)  # (B, e, d_{l-1})
                 a_done_raw = jepa_l.action_encoder.forward_prefix(a_exec_seq)[:, -1]  # (B, d_act)
                 a_done_emb = jepa_l.action_embed(a_done_raw)  # (B, d_l)
 
+                # Compute z_hat from the ACTUAL executed macro-action a_done_emb (exact train parity)
+                if cache.z_chunk_start is not None:
+                    x_start = cache.z_chunk_start.unsqueeze(1)
+                    if (
+                        bool(getattr(self.hjepa, "use_chunk_context_residual", False))
+                        and cache.h_chunk_start is not None
+                    ):
+                        x_start = x_start + stage.zero_proj_in(cache.h_chunk_start.unsqueeze(1))
+                    cond_actual = a_done_emb.unsqueeze(1)
+                    if (
+                        level < self.hjepa.num_levels
+                        and bool(getattr(self.hjepa, "use_topdown_adaln", False))
+                        and (level + 1) in self.caches
+                        and self.caches[level + 1].c_cur is not None
+                    ):
+                        upper_st = self.hjepa.get_dc_stage(level + 1)
+                        cond_actual = cond_actual + upper_st.zero_proj_adaln(
+                            self.caches[level + 1].c_cur.unsqueeze(1)
+                        )
+                    z_hat_actual = jepa_l.predict(x_start, cond_actual)[:, 0]
+                else:
+                    z_hat_actual = cache.subgoal
+
+                # If boundary was forced by sched/surprise while router p_t < 0.5, ensure EMA updates
+                p_eff = p_t if router_fired else p_t.clamp_min(0.5)
                 cache.u_bar_cur = stage.dechunker.step_ema_anchor(
-                    cache.u_bar_cur, y_l, cache.subgoal, p_t
+                    cache.u_bar_cur, y_l, z_hat_actual, p_eff
                 )
                 cache.c_cur, cache.dec_cache = stage.dechunker.step_dechunk(
                     cache.u_bar_cur, a_exec_lower, cache.dec_cache
                 )
+                cache.z_chunk_start = y_l.detach()
+                cache.h_chunk_start = h_t.detach()
                 cache.elapsed = 0
+                cache.plan_elapsed = 0
                 cache.a_exec_buf = []
+                cache.plan_a_exec_buf = []
 
                 z_lower = y_l
                 a_exec_lower = a_done_emb
 
-        return highest_replan_level
+        return cascade_level
 
     def __call__(self, *args: Any, **kwargs: Any) -> dict:
         return self.solve(*args, **kwargs)
@@ -548,15 +672,23 @@ class NadiHierarchicalSolver:
             self._init_episode_caches(obs_embeds)
             highest_replan_level = self.hjepa.num_levels
         else:
-            highest_replan_level = self.step_online_cascade(
+            cascade_level = self.step_online_cascade(
                 obs_embeds[1],
                 self.last_l1_action_emb,
                 forced_router_pulse=forced_router_pulse,
             )
+            # Arm 5 (every_step_replan=True) forces full top-down replan without altering chunk state
+            highest_replan_level = (
+                self.hjepa.num_levels if self.every_step_replan else cascade_level
+            )
 
         self.episode_step_count += 1
         t_rem_env = max(1, int(eval_budget) - int(steps_taken))
-        skipped_goal_level: int | None = None
+        skipped_goal_level: int | None = (
+            self._skipped_goal_level
+            if (self._skipped_goal_level is not None and self._skipped_goal_level > highest_replan_level)
+            else None
+        )
 
         # Top-down replanning ONLY from highest_replan_level down to Level 1
         result_l1 = None
@@ -572,7 +704,16 @@ class NadiHierarchicalSolver:
             if level >= 2 and level in self.caches:
                 level_info["h0_live"] = self.caches[level].h_cur
             if level < self.hjepa.num_levels and (level + 1) in self.caches:
-                level_info["upper_cache"] = self.caches[level + 1]
+                uc = self.caches[level + 1]
+                level_info["upper_cache"] = uc
+                # Expose tensor fields so GradientSolver slices & expands cleanly when n_envs > batch_size
+                if uc.u_bar_cur is not None and uc.c_cur is not None:
+                    level_info["upper_u_bar"] = uc.u_bar_cur
+                    level_info["upper_c_cur"] = uc.c_cur
+                    level_info["upper_dec_num_layers"] = len(uc.dec_cache.conv_states)
+                    for i, (cs, ss) in enumerate(zip(uc.dec_cache.conv_states, uc.dec_cache.ssm_states)):
+                        level_info[f"upper_dec_conv_{i}"] = cs
+                        level_info[f"upper_dec_ssm_{i}"] = ss
 
             has_upper_plan = (
                 level < self.hjepa.num_levels
@@ -589,6 +730,7 @@ class NadiHierarchicalSolver:
                         # H-JEPA level-skip rule
                         if level_cfg.horizon_one_goal_cost_space == "upper":
                             skipped_goal_level = skipped_goal_level or level
+                            self._skipped_goal_level = skipped_goal_level
                         if level in self.caches:
                             self.caches[level].subgoal = None
                             self.caches[level].target_macro_action = None
@@ -608,7 +750,7 @@ class NadiHierarchicalSolver:
                 upper_cache = self.caches[level + 1]
                 bar_real_here = self._empirical_real_step_duration(level)
                 t_rem_here = max(2, math.ceil(t_rem_env / bar_real_here))
-                rem_chunk = math.ceil(upper_cache.expected_dur - upper_cache.elapsed) + 2
+                rem_chunk = math.ceil(upper_cache.expected_dur - upper_cache.plan_elapsed) + 2
                 planning_horizon = int(
                     np.clip(rem_chunk, 2, min(self.h_cap, t_rem_here))
                 )
@@ -617,9 +759,9 @@ class NadiHierarchicalSolver:
                 level_info["subgoal_state"] = upper_cache.subgoal
                 level_info["target_macro_action"] = upper_cache.target_macro_action
                 level_info["expected_dur"] = upper_cache.expected_dur
-                level_info["elapsed"] = upper_cache.elapsed
-                if upper_cache.a_exec_buf:
-                    level_info["a_exec_tensor"] = torch.stack(upper_cache.a_exec_buf, dim=1)
+                level_info["elapsed"] = upper_cache.plan_elapsed
+                if upper_cache.plan_a_exec_buf:
+                    level_info["a_exec_tensor"] = torch.stack(upper_cache.plan_a_exec_buf, dim=1)
                 else:
                     level_info["a_exec_tensor"] = None
 
@@ -639,36 +781,66 @@ class NadiHierarchicalSolver:
                 rec["estimated_tflops"] = float(cost_model.estimated_flops / 1e12)
                 rec["highest_replan_level"] = int(highest_replan_level)
 
+            # Update planned arrival step tau_plan at fresh handoff (plan_elapsed == 0) using
+            # the WINNING optimized trajectory (works for all levels < num_levels and any batch_size).
+            pred_z_here = res["predictions"]["predicted_embed_0"].to(obs_embeds[level].device)
+            if (
+                level < self.hjepa.num_levels
+                and (level + 1) in self.caches
+                and level_info.get("use_soft_arrival", False)
+            ):
+                upper_cache = self.caches[level + 1]
+                if pred_z_here.size(1) > 1:
+                    upper_cache.last_pred_z_lower = pred_z_here[:, 1].detach()
+                if upper_cache.plan_elapsed == 0 and pred_z_here.size(1) > 1:
+                    with torch.no_grad():
+                        z_win_lifted = cost_model._lift_pointwise_to_level(
+                            pred_z_here[:, 1:].unsqueeze(1), level + 1
+                        )  # (B, 1, H, d_upper)
+                        _, win_weights = compute_soft_arrival_cost(
+                            z_win_lifted,
+                            upper_cache.subgoal,
+                            expected_dur=upper_cache.expected_dur,
+                            elapsed=0,
+                            sigma_dur=self.sigma_dur,
+                            tau_temp=self.tau_temp,
+                            beta=0.0,
+                        )
+                        best_tau = int(win_weights.mean(dim=(0, 1)).argmax().item()) + 1
+                        upper_cache.tau_plan = max(1, best_tau)
+            elif (
+                level < self.hjepa.num_levels
+                and (level + 1) in self.caches
+                and pred_z_here.size(1) > 1
+            ):
+                self.caches[level + 1].last_pred_z_lower = pred_z_here[:, 1].detach()
+
             # Update upper-level subgoal handoff & predicted lower state
             if level >= 2:
                 stage = self.hjepa.get_dc_stage(level)
                 cache = self.caches[level]
-                # Predicted first event subgoal z_hat_1^(l),* and macro-action a_0^(l),*
-                pred_z = res["predictions"]["predicted_embed_0"].to(obs_embeds[level].device)
                 a_opt = res["actions"].to(obs_embeds[level].device)
-                cache.subgoal = pred_z[:, 1].detach() if pred_z.size(1) > 1 else pred_z[:, 0].detach()
+                cache.subgoal = (
+                    pred_z_here[:, 1].detach() if pred_z_here.size(1) > 1 else pred_z_here[:, 0].detach()
+                )
                 cache.target_macro_action = a_opt[:, 0].detach()
                 with torch.no_grad():
                     dur_pred = stage.duration_head(obs_embeds[level], cache.target_macro_action)
                     cache.expected_dur = float(dur_pred.mean().item())
                 cache.tau_plan = max(1, int(round(cache.expected_dur)))
+                # Reset planning-relative prefix tracking for the fresh subgoal handoff
+                cache.plan_elapsed = 0
+                cache.plan_a_exec_buf = []
                 skipped_goal_level = None
+                self._skipped_goal_level = None
             else:
                 result_l1 = res
-                # Update planned arrival step tau_plan at fresh handoff (e == 0)
-                if 2 in self.caches and self.caches[2].elapsed == 0:
-                    w = level_info.get("_last_soft_arrival_weights")
-                    if torch.is_tensor(w) and w.numel() > 0:
-                        best_tau = int(w.mean(dim=(0, 1)).argmax().item()) + 1
-                        self.caches[2].tau_plan = max(1, best_tau)
-                # Cache predicted next lower state & executed L1 action embedding for next tick
                 device = obs_embeds[1].device
                 a0_l1 = res["actions"][:, 0:1].to(device)
                 with torch.no_grad():
-                    self.last_l1_action_emb = self.hjepa.get_level(1).action_embed(a0_l1)[:, 0].detach()
-                pred_l1 = res["predictions"]["predicted_embed_0"].to(device)
-                if 2 in self.caches and pred_l1.size(1) > 1:
-                    self.caches[2].last_pred_z_lower = pred_l1[:, 1].detach()
+                    self.last_l1_action_emb = (
+                        self.hjepa.get_level(1).action_embed(a0_l1)[:, 0].detach()
+                    )
 
         return {
             "actions": result_l1["actions"],

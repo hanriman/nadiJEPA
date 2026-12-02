@@ -4,7 +4,7 @@
 
 ## 1. Standalone & Sharded Planning Evaluation (`h_jepa/eval.py`)
 
-`eval.py` automatically detects `model.dynamic_chunking == True` and dispatches to `NadiHierarchicalSolver` (keeping unmodified `HierarchicalSolver` for baseline H-JEPA and Arm 1b checkpoints).
+`eval.py` (and training-end `PlanningEvalCallback`, whose `load_eval_config()` recursively resolves Hydra `defaults:` lists) automatically detects `model.dynamic_chunking == True` and dispatches to `NadiHierarchicalSolver` (keeping unmodified `HierarchicalSolver` for baseline H-JEPA and Arm 1b checkpoints).
 
 ### Single-GPU Evaluation
 ```bash
@@ -74,8 +74,8 @@ uv run python scripts/probe_latents.py \
 ```
 
 ### Report Schema (`probe_xray.json`)
-1. **`ridge_probes`:** Episode-disjoint closed-form `RidgeCV` (`R²`, `NMSE`, optimal `alpha`) on `pre_proj` and `post_proj` features across all levels for `agent_xy`, `block_xy`, `block_ori`, `agent_vel`, and `state`.
-2. **`open_loop_rollout`:** Multi-step Level-1 open-loop rollout `mse` and `nmse` for horizons `h = 1..20` plus `mean_nmse`.
+1. **`ridge_probes`:** Episode-disjoint closed-form `RidgeCV` (per-column variance `R²`, `NMSE`, `macro_nmse`, optimal `alpha`) on `pre_proj` and `post_proj` features across all levels for `agent_xy`, `block_xy`, `block_ori`, `agent_vel`, and `state`.
+2. **`open_loop_rollout`:** Multi-step Level-1 open-loop rollout `mse` and `nmse` for horizons `h = 1..20` plus `mean_nmse` (automatically conditioning on NadiJEPA's Level `2 -> 1` top-down AdaLN context when `use_topdown_adaln` is enabled).
 3. **`goal_monotonicity`:** Per-level Pearson $r$ and Spearman $\rho$ between latent distance $\|z_{t+\Delta t}^{(\ell)} - z_t^{(\ell)}\|_2$ and spatial distance $\|s_{t+\Delta t} - s_t\|_2$ across $\Delta t \in \{5, 15, 30, 50, 75\}$ raw steps.
-4. **`gd_landscape_audit`:** Ground-truth action cost `cost_gt_mean`, converged AdamW `gd_final_mean`, initial $\|\partial \mathcal{C}/\partial a\|$ (`init_grad_norm_mean`), planned-vs-GT direction cosine similarity (`gt_planned_cosine_mean`), plus `hit_max_iters_fraction` and `total_tflops` when `--planning-compute` is provided.
-5. **`nadijepa_boundaries`:** Empirical boundary rate $F_\ell$, chunk duration $\Delta t_k^{(\ell)}$ statistics & exact histogram per upper level, and Push-T block-motion onset boundary rate vs. background boundary rate (`contact_alignment`).
+4. **`gd_landscape_audit`:** Ground-truth action cost `cost_gt_mean`, converged AdamW `gd_final_mean`, initial $\|\partial \mathcal{C}/\partial a\|$ (`init_grad_norm_mean`), planned-vs-GT direction cosine similarity (`gt_planned_cosine_mean`) executed under `sdpa_kernel(SDPBackend.MATH)` with NadiJEPA top-down AdaLN conditioning, plus `hit_max_iters_fraction` and `total_tflops` when `--planning-compute` is provided.
+5. **`nadijepa_boundaries`:** Empirical boundary rate $F_\ell$, chunk duration $\Delta t_k^{(\ell)}$ statistics & exact histogram per upper level evaluated across full episodes in 32-frame windows, and Push-T block-motion onset boundary rate vs. background boundary rate (`contact_alignment`).

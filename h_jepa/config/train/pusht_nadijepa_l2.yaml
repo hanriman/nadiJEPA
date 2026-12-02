@@ -47,7 +47,7 @@ level1:
   lr: 5.0e-05
   predictor:
     max_seq_len: 32
-    use_rope: false
+    use_rope: true
 
 level2:
   lr: 1.5e-05
@@ -64,4 +64,4 @@ level2:
     queue_size: 4000
   predictor:
     max_seq_len: 32
-    use_rope: false
+    use_rope: true

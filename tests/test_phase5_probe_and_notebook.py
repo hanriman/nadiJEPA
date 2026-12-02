@@ -159,7 +159,53 @@ def test_hydra_train_configs_compose_cleanly(config_name: str):
 
 @pytest.mark.parametrize("config_name", ["pusht_l2", "pusht_nadijepa_l2", "pusht_nadijepa_l3"])
 def test_hydra_eval_configs_compose_cleanly(config_name: str):
+    from planning_eval import load_eval_config
+
     cfg_dir = str((ROOT / "h_jepa" / "config" / "eval").resolve())
     with initialize_config_dir(version_base=None, config_dir=cfg_dir):
         cfg = compose(config_name=config_name)
         assert cfg.world.env_name == "swm/PushT-v1"
+
+        # PlanningEvalCallback calls load_eval_config() INSIDE an active Hydra context!
+        loaded = load_eval_config(config_name=config_name)
+        assert loaded.world.env_name == "swm/PushT-v1"
+        assert "solvers" in loaded.solver
+        assert "eval_budget" in loaded.eval
+        if "nadijepa" in config_name:
+            assert "nadi_plan" in loaded
+            assert int(loaded.hierarchical_plan_config.receding_horizon) == 1
+
+
+def test_arm1b_and_nadijepa_train_configs_aligned():
+    from omegaconf import OmegaConf
+
+    if not OmegaConf.has_resolver("eval"):
+        OmegaConf.register_new_resolver("eval", eval)
+    cfg_dir = str((ROOT / "h_jepa" / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        for name in (
+            "pusht_hjepa_varclip_l2",
+            "pusht_hjepa_varclip_l3",
+            "pusht_nadijepa_l2",
+            "pusht_nadijepa_l3",
+        ):
+            cfg = compose(config_name=name)
+            assert float(cfg.optimizer.warmup_ratio) == pytest.approx(0.01)
+            assert cfg.level1.predictor.use_rope is True
+            assert cfg.level2.predictor.use_rope is True
+
+
+def test_ridge_probe_multicol_r2_not_inflated_by_mean_offsets():
+    """Uninformative features predicting columns with distinct means [250, 0] must yield R^2 <= 0."""
+    from scripts.probe_latents import _ridge_probe
+
+    rng = np.random.default_rng(0)
+    X_tr = rng.standard_normal((100, 16)).astype(np.float32)
+    X_va = rng.standard_normal((100, 16)).astype(np.float32)
+    y_tr = np.column_stack([250.0 + rng.standard_normal(100), rng.standard_normal(100)]).astype(np.float32)
+    y_va = np.column_stack([250.0 + rng.standard_normal(100), rng.standard_normal(100)]).astype(np.float32)
+
+    res = _ridge_probe(X_tr, y_tr, X_va, y_va)
+    assert res["r2"] < 0.1, f"Fake inflated R^2={res['r2']} from between-column mean offsets!"
+    assert res["nmse"] > 0.9
+    assert "macro_nmse" in res and res["macro_nmse"] > 0.9

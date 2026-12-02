@@ -69,6 +69,95 @@ class SIGReg(torch.nn.Module):
 
             if mask is not None:
                 m = mask.to(device=proj_f.device, dtype=torch.bool)
+                if proj_f.ndim == 3 and m.ndim == 2:
+                    # Per-timestep masked Epps-Pulley over (B, T, D):
+                    # Matches baseline (T, B, D) scaling (n_t <= B_global, never B_global * T)
+                    # while keeping a single coalesced no_grad all_reduce and supporting uneven
+                    # dynamic chunk lengths T across DDP ranks.
+                    B, T, _ = proj_f.shape
+                    M = A.size(1)
+                    K = t.numel()
+                    m_f = m.float()  # (B, T)
+                    n_local_t = m_f.sum(dim=0)  # (T,)
+
+                    x_t = (proj_f @ A).unsqueeze(-1) * t  # (B, T, M, K)
+                    m_exp = m_f[:, :, None, None]
+                    cos_sum_local = (x_t.cos() * m_exp).sum(dim=0)  # (T, M, K)
+                    sin_sum_local = (x_t.sin() * m_exp).sum(dim=0)  # (T, M, K)
+
+                    if is_dist:
+                        with torch.no_grad():
+                            t_max_tensor = torch.tensor([T], device=proj_f.device, dtype=torch.long)
+                            torch.distributed.all_reduce(
+                                t_max_tensor, op=torch.distributed.ReduceOp.MAX
+                            )
+                            T_max = int(t_max_tensor.item())
+                        if T < T_max:
+                            pad_t = T_max - T
+                            n_local_t = F.pad(n_local_t, (0, pad_t))
+                            zero_pad = proj_f.sum() * 0.0 + torch.zeros(
+                                pad_t, M, K, device=proj_f.device, dtype=torch.float32
+                            )
+                            cos_sum_local = torch.cat([cos_sum_local, zero_pad], dim=0)
+                            sin_sum_local = torch.cat([sin_sum_local, zero_pad], dim=0)
+                        with torch.no_grad():
+                            packed = torch.cat(
+                                [
+                                    torch.tensor([float(B)], device=proj_f.device, dtype=torch.float32),
+                                    n_local_t.detach(),
+                                    cos_sum_local.detach().reshape(-1),
+                                    sin_sum_local.detach().reshape(-1),
+                                ]
+                            )
+                            torch.distributed.all_reduce(packed)
+                            b_global = float(packed[0].item())
+                            n_global_t = packed[1 : 1 + T_max]
+                            num_ecf = T_max * M * K
+                            cos_sum_global = packed[1 + T_max : 1 + T_max + num_ecf].view(T_max, M, K)
+                            sin_sum_global = packed[1 + T_max + num_ecf :].view(T_max, M, K)
+                    else:
+                        b_global = float(B)
+                        n_global_t = n_local_t.detach()
+                        cos_sum_global = cos_sum_local.detach()
+                        sin_sum_global = sin_sum_local.detach()
+
+                    active = n_global_t >= float(min_rows)
+                    tail = (n_global_t > 0.0) & (~active)
+                    bin_losses = []
+
+                    if bool(active.any().item()):
+                        n_act = n_global_t[active]  # (T_act,)
+                        inv_n = (float(world_size) / n_act).view(-1, 1, 1)
+                        cos_diff = cos_sum_local[active] * inv_n
+                        sin_diff = sin_sum_local[active] * inv_n
+                        cos_glob = cos_sum_global[active] / n_act.view(-1, 1, 1)
+                        sin_glob = sin_sum_global[active] / n_act.view(-1, 1, 1)
+                        cos_act = cos_diff + (cos_glob - cos_diff.detach())
+                        sin_act = sin_diff + (sin_glob - sin_diff.detach())
+                        err_act = (cos_act - phi).square() + sin_act.square()
+                        stat_act = (err_act @ weights) * n_act.view(-1, 1)  # (T_act, M)
+                        bin_losses.append(stat_act.mean(dim=-1))  # (T_act,)
+
+                    if bool(tail.any().item()):
+                        n_tail_global = float(n_global_t[tail].sum().item())
+                        if n_tail_global >= float(min_rows):
+                            scale_tail = float(world_size) / n_tail_global
+                            cos_t_diff = cos_sum_local[tail].sum(dim=0) * scale_tail
+                            sin_t_diff = sin_sum_local[tail].sum(dim=0) * scale_tail
+                            cos_t_glob = cos_sum_global[tail].sum(dim=0) / n_tail_global
+                            sin_t_glob = sin_sum_global[tail].sum(dim=0) / n_tail_global
+                            cos_tail = cos_t_diff + (cos_t_glob - cos_t_diff.detach())
+                            sin_tail = sin_t_diff + (sin_t_glob - sin_t_diff.detach())
+                            err_tail = (cos_tail - phi).square() + sin_tail.square()
+                            # Cap tail bin multiplier at B_global so scale never inflates with T
+                            tail_mult = min(n_tail_global, b_global)
+                            stat_tail = (err_tail @ weights) * tail_mult
+                            bin_losses.append(stat_tail.mean().unsqueeze(0))
+
+                    if not bin_losses:
+                        return proj_f.sum() * 0.0
+                    return torch.cat(bin_losses, dim=0).mean()
+
                 valid_proj = proj_f[m]  # (n_local, D)
                 n_local = int(valid_proj.size(0))
                 if n_local > 0:
@@ -104,9 +193,6 @@ class SIGReg(torch.nn.Module):
                             sin_global = sin_local.detach()
                     if n_global < min_rows:
                         return proj_f.sum() * 0.0
-                    # Scale local rank's STE contribution by (world_size * n_local / n_global)
-                    # so DDP's 1/world_size grad averaging recovers exact global-batch gradients
-                    # even when ranks have uneven valid chunk counts.
                     scale_r = float(world_size) * float(n_local) / n_global
                     cos_scaled = scale_r * cos_local
                     sin_scaled = scale_r * sin_local
