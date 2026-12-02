@@ -97,3 +97,19 @@ def test_mamba2_cuda_vs_pytorch_parity_if_available():
     with torch.no_grad():
         diff = (m_pt(x) - m_cu(x)).abs().max().item()
     assert diff < 1e-4, f"CUDA vs PyTorch Mamba2 max_diff={diff:.6e}"
+
+
+def test_mamba2_differentiable_step_helper_works_under_grad():
+    from models.mamba2_wrapper import Mamba2Block, _mamba2_step_differentiable
+
+    torch.manual_seed(19)
+    block = Mamba2Block(d_model=192, d_state=64, headdim=64, backend="pytorch").eval()
+    c, s = block.allocate_inference_cache(2)
+    x = torch.randn(2, 192, requires_grad=True)
+    out_blk, c1, s1 = block.step(x, c, s)
+    out_raw, c2, s2 = _mamba2_step_differentiable(block.mixer, block.norm(x), c, s)
+    assert torch.allclose(out_blk, x + out_raw, atol=1e-6)
+    assert torch.allclose(c1, c2, atol=1e-6)
+    assert torch.allclose(s1, s2, atol=1e-6)
+    out_blk.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all() and x.grad.abs().sum() > 0

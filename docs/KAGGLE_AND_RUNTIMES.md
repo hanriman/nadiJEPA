@@ -24,9 +24,9 @@ Use the turnkey notebook **[`notebooks/kaggle_pusht5k_nadijepa.ipynb`](../notebo
    - **Internet:** `On`
    - **Secrets:** Add `HF_TOKEN` under *Add-ons → Secrets* (loaded at runtime via `kaggle_secrets.UserSecretsClient`; never hardcoded).
 3. **Cell 1 Configuration:**
-   - Select `ARM` (defaults to `"6_nadijepa_l2"`; one-line switch for `"1a_baseline_l2"`, `"1b_varclip_l2"`, `"1b_varclip_l3"`, `"6_nadijepa_l3"`, and ablations `"2_no_adaln_l2"` through `"5_every_step_replan_l2"`).
+   - Select `ARM` (defaults to `"6_nadijepa_l2"`; one-line switch for `"1a_baseline_l2"`, `"1b_varclip_l2"`, `"1b_varclip_l3"`, `"6_nadijepa_l3"`, and ablations `"2_no_adaln_l2"` through `"5_every_step_replan_l2"` — Arm 5 automatically reuses Arm 6's trained checkpoint directory and writes to a separate `planning_eval_everystep_*` folder).
    - Start with `SMOKE_TEST = True` to run the **3-minute pre-flight smoke gate** (`1` epoch, `100` train batches, `10` val batches, `2` eval tasks) before launching a multi-hour run.
-   - Flip `SMOKE_TEST = False` for the full 9-epoch `Hanifanrn/pusht-5k` run (`CLIP_START_STRIDE = 5`, `EVAL_NUM_TASKS = 20`, toggleable to `50`).
+   - Flip `SMOKE_TEST = False` for the full 9-epoch `Hanifanrn/pusht-5k` run (`CLIP_START_STRIDE = 5` applied consistently across Arm 1a and Arms 1b/6, `EVAL_NUM_TASKS = 20`, toggleable to `50`).
    - Optionally set `UPLOAD_TO_HF = True` and `HF_CKPT_REPO = "Hanifanrn/nadijepa-ckpts"` to push final weights, `normalizer.pt`, `config.yaml`, `metrics.yaml`, `planning_compute.json`, and `probe_xray.json` to a private Hugging Face repo.
 4. **What the notebook enforces automatically:**
    - **Idempotent `uv` setup:** Guards `.venv` creation with `if not os.path.exists(VENV_PY):`.

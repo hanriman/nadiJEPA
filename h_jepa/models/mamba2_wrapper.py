@@ -62,6 +62,123 @@ class RMSNorm(nn.Module):
         return (x_f * rms).to(orig_dtype) * self.weight
 
 
+def _rmsnorm_gated_functional(
+    x: torch.Tensor,
+    z: torch.Tensor | None,
+    weight: torch.Tensor,
+    eps: float = 1e-5,
+    norm_before_gate: bool = False,
+    group_size: int | None = None,
+) -> torch.Tensor:
+    """Pure-PyTorch differentiable RMSNormGated matching mamba_ssm's Triton kernel."""
+    orig_dtype = x.dtype
+    x_f = x.float()
+    z_f = z.float() if z is not None else None
+
+    if z_f is not None and not norm_before_gate:
+        x_f = x_f * F.silu(z_f)
+
+    d = x_f.size(-1)
+    gs = int(group_size) if group_size is not None else d
+    if gs < d and d % gs == 0:
+        ngroups = d // gs
+        xg = x_f.reshape(*x_f.shape[:-1], ngroups, gs)
+        rms = torch.rsqrt(xg.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+        x_norm = (xg * rms).reshape_as(x_f)
+    else:
+        rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+        x_norm = x_f * rms
+
+    out = x_norm * weight.float()
+    if z_f is not None and norm_before_gate:
+        out = out * F.silu(z_f)
+    return out.to(orig_dtype)
+
+
+def _mamba2_step_differentiable(
+    mixer: nn.Module,
+    hidden_states: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Differentiable out-of-place single-step Mamba-2 recurrence for both PyTorch & CUDA mixers.
+
+    Reads the canonical shared parameter names (`in_proj`, `conv1d`, `dt_bias`, `A_log`, `D`,
+    `norm`, `out_proj`) so AdamW gradient planning on Ampere+ GPUs never hits non-differentiable
+    in-place `mamba_ssm.Mamba2.step()` Triton/CUDA inference kernels.
+    """
+    squeeze_time = hidden_states.ndim == 2
+    u = hidden_states.unsqueeze(1) if squeeze_time else hidden_states
+    if u.size(1) != 1:
+        raise ValueError(f"step() expects seqlen=1, got shape {tuple(hidden_states.shape)}")
+    u_step = u[:, 0, :]  # (B, d_model)
+    orig_dtype = u_step.dtype
+
+    d_ssm = int(getattr(mixer, "d_ssm", mixer.d_inner))
+    ngroups = int(mixer.ngroups)
+    d_state = int(mixer.d_state)
+    nheads = int(mixer.nheads)
+    headdim = int(mixer.headdim)
+    dt_limit = getattr(mixer, "dt_limit", (0.0, float("inf")))
+    conv_dim = d_ssm + 2 * ngroups * d_state
+
+    zxbcdt = mixer.in_proj(u_step)
+    z, xBC, dt = torch.split(zxbcdt, [d_ssm, conv_dim, nheads], dim=-1)
+
+    new_conv_state = torch.cat([conv_state[:, :, 1:], xBC.unsqueeze(-1)], dim=-1)
+    w_conv = mixer.conv1d.weight[:, 0, :]  # (conv_dim, d_conv)
+    xBC_conv = (new_conv_state * w_conv.unsqueeze(0)).sum(dim=-1)
+    if mixer.conv1d.bias is not None:
+        xBC_conv = xBC_conv + mixer.conv1d.bias
+    xBC_conv = F.silu(xBC_conv)
+
+    x, B_mat, C_mat = torch.split(
+        xBC_conv,
+        [d_ssm, ngroups * d_state, ngroups * d_state],
+        dim=-1,
+    )
+    batch = u_step.size(0)
+    x_h = x.reshape(batch, nheads, headdim).float()
+    B_g = B_mat.reshape(batch, ngroups, d_state).float()
+    C_g = C_mat.reshape(batch, ngroups, d_state).float()
+    if nheads != ngroups:
+        repeat_factor = nheads // ngroups
+        B_h = B_g.repeat_interleave(repeat_factor, dim=-2)
+        C_h = C_g.repeat_interleave(repeat_factor, dim=-2)
+    else:
+        B_h = B_g
+        C_h = C_g
+
+    dt_f = F.softplus(dt.float() + mixer.dt_bias.float())
+    if dt_limit != (0.0, float("inf")):
+        dt_f = dt_f.clamp(min=dt_limit[0], max=dt_limit[1])
+    A = -torch.exp(mixer.A_log.float())  # (nheads,)
+    dA = torch.exp(dt_f * A.unsqueeze(0))  # (B, H)
+    dB = dt_f.unsqueeze(-1) * B_h  # (B, H, N)
+
+    new_ssm_state = ssm_state.float() * dA[:, :, None, None] + x_h.unsqueeze(-1) * dB.unsqueeze(2)
+    y = (new_ssm_state * C_h.unsqueeze(2)).sum(dim=-1) + x_h * mixer.D.float().view(1, nheads, 1)
+    y = y.reshape(batch, d_ssm).to(orig_dtype)
+
+    norm_mod = getattr(mixer, "norm", None)
+    if norm_mod is not None:
+        y = _rmsnorm_gated_functional(
+            y,
+            z,
+            weight=norm_mod.weight,
+            eps=float(getattr(norm_mod, "eps", 1e-5)),
+            norm_before_gate=bool(getattr(norm_mod, "norm_before_gate", False)),
+            group_size=getattr(norm_mod, "group_size", d_ssm // ngroups),
+        )
+    else:
+        y = y * F.silu(z)
+
+    out = mixer.out_proj(y)
+    if not squeeze_time:
+        out = out.unsqueeze(1)
+    return out, new_conv_state, new_ssm_state
+
+
 class RMSNormGatedPyTorch(nn.Module):
     """Weight-compatible pure-PyTorch equivalent of `mamba_ssm.ops.triton.layernorm_gated.RMSNorm`."""
 
@@ -79,27 +196,14 @@ class RMSNormGatedPyTorch(nn.Module):
         self.weight = nn.Parameter(torch.ones(d))
 
     def forward(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
-        orig_dtype = x.dtype
-        x_f = x.float()
-        z_f = z.float() if z is not None else None
-
-        if z_f is not None and not self.norm_before_gate:
-            x_f = x_f * F.silu(z_f)
-
-        d = x_f.size(-1)
-        if self.group_size < d and d % self.group_size == 0:
-            ngroups = d // self.group_size
-            xg = x_f.reshape(*x_f.shape[:-1], ngroups, self.group_size)
-            rms = torch.rsqrt(xg.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-            x_norm = (xg * rms).reshape_as(x_f)
-        else:
-            rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-            x_norm = x_f * rms
-
-        out = x_norm * self.weight.float()
-        if z_f is not None and self.norm_before_gate:
-            out = out * F.silu(z_f)
-        return out.to(orig_dtype)
+        return _rmsnorm_gated_functional(
+            x,
+            z,
+            weight=self.weight,
+            eps=self.eps,
+            norm_before_gate=self.norm_before_gate,
+            group_size=self.group_size,
+        )
 
 
 def _segsum(x: torch.Tensor) -> torch.Tensor:
@@ -410,66 +514,8 @@ class PurePyTorchMamba2(nn.Module):
         conv_state: torch.Tensor,
         ssm_state: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Single-step recurrent Mamba-2 update (differentiable, out-of-place state updates).
-
-        Args:
-            hidden_states: (B, 1, d_model) or (B, d_model)
-            conv_state: (B, conv_dim, d_conv)
-            ssm_state: (B, nheads, headdim, d_state)
-        Returns:
-            out: same rank as hidden_states
-            new_conv_state: (B, conv_dim, d_conv)
-            new_ssm_state: (B, nheads, headdim, d_state)
-        """
-        squeeze_time = hidden_states.ndim == 2
-        u = hidden_states.unsqueeze(1) if squeeze_time else hidden_states
-        if u.size(1) != 1:
-            raise ValueError(f"step() expects seqlen=1, got shape {tuple(hidden_states.shape)}")
-        u_step = u[:, 0, :]  # (B, d_model)
-        orig_dtype = u_step.dtype
-
-        zxbcdt = self.in_proj(u_step)
-        conv_dim = self.d_ssm + 2 * self.ngroups * self.d_state
-        z, xBC, dt = torch.split(zxbcdt, [self.d_ssm, conv_dim, self.nheads], dim=-1)
-
-        # Shift conv buffer out-of-place so autograd works during candidate planning rollouts
-        new_conv_state = torch.cat([conv_state[:, :, 1:], xBC.unsqueeze(-1)], dim=-1)
-        w_conv = self.conv1d.weight[:, 0, :]  # (conv_dim, d_conv)
-        xBC_conv = (new_conv_state * w_conv.unsqueeze(0)).sum(dim=-1)
-        if self.conv1d.bias is not None:
-            xBC_conv = xBC_conv + self.conv1d.bias
-        xBC_conv = F.silu(xBC_conv)
-
-        x, B_mat, C_mat = torch.split(
-            xBC_conv,
-            [self.d_ssm, self.ngroups * self.d_state, self.ngroups * self.d_state],
-            dim=-1,
-        )
-        batch = u_step.size(0)
-        x_h = x.reshape(batch, self.nheads, self.headdim).float()
-        B_h = self._expand_groups(B_mat.reshape(batch, self.ngroups, self.d_state)).float()
-        C_h = self._expand_groups(C_mat.reshape(batch, self.ngroups, self.d_state)).float()
-
-        dt_f = F.softplus(dt.float() + self.dt_bias.float())
-        if self.dt_limit != (0.0, float("inf")):
-            dt_f = dt_f.clamp(min=self.dt_limit[0], max=self.dt_limit[1])
-        A = -torch.exp(self.A_log.float())  # (nheads,)
-        dA = torch.exp(dt_f * A.unsqueeze(0))  # (B, H)
-        dB = dt_f.unsqueeze(-1) * B_h  # (B, H, N)
-
-        new_ssm_state = ssm_state.float() * dA[:, :, None, None] + x_h.unsqueeze(-1) * dB.unsqueeze(2)
-        y = (new_ssm_state * C_h.unsqueeze(2)).sum(dim=-1) + x_h * self.D.float().view(1, self.nheads, 1)
-        y = y.reshape(batch, self.d_ssm).to(orig_dtype)
-
-        if self.norm is not None:
-            y = self.norm(y, z)
-        else:
-            y = y * F.silu(z)
-
-        out = self.out_proj(y)
-        if not squeeze_time:
-            out = out.unsqueeze(1)
-        return out, new_conv_state, new_ssm_state
+        """Single-step recurrent Mamba-2 update (differentiable, out-of-place state updates)."""
+        return _mamba2_step_differentiable(self, hidden_states, conv_state, ssm_state)
 
 
 @dataclass
@@ -556,7 +602,10 @@ class Mamba2Block(nn.Module):
         ssm_state: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         h = self.norm(x_t)
-        if self.backend_name == "cuda":
+        needs_grad = torch.is_grad_enabled() and (
+            h.requires_grad or conv_state.requires_grad or ssm_state.requires_grad
+        )
+        if self.backend_name == "cuda" and not needs_grad:
             # mamba_ssm.Mamba2.step updates conv_state/ssm_state in-place; clone first for safety
             c_in = conv_state.clone()
             s_in = ssm_state.clone()
@@ -566,7 +615,7 @@ class Mamba2Block(nn.Module):
             if squeeze_time:
                 out = out[:, 0, :]
             return x_t + out, c_out, s_out
-        out, c_out, s_out = self.mixer.step(h, conv_state, ssm_state)
+        out, c_out, s_out = _mamba2_step_differentiable(self.mixer, h, conv_state, ssm_state)
         return x_t + out, c_out, s_out
 
 

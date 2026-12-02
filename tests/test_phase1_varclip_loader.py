@@ -228,7 +228,7 @@ def test_varclip_l3_80pct_short_batch_no_nans_and_zero_unused_params():
 
 def test_masked_mse_and_sigreg_unpadded_equivalence():
     torch.manual_seed(123)
-    B, T, D = 8, 6, 32
+    B, T, D = 16, 32, 32
     pred = torch.randn(B, T - 1, D, requires_grad=True)
     tgt = torch.randn(B, T - 1, D)
     all_true = torch.ones(B, T - 1, dtype=torch.bool)
@@ -237,11 +237,90 @@ def test_masked_mse_and_sigreg_unpadded_equivalence():
     loss_ref = F.mse_loss(pred, tgt)
     assert abs(float(loss_masked.item()) - float(loss_ref.item())) < 1e-6
 
-    # Unpadded flattened SIGReg equivalence
-    sigreg = SIGReg(knots=17, num_proj=128)
+    # Unpadded 3D masked SIGReg MUST match baseline (T, B, D) SIGReg exactly (no T-fold inflation!)
+    sigreg = SIGReg(knots=17, num_proj=128, n_min=16)
     A = torch.randn(D, 128)
     A = A / A.norm(p=2, dim=0)
-    z = torch.randn(B, T, D)
-    s_masked = sigreg(z, mask=torch.ones(B, T, dtype=torch.bool), proj_matrix=A)
-    s_flat = sigreg(z.reshape(B * T, D), proj_matrix=A)
-    assert abs(float(s_masked.item()) - float(s_flat.item())) < 1e-5
+    z1 = torch.randn(B, T, D, requires_grad=True)
+    z2 = z1.detach().clone().requires_grad_(True)
+    s_masked = sigreg(z1, mask=torch.ones(B, T, dtype=torch.bool), proj_matrix=A)
+    s_baseline = sigreg(z2.transpose(0, 1), proj_matrix=A)
+    assert abs(float(s_masked.item()) - float(s_baseline.item())) < 1e-5
+    s_masked.backward()
+    s_baseline.backward()
+    assert torch.allclose(z1.grad, z2.grad, atol=1e-5, rtol=1e-5)
+
+    # 2D flat masked SIGReg still matches unmasked 2D flat SIGReg
+    z_flat = torch.randn(B * 2, D)
+    s_flat_masked = sigreg(z_flat, mask=torch.ones(B * 2, dtype=torch.bool), proj_matrix=A)
+    s_flat = sigreg(z_flat, proj_matrix=A)
+    assert abs(float(s_flat_masked.item()) - float(s_flat.item())) < 1e-5
+
+
+def test_projected_predictor_batchnorm_padding_invariance():
+    """Padded positions must never pollute ProjectedPredictor's BatchNorm1d outputs or running stats."""
+    from models.jepa import ProjectedPredictor
+    from models.module import build_causal_padding_mask, build_projector
+    from models.predictors.predictors import ARPredictor
+
+    torch.manual_seed(55)
+    B, T, D = 4, 10, 32
+    pred_a = ProjectedPredictor(
+        ARPredictor(num_frames=3, depth=1, heads=4, mlp_dim=64, input_dim=D, hidden_dim=D, dim_head=8, max_seq_len=16),
+        build_projector({"type": "mlp"}, input_dim=D, output_dim=D),
+    ).train()
+    pred_b = ProjectedPredictor(
+        ARPredictor(num_frames=3, depth=1, heads=4, mlp_dim=64, input_dim=D, hidden_dim=D, dim_head=8, max_seq_len=16),
+        build_projector({"type": "mlp"}, input_dim=D, output_dim=D),
+    ).train()
+    pred_b.load_state_dict(pred_a.state_dict())
+
+    vm = torch.zeros(B, T, dtype=torch.bool)
+    vm[0, :4] = True
+    vm[1, :7] = True
+    vm[2, :5] = True
+    vm[3, :10] = True
+    attn_mask = build_causal_padding_mask(vm)
+
+    emb_a = torch.randn(B, T, D)
+    act_a = torch.randn(B, T, D)
+    emb_b = emb_a.clone()
+    act_b = act_a.clone()
+    emb_b[~vm] = 1e3
+    act_b[~vm] = -1e3
+
+    out_a = pred_a(emb_a, act_a, attn_mask=attn_mask, valid_mask=vm)
+    out_b = pred_b(emb_b, act_b, attn_mask=attn_mask, valid_mask=vm)
+    assert torch.allclose(out_a[vm], out_b[vm], atol=1e-5, rtol=1e-5)
+    assert torch.all(out_a[~vm] == 0.0)
+    assert torch.all(out_b[~vm] == 0.0)
+
+    bn_a = next(m for m in pred_a.projector.modules() if isinstance(m, torch.nn.BatchNorm1d))
+    bn_b = next(m for m in pred_b.projector.modules() if isinstance(m, torch.nn.BatchNorm1d))
+    assert torch.allclose(bn_a.running_mean, bn_b.running_mean, atol=1e-6)
+    assert torch.allclose(bn_a.running_var, bn_b.running_var, atol=1e-6)
+
+
+def test_arm1b_ring_buffer_excludes_padded_short_clip_l3_actions():
+    """Short clips (< L3 transition span) must NOT push padded macro-actions into L3's queue."""
+    torch.manual_seed(17)
+    cfg = _make_l3_varclip_cfg()
+    world_model, losses = create_world_model(cfg)
+    world_model.train()
+    module = _DummyTrainerModule(world_model, losses)
+
+    B, T = 4, 32
+    pixels = torch.randn(B, T, 3, 32, 32)
+    actions = torch.randn(B, T, 10)
+    valid_mask = torch.zeros(B, T, dtype=torch.bool)
+    valid_mask[:, :4] = True  # Only 4 L1 frames -> valid L2 transition, ZERO valid L3 transitions
+
+    hjepa_forward(
+        module,
+        {"pixels_level1": pixels, "action_level1": actions, "valid_mask_level1": valid_mask},
+        "fit",
+        cfg,
+        normalize_batch=lambda b: None,
+    )
+    assert world_model.get_level(2).get_latent_action_queue() is not None
+    assert world_model.get_level(3).get_latent_action_queue() is None

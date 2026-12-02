@@ -30,10 +30,10 @@ export HJEPA_HOME=/path/to/hjepa_data
 | :--- | :---: | :--- |
 | `h_jepa/config/train/pusht_hjepa_l2.yaml` | **1a** | Official baseline H-JEPA ($L=2$, fixed stride $s_2=2$, fixed clip) |
 | `h_jepa/config/train/pusht_hjepa_l3.yaml` | **1a** | Official baseline H-JEPA ($L=3$, fixed stride $s_2=s_3=2$, fixed clip) |
-| `h_jepa/config/train/pusht_hjepa_varclip_l2.yaml` | **1b** | Fixed-stride H-JEPA ($L=2$) + padded variable-clip loader ($T_1=32$, 0% rejection) |
-| `h_jepa/config/train/pusht_hjepa_varclip_l3.yaml` | **1b** | Fixed-stride H-JEPA ($L=3$) + padded variable-clip loader ($T_1=32$, 0% rejection) |
-| `h_jepa/config/train/pusht_nadijepa_l2.yaml` | **6** | Full NadiJEPA ($L=2$, Mamba-2 DC, CausalSeg $A^{(2)}$, Residual $\mathcal{D}_{\text{hnet}}^{(2)}$, AdaLN) |
-| `h_jepa/config/train/pusht_nadijepa_l3.yaml` | **6** | Full NadiJEPA ($L=3$, recursive 2-stage DC + top-down AdaLN cascade) |
+| `h_jepa/config/train/pusht_hjepa_varclip_l2.yaml` | **1b** | Fixed-stride H-JEPA ($L=2$) + padded variable-clip loader ($T_1=32$, 0% rejection, `use_rope=true`, `warmup_ratio=0.01`) |
+| `h_jepa/config/train/pusht_hjepa_varclip_l3.yaml` | **1b** | Fixed-stride H-JEPA ($L=3$) + padded variable-clip loader ($T_1=32$, 0% rejection, `use_rope=true`, `warmup_ratio=0.01`) |
+| `h_jepa/config/train/pusht_nadijepa_l2.yaml` | **6** | Full NadiJEPA ($L=2$, Mamba-2 DC, CausalSeg $A^{(2)}$, Residual $\mathcal{D}_{\text{hnet}}^{(2)}$, AdaLN, `use_rope=true`) |
+| `h_jepa/config/train/pusht_nadijepa_l3.yaml` | **6** | Full NadiJEPA ($L=3$, recursive 2-stage DC + top-down AdaLN cascade, `use_rope=true`) |
 
 ---
 
@@ -81,7 +81,7 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 | Term | Hydra Key | Default | Notes |
 | :--- | :--- | :---: | :--- |
 | Latent prediction $\mathcal{L}_{\text{pred}}^{(\ell)}$ | `level{l}.loss.embed.pred.weight` | `1.0` | Masked teacher-forced MSE over valid transitions |
-| Masked `SIGReg` $\lambda_{\text{sig}}$ | `level{l}.loss.embed.sigreg.weight` | `0.09` (`0.18` FourRoom) | `float32`, valid-count-weighted DDP, `n_min=16` |
+| Masked `SIGReg` $\lambda_{\text{sig}}$ | `level{l}.loss.embed.sigreg.weight` | `0.09` (`0.18` FourRoom) | `float32`, per-timestep masked DDP matching baseline `(T, B, D)` scale, `n_min=16` |
 | Bottleneck dechunker $\alpha_{\text{dec}}$ | `nadijepa.dechunk_weight` | `1.0` | Masked MSE vs `sg[Y^(l)]` |
 | Compression ratio $\alpha_{\text{ratio}}$ | `nadijepa.ratio_weight` | `0.03` | `float32` H-Net ratio loss ($N_\ell = 2.0$) |
 | Log-duration head $\alpha_{\text{dur}}$ | `nadijepa.dur_weight` | `0.05` | Masked Smooth-L1 ($\beta=0.2$) in log-duration space |

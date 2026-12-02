@@ -14,7 +14,7 @@ NadiJEPA extends [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) by re
 | **[TRAINING_AND_ABLATIONS.md](TRAINING_AND_ABLATIONS.md)** | `uv` installation, Hydra training configs, CLI commands for all 6 unconfounded ablation arms (1a, 1b, 2–6), stage-specific LR schedules, and `clip_start_stride` guidelines. |
 | **[KAGGLE_AND_RUNTIMES.md](KAGGLE_AND_RUNTIMES.md)** | Multi-runtime playbook for **Kaggle `T4 x2` (`Hanifanrn/pusht-5k`)**, **Google Colab `L4`/`A100`**, and **Linux/SLURM** clusters (adaptive precision, ViT grad checkpointing, NCCL guards, pipe-safe polling). |
 | **[EVAL_AND_PROBING.md](EVAL_AND_PROBING.md)** | Sharded multi-GPU planning evaluation (`eval.py`), `planning_compute.json` telemetry, and the Offline 3-in-1 Latent X-Ray + GD Landscape Audit (`scripts/probe_latents.py`). |
-| **[TESTING.md](TESTING.md)** | Full Phase 0–5 `pytest` verification suite (45 tests including 2-rank `gloo` DDP, $K_\ell=1$ degenerate batches, causality, gradient isolation, and planner wakeup). |
+| **[TESTING.md](TESTING.md)** | Full Phase 0–5 `pytest` verification suite (52 tests including 2-rank `gloo` DDP, $K_\ell=1$ degenerate batches, `BatchNorm1d` padding invariance, causality, gradient isolation, and planner wakeup). |
 | **[nadiJEPA.md](nadiJEPA.md)** | Original complete mathematical & engineering specification. |
 | **[RESULTS.md](RESULTS.md)** | Upstream H-JEPA published benchmark reference tables. |
 | **[SLURM.md](SLURM.md)** | Upstream H-JEPA SLURM launcher reference. |
