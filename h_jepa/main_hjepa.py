@@ -103,24 +103,74 @@ class ResumableManager(spt.Manager):
             return None, None
 
 
+def build_hjepa_param_groups(model, cfg) -> list[dict]:
+    """Build per-level (and stage-specific H-Net) AdamW parameter groups."""
+    import math
+
+    param_groups = []
+    seen_ids: set[int] = set()
+    dynamic_chunking = bool(getattr(model, "dynamic_chunking", False))
+    nadi_cfg = cfg.get("nadijepa", {}) or {}
+    base_hnet_lr = float(nadi_cfg.get("hnet_lr", 1.0e-4))
+    prev_hnet_lr = base_hnet_lr
+
+    for level in range(1, int(cfg.num_levels) + 1):
+        level_cfg = cfg[f"level{level}"]
+        wm_params = [
+            p for p in model.get_level(level).parameters() if p.requires_grad
+        ]
+        if dynamic_chunking and level >= 2:
+            stage = model.get_dc_stage(level)
+            wm_params.extend(p for p in stage.wm_parameters() if p.requires_grad)
+
+            # Stage-specific H-Net LR modulation (H-Net Sec. 2.3): 1e-4 at l=2, scaled by 1/sqrt(N_{l-1}) for l>=3
+            if level == 2:
+                hnet_lr = float(level_cfg.get("hnet_lr", base_hnet_lr))
+            else:
+                prev_ratio = float(model.get_dc_stage(level - 1).target_ratio)
+                default_scaled = prev_hnet_lr / math.sqrt(max(1.0, prev_ratio))
+                hnet_lr = float(level_cfg.get("hnet_lr", default_scaled))
+            prev_hnet_lr = hnet_lr
+
+            hnet_params = [p for p in stage.hnet_parameters() if p.requires_grad]
+            seen_ids.update(id(p) for p in hnet_params)
+            param_groups.append(
+                {
+                    "params": hnet_params,
+                    "lr": hnet_lr,
+                    "name": f"level{level}_hnet",
+                }
+            )
+
+        seen_ids.update(id(p) for p in wm_params)
+        param_groups.append(
+            {
+                "params": wm_params,
+                "lr": float(level_cfg.lr),
+                "name": f"level{level}" if not dynamic_chunking else f"level{level}_wm",
+            }
+        )
+
+    # Catch-all safeguard so no trainable parameter is ever silently omitted
+    leftover = [p for p in model.parameters() if p.requires_grad and id(p) not in seen_ids]
+    if leftover:
+        param_groups.append(
+            {
+                "params": leftover,
+                "lr": float(cfg.optimizer.lr),
+                "name": "other",
+            }
+        )
+
+    return param_groups
+
+
 def _build_hjepa_optimizer_factory(model, cfg):
     optimizer_cfg = OmegaConf.to_container(cfg.optimizer, resolve=True)
     optimizer_cfg.pop("warmup_ratio", None)
 
     def optimizer_factory(params):
-        param_groups = []
-        for level in range(1, int(cfg.num_levels) + 1):
-            level_params = [
-                param for param in model.get_level(level).parameters() if param.requires_grad
-            ]
-            param_groups.append(
-                {
-                    "params": level_params,
-                    "lr": cfg[f"level{level}"].lr,
-                    "name": f"level{level}",
-                }
-            )
-
+        param_groups = build_hjepa_param_groups(model, cfg)
         rows = [
             (group["name"], group["lr"], len(group["params"]))
             for group in param_groups

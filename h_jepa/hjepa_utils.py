@@ -118,9 +118,167 @@ def _pred_component(pred, output, level, component):
     return pred.narrow(dim, pixel_size, pred.size(dim) - pixel_size)
 
 
+def _nadijepa_forward(self, batch, stage, cfg):
+    """Two-pass recursive U-Net forward & joint NadiJEPA loss computation."""
+    output = self.model.forward_dynamic_chunking(batch)
+    nadi_cfg = cfg.get("nadijepa", {}) or {}
+    alpha_dec = float(nadi_cfg.get("dechunk_weight", 1.0))
+    alpha_ratio = float(nadi_cfg.get("ratio_weight", 0.03))
+    alpha_dur = float(nadi_cfg.get("dur_weight", 0.05))
+
+    total_loss = None
+    ddp_zero_touch = None
+
+    for level in range(1, int(cfg.num_levels) + 1):
+        level_suffix = f"_level{level}"
+        level_cfg = cfg[f"level{level}"]
+        jepa = self.model.get_level(level)
+        emb = output[f"embed_{level}"]
+        pred_emb = output[f"pred_{level}"]
+        vm = output[f"valid_mask_{level}"]
+        trans_mask = output[f"trans_mask_{level}"]
+        has_trans = pred_emb.size(1) > 0 and bool(trans_mask.any().item())
+
+        with torch.no_grad():
+            if has_trans:
+                output[f"mse_loss{level_suffix}"] = masked_mse_loss(
+                    pred_emb, emb[:, 1:], trans_mask
+                )
+                l1_elem = F.smooth_l1_loss(pred_emb, emb[:, 1:], reduction="none").mean(dim=-1)
+                w_t = trans_mask.to(dtype=l1_elem.dtype)
+                output[f"l1_loss{level_suffix}"] = (l1_elem * w_t).sum() / w_t.sum().clamp_min(1.0)
+            else:
+                output[f"mse_loss{level_suffix}"] = emb.new_tensor(0.0)
+                output[f"l1_loss{level_suffix}"] = emb.new_tensor(0.0)
+            valid_states = emb[vm]
+            if valid_states.size(0) > 0:
+                output[f"dim_mean_loss{level_suffix}"] = valid_states.mean()
+                output[f"dim_std_loss{level_suffix}"] = valid_states.std(unbiased=False)
+
+        level_loss = None
+        for component, component_cfg in _loss_components(level_cfg.loss).items():
+            component_emb = output[_component_key(component, level)]
+            component_loss = None
+            tgt_component = (
+                component_emb.detach()
+                if level_cfg.wm.get("detach_pred_target")
+                else component_emb
+            )
+
+            if _loss_term_enabled(component_cfg, "pred"):
+                if has_trans:
+                    pred_loss = masked_mse_loss(
+                        _pred_component(pred_emb, output, level, component),
+                        tgt_component[:, 1:],
+                        trans_mask,
+                    )
+                else:
+                    pred_loss = emb.sum() * 0.0
+                    touch = _zero_touch_module(jepa, emb)
+                    ddp_zero_touch = touch if ddp_zero_touch is None else ddp_zero_touch + touch
+                output[_component_loss_key("teacher_forcing", component, level_suffix)] = pred_loss
+                output[_component_loss_key("pred", component, level_suffix)] = pred_loss
+                component_loss = _loss_term_weight(component_cfg, "pred") * pred_loss
+
+            if _loss_term_enabled(component_cfg, "sigreg"):
+                sigreg = getattr(self, _sigreg_module_name(component, level))
+                sigreg_loss = sigreg(component_emb.flatten(2), mask=vm)
+                output[_component_loss_key("sigreg", component, level_suffix)] = sigreg_loss
+                weighted_sigreg_loss = _loss_term_weight(component_cfg, "sigreg") * sigreg_loss
+                component_loss = (
+                    weighted_sigreg_loss
+                    if component_loss is None
+                    else component_loss + weighted_sigreg_loss
+                )
+
+            if component_loss is None:
+                continue
+            output[f"{component}_loss{level_suffix}"] = component_loss
+            level_loss = component_loss if level_loss is None else level_loss + component_loss
+
+        if level >= 2:
+            dc_stage = self.model.get_dc_stage(level)
+            ratio_loss = output[f"ratio_loss{level_suffix}"]
+            dur_loss = output[f"dur_loss{level_suffix}"]
+            dechunk_loss = output[f"dechunk_loss{level_suffix}"]
+
+            aux_loss = alpha_ratio * ratio_loss + alpha_dur * dur_loss
+            if alpha_dec > 0.0:
+                aux_loss = aux_loss + alpha_dec * dechunk_loss
+            else:
+                touch = _zero_touch_module(dc_stage.dechunker, emb)
+                ddp_zero_touch = touch if ddp_zero_touch is None else ddp_zero_touch + touch
+
+            # Ensure disabled ablation projections or K_l==1 skipped projections stay DDP-safe
+            if not self.model.use_topdown_adaln or not has_trans:
+                touch = _zero_touch_module(dc_stage.zero_proj_adaln, emb)
+                ddp_zero_touch = touch if ddp_zero_touch is None else ddp_zero_touch + touch
+            if not self.model.use_chunk_context_residual or not has_trans:
+                touch = _zero_touch_module(dc_stage.zero_proj_in, emb)
+                ddp_zero_touch = touch if ddp_zero_touch is None else ddp_zero_touch + touch
+            if not has_trans:
+                touch = _zero_touch_module(dc_stage, emb)
+                ddp_zero_touch = touch if ddp_zero_touch is None else ddp_zero_touch + touch
+
+            level_loss = aux_loss if level_loss is None else level_loss + aux_loss
+
+        if _should_compute_erank(self, stage):
+            erank_src = output.get(f"h_dense_{level}", emb)
+            erank_mask = output[f"valid_mask_{level - 1}"] if f"h_dense_{level}" in output else vm
+            output[f"erank{level_suffix}"] = compute_effective_rank(
+                erank_src, mask=erank_mask, center=False
+            )
+
+        sadl_cfg = level_cfg.get("sadl", None)
+        if sadl_cfg and bool(sadl_cfg.get("enabled", False)):
+            sadl_weight = float(sadl_cfg.get("weight", 0.01))
+            s_loss = sadl_supply_loss(emb, mask=vm)
+            output[f"sadl_loss{level_suffix}"] = s_loss
+            level_loss = (
+                s_loss * sadl_weight if level_loss is None else level_loss + sadl_weight * s_loss
+            )
+
+        if level_loss is None:
+            continue
+        output[f"loss{level_suffix}"] = level_loss
+        _check_finite_level_loss(self, level_loss, level, stage, cfg)
+        total_loss = level_loss if total_loss is None else total_loss + level_loss
+
+    if ddp_zero_touch is not None:
+        total_loss = total_loss + ddp_zero_touch
+
+    eranks = [
+        output[f"erank_level{lvl}"]
+        for lvl in range(1, int(cfg.num_levels) + 1)
+        if f"erank_level{lvl}" in output
+    ]
+    if eranks:
+        output["erank_min"] = torch.stack(eranks).min()
+
+    output["loss"] = total_loss
+
+    metrics_dict = {
+        f"{stage}/{k}": v.detach()
+        for k, v in output.items()
+        if (
+            "loss" in k
+            or k.startswith("erank")
+            or k.startswith("boundary_rate")
+            or k.startswith("mean_chunk_len")
+        )
+        and torch.is_tensor(v)
+        and v.ndim == 0
+    }
+    self.log_dict(metrics_dict, on_step=True, sync_dist=(stage != "fit"))
+    return output
+
+
 def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     """Encode HJEPA inputs, predict next states, and compute per-level losses."""
     normalize_batch(batch)
+
+    if getattr(self.model, "dynamic_chunking", False):
+        return _nadijepa_forward(self, batch, stage, cfg)
 
     output = self.model.encode_hierarchical(batch)
 
@@ -360,6 +518,7 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
 
 def create_world_model(cfg):
     from loss import InverseDynamicsLoss, InverseDynamicsModel, SIGReg
+    from models.dynamic_chunking import CausalSegmentActionPooler, DynamicChunkStage
     from models.encoders.build_encoder import build_encoder
     from models.encoders.seq_encoder import SequenceEncoder, SequenceMLPEncoder
     from models.hjepa import HJEPA
@@ -367,7 +526,12 @@ def create_world_model(cfg):
     from models.module import Embedder, build_projector
     from models.predictors.predictors import ARPredictor, CausalTransformerPredictor
 
+    dynamic_chunking = bool(cfg.get("dynamic_chunking", False))
+    nadi_cfg = cfg.get("nadijepa", {}) or {}
+    mamba_backend = str(nadi_cfg.get("mamba_backend", "auto"))
+
     jepas = []
+    dc_stages = []
     embed_dims = {}
     pixel_embed_dims = {}
     proprio_embed_dims = {}
@@ -476,15 +640,29 @@ def create_world_model(cfg):
 
         action_encoder = None
         queue_size = 0
+        action_queue_dim = None
         if "action_encoder" in level_cfg:
             action_encoder_kwargs = dict(level_cfg.action_encoder)
             queue_size = int(action_encoder_kwargs.pop("queue_size", 0))
-            if action_encoder_kwargs.pop("type", "sequence") == "mlp":
+            ae_type = action_encoder_kwargs.pop(
+                "type", "causal_segment" if (dynamic_chunking and level >= 2) else "sequence"
+            )
+            if ae_type == "causal_segment":
+                action_encoder = CausalSegmentActionPooler(
+                    input_dim=int(action_encoder_kwargs.get("input_dim", embed_dims[level - 1])),
+                    output_dim=int(action_encoder_kwargs.get("output_dim", 4)),
+                    d_model=int(action_encoder_kwargs.get("d_model", 128)),
+                    nhead=int(action_encoder_kwargs.get("nhead", 4)),
+                    ffn_dim=int(action_encoder_kwargs.get("ffn_dim", 256)),
+                    dropout=float(action_encoder_kwargs.get("dropout", 0.0)),
+                )
+            elif ae_type == "mlp":
                 action_encoder = SequenceMLPEncoder(
                     temporal_stride=int(level_cfg.get("stride", 1)), **action_encoder_kwargs
                 )
             else:
                 action_encoder = SequenceEncoder(**action_encoder_kwargs)
+            action_queue_dim = int(getattr(action_encoder, "output_dim", 0)) or None
 
         action_embed_kwargs = dict(level_cfg.get("action_embed", {}))
         if action_embed_kwargs.pop("type", None) == "identity":
@@ -504,10 +682,36 @@ def create_world_model(cfg):
             action_encoder=action_encoder,
             level=level,
             action_queue_size=queue_size,
+            action_queue_dim=action_queue_dim,
             temporal_stride=int(level_cfg.get("stride", 1)),
             temporal_window_size=int(level_cfg.get("window_size", 1)),
             target_length=target_length,
         )
+
+        if dynamic_chunking and level >= 2:
+            stage_cfg = level_cfg.get("dc", {}) or {}
+            dc_stages.append(
+                DynamicChunkStage(
+                    level=level,
+                    d_model=embed_dim,
+                    d_prev=embed_dims[level - 1],
+                    action_dim_prev=embed_dims[level - 1],
+                    macro_action_dim=int(action_queue_dim or 4),
+                    target_ratio=float(
+                        stage_cfg.get("target_ratio", nadi_cfg.get("target_ratio", 2.0))
+                    ),
+                    enc_layers=int(stage_cfg.get("enc_layers", nadi_cfg.get("enc_layers", 2))),
+                    dec_layers=int(stage_cfg.get("dec_layers", nadi_cfg.get("dec_layers", 1))),
+                    d_state=int(stage_cfg.get("d_state", nadi_cfg.get("d_state", 64))),
+                    d_conv=int(stage_cfg.get("d_conv", nadi_cfg.get("d_conv", 4))),
+                    expand=int(stage_cfg.get("expand", nadi_cfg.get("expand", 2))),
+                    headdim=int(stage_cfg.get("headdim", nadi_cfg.get("headdim", 64))),
+                    ngroups=int(stage_cfg.get("ngroups", nadi_cfg.get("ngroups", 1))),
+                    chunk_size=int(stage_cfg.get("chunk_size", nadi_cfg.get("chunk_size", 64))),
+                    duration_hidden_dim=int(stage_cfg.get("duration_hidden_dim", 128)),
+                    mamba_backend=str(stage_cfg.get("mamba_backend", mamba_backend)),
+                )
+            )
 
         if float(level_cfg.get("idm_coeff", 0.0)) > 0:
             jepa.idm_loss_fn = InverseDynamicsLoss(
@@ -520,7 +724,13 @@ def create_world_model(cfg):
 
         jepas.append(jepa)
 
-    world_model = HJEPA(jepas=jepas)
+    world_model = HJEPA(
+        jepas=jepas,
+        dc_stages=dc_stages if dynamic_chunking else None,
+        dynamic_chunking=dynamic_chunking,
+        use_topdown_adaln=bool(nadi_cfg.get("use_topdown_adaln", True)),
+        use_chunk_context_residual=bool(nadi_cfg.get("use_chunk_context_residual", True)),
+    )
     world_model.embed_dims = embed_dims
     world_model.pixel_embed_dims = pixel_embed_dims
     world_model.proprio_embed_dims = proprio_embed_dims

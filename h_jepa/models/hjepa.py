@@ -13,7 +13,14 @@ class HJEPA(nn.Module):
 			jepas[1] is level 2, etc.
 	"""
 
-	def __init__(self, jepas: Sequence[nn.Module]):
+	def __init__(
+		self,
+		jepas: Sequence[nn.Module],
+		dc_stages: Sequence[nn.Module] | None = None,
+		dynamic_chunking: bool = False,
+		use_topdown_adaln: bool = True,
+		use_chunk_context_residual: bool = True,
+	):
 		super().__init__()
 
 		if not isinstance(jepas, Sequence):
@@ -30,6 +37,277 @@ class HJEPA(nn.Module):
 
 		# ModuleList ensures every JEPA is registered as a submodule.
 		self.jepas = nn.ModuleList(jepas)
+		self.dynamic_chunking = bool(dynamic_chunking)
+		self.use_topdown_adaln = bool(use_topdown_adaln)
+		self.use_chunk_context_residual = bool(use_chunk_context_residual)
+		self.dc_stages = nn.ModuleList(dc_stages) if dc_stages is not None else nn.ModuleList()
+
+	def get_dc_stage(self, level: int) -> nn.Module:
+		"""Get the DynamicChunkStage for 1-based upper level l >= 2."""
+		if level < 2 or level > self.num_levels:
+			raise IndexError(f"DC stage level must be in [2, {self.num_levels}], got {level}")
+		return self.dc_stages[level - 2]
+
+	def encode_pointwise_all_levels(
+		self,
+		pixels: torch.Tensor,
+		proprio: torch.Tensor | None = None,
+	) -> dict[int, torch.Tensor]:
+		"""Pointwise single-frame or batched bottom-up state encoding E^(1)->...->E^(L).
+
+		Args:
+			pixels: (B, T, C, H, W) or (B, C, H, W)
+			proprio: Optional (B, T, D_p) or (B, D_p)
+		Returns:
+			dict mapping 1-based level -> embedding tensor matching input rank.
+		"""
+		squeeze_t = pixels.ndim == 4
+		pix = pixels.unsqueeze(1) if squeeze_t else pixels
+		info = {"pixels": pix}
+		if proprio is not None:
+			info["proprio"] = proprio.unsqueeze(1) if squeeze_t else proprio
+
+		l1_out = self.jepas[0].encode(info, key="pixels")
+		embeds: dict[int, torch.Tensor] = {1: l1_out["embed_0"]}
+		prev_pixel = l1_out.get("pixel_embed_0")
+		prev_proprio = l1_out.get("proprio_embed_0")
+
+		for level in range(2, self.num_levels + 1):
+			jepa = self.jepas[level - 1]
+			if self._level_uses_proprio(level):
+				l_in = {
+					"pixel_in": prev_pixel,
+					jepa.encoder.proprio_key: prev_proprio,
+				}
+				l_out = jepa.encode(l_in, key="pixel_in", chunk_temporal_inputs=False)
+				prev_pixel = l_out.get("pixel_embed_0")
+				prev_proprio = l_out.get("proprio_embed_0")
+			else:
+				l_out = jepa.encode(
+					{"state_in": embeds[level - 1]},
+					key="state_in",
+					chunk_temporal_inputs=False,
+				)
+			embeds[level] = l_out["embed_0"]
+
+		if squeeze_t:
+			return {lvl: z[:, 0] for lvl, z in embeds.items()}
+		return embeds
+
+	def forward_dynamic_chunking(
+		self,
+		info: dict,
+		*,
+		forced_boundaries: dict[int, torch.Tensor] | None = None,
+	) -> dict:
+		"""Execute NadiJEPA's strictly two-pass recursive U-Net forward (Pass 1 bottom-up, Pass 2 top-down)."""
+		from .dynamic_chunking import (
+			compression_ratio_loss,
+			gather_and_pad,
+			log_duration_loss,
+			shift_prev_actions,
+		)
+		from .module import build_causal_padding_mask
+
+		level_info = self._collect_level_info(info, 1)
+		self._add_level_target_aliases(level_info, 1)
+		pixels = level_info["pixels"]
+		B, T1 = pixels.shape[:2]
+		device = pixels.device
+
+		vm1 = level_info.get("valid_mask")
+		if vm1 is None:
+			vm1 = torch.ones(B, T1, device=device, dtype=torch.bool)
+		else:
+			vm1 = vm1.to(device=device, dtype=torch.bool)
+
+		# ---------------- PASS 1: BOTTOM-UP ENCODING & DYNAMIC CHUNKING ----------------
+		l1_in = {"pixels": pixels, "action": level_info["action"], "valid_mask": vm1}
+		if "proprio" in level_info:
+			l1_in["proprio"] = level_info["proprio"]
+		l1_out = self.jepas[0].encode(l1_in, key="pixels")
+
+		out: dict = dict(info)
+		out["embed_1"] = l1_out["embed_0"]
+		if "pixel_embed_0" in l1_out:
+			out["pixel_embed_1"] = l1_out["pixel_embed_0"]
+		if "proprio_embed_0" in l1_out:
+			out["proprio_embed_1"] = l1_out["proprio_embed_0"]
+		out["action_1"] = l1_out["action_0"]
+		out["valid_mask_1"] = vm1
+
+		stage_cache: dict[int, dict] = {}
+		for level in range(2, self.num_levels + 1):
+			jepa = self.jepas[level - 1]
+			stage = self.get_dc_stage(level)
+			vm_prev = out[f"valid_mask_{level - 1}"]
+			a_emb_prev = out[f"action_{level - 1}"]
+			T_prev = vm_prev.size(1)
+
+			# Pointwise slow state Y^(l) = E^(l)(Z^(l-1)) over valid lower tokens
+			if self._level_uses_proprio(level):
+				enc_in = {
+					"state_in": out[f"pixel_embed_{level - 1}"],
+					jepa.encoder.proprio_key: out[f"proprio_embed_{level - 1}"],
+				}
+			else:
+				enc_in = {"state_in": out[f"embed_{level - 1}"]}
+			enc_out = jepa.encoder.encode_info(
+				enc_in, key="state_in", allow_cls_token=True, valid_mask=vm_prev
+			)
+			y_dense = enc_out["embed"].reshape(B, T_prev, -1)
+			y_pixel = (
+				enc_out["pixel_embed"].reshape(B, T_prev, -1)
+				if "pixel_embed" in enc_out
+				else None
+			)
+			y_proprio = (
+				enc_out["proprio_embed"].reshape(B, T_prev, -1)
+				if "proprio_embed" in enc_out
+				else None
+			)
+
+			# Outer Mamba-2 encoder + cosine router
+			a_prev_shifted = shift_prev_actions(a_emb_prev, T_prev)
+			h_dense = stage.outer_encoder(y_dense, a_prev_shifted, valid_mask=vm_prev)
+			p_dense, b_dense = stage.router(h_dense, valid_mask=vm_prev)
+			if forced_boundaries is not None and level in forced_boundaries:
+				b_dense = forced_boundaries[level].to(device=device, dtype=torch.bool) & vm_prev
+
+			gathered = gather_and_pad(y_dense, h_dense, p_dense, b_dense, valid_mask=vm_prev)
+			K_l = gathered.z_chk.size(1)
+
+			# Gather pixel/proprio streams too if fusion encoder is active
+			if y_pixel is not None:
+				idx_p = gathered.t_idx.unsqueeze(-1).expand(-1, -1, y_pixel.size(-1))
+				out[f"pixel_embed_{level}"] = y_pixel.gather(1, idx_p) * gathered.chunk_mask.unsqueeze(-1)
+			if y_proprio is not None:
+				idx_pr = gathered.t_idx.unsqueeze(-1).expand(-1, -1, y_proprio.size(-1))
+				out[f"proprio_embed_{level}"] = y_proprio.gather(1, idx_pr) * gathered.chunk_mask.unsqueeze(-1)
+
+			# 1-layer Causal Segment-Masked Transformer action pooler A^(l)
+			a_chk_raw, a_pref = jepa.action_encoder(
+				a_emb_prev, b_dense, gathered.t_idx, gathered.chunk_mask
+			)
+			if K_l >= 2:
+				jepa._update_latent_action_queue(
+					a_chk_raw, durations=gathered.dt, valid_mask=gathered.trans_mask
+				)
+				a_emb_l = jepa.action_embed(a_chk_raw) * gathered.trans_mask.to(
+					dtype=a_chk_raw.dtype
+				).unsqueeze(-1)
+			else:
+				a_emb_l = y_dense.new_zeros((B, 0, y_dense.size(-1)))
+
+			out[f"embed_{level}"] = gathered.z_chk
+			out[f"action_{level}"] = a_emb_l
+			out[f"macro_action_raw_{level}"] = a_chk_raw
+			out[f"valid_mask_{level}"] = gathered.chunk_mask
+			out[f"trans_mask_{level}"] = gathered.trans_mask
+			out[f"router_p_{level}"] = p_dense
+			out[f"router_b_{level}"] = b_dense
+			out[f"chunk_dt_{level}"] = gathered.dt
+			out[f"chunk_t_idx_{level}"] = gathered.t_idx
+			out[f"h_dense_{level}"] = h_dense
+
+			stage_cache[level] = {
+				"y_dense": y_dense,
+				"a_prev_shifted": a_prev_shifted,
+				"p_dense": p_dense,
+				"b_dense": b_dense,
+				"gathered": gathered,
+				"a_chk_raw": a_chk_raw,
+				"a_pref": a_pref,
+			}
+
+		# ---------------- PASS 2: TOP-DOWN PREDICTION, DECHUNKING & ADALN ----------------
+		c_topdown: torch.Tensor | None = None
+		upper_stage: nn.Module | None = None
+
+		for level in range(self.num_levels, 0, -1):
+			jepa = self.jepas[level - 1]
+			z_l = out[f"embed_{level}"]
+			a_l = out[f"action_{level}"]
+			vm_l = out[f"valid_mask_{level}"]
+			K_l = z_l.size(1)
+
+			if K_l >= 2:
+				trans_mask = vm_l[:, :-1] & vm_l[:, 1:]
+				# Optional dual-stream chunk context residual (Section 3.2D)
+				if level >= 2 and self.use_chunk_context_residual:
+					stage = self.get_dc_stage(level)
+					h_chk = stage_cache[level]["gathered"].h_chk[:, :-1]
+					if self.training:
+						m_drop = torch.empty(B, K_l - 1, 1, device=device, dtype=z_l.dtype)
+						m_drop[:, 0:1] = (torch.rand(B, 1, 1, device=device) < 0.8).to(z_l.dtype)
+						if K_l - 1 > 1:
+							m_drop[:, 1:] = (torch.rand(B, K_l - 2, 1, device=device) < 0.5).to(z_l.dtype)
+					else:
+						m_drop = torch.zeros(B, K_l - 1, 1, device=device, dtype=z_l.dtype)
+						m_drop[:, 0:1] = 1.0
+					x_pred = z_l[:, :-1] + m_drop * stage.zero_proj_in(h_chk)
+				else:
+					x_pred = z_l[:, :-1]
+
+				cond = a_l[:, : K_l - 1]
+				if c_topdown is not None and upper_stage is not None and self.use_topdown_adaln:
+					cond = cond + upper_stage.zero_proj_adaln(c_topdown[:, : K_l - 1])
+
+				attn_mask = build_causal_padding_mask(vm_l[:, :-1])
+				z_hat = jepa.predict(x_pred, cond, attn_mask=attn_mask)
+			else:
+				trans_mask = vm_l.new_zeros((B, 0))
+				z_hat = z_l[:, :0]
+
+			out[f"pred_{level}"] = z_hat
+			out[f"trans_mask_{level}"] = trans_mask
+
+			if level >= 2:
+				stage = self.get_dc_stage(level)
+				sc = stage_cache[level]
+				gathered = sc["gathered"]
+				vm_prev = out[f"valid_mask_{level - 1}"]
+
+				loss_ratio, emp_rate = compression_ratio_loss(
+					sc["p_dense"], sc["b_dense"], vm_prev, target_ratio=stage.target_ratio
+				)
+				out[f"ratio_loss_level{level}"] = loss_ratio
+				out[f"boundary_rate_level{level}"] = emp_rate
+
+				if K_l >= 2 and bool(gathered.trans_mask.any().item()):
+					pred_dur = stage.duration_head(z_l[:, :-1], sc["a_chk_raw"])
+					loss_dur = log_duration_loss(pred_dur, gathered.dt, gathered.trans_mask)
+					out[f"pred_dur_{level}"] = pred_dur
+					w_dt = gathered.trans_mask.float()
+					out[f"mean_chunk_len_level{level}"] = (
+						(gathered.dt.float() * w_dt).sum() / w_dt.sum().clamp_min(1.0)
+					).detach()
+				else:
+					loss_dur = z_l.sum() * 0.0
+					for p in stage.duration_head.parameters():
+						if p.requires_grad:
+							loss_dur = loss_dur + p.sum() * 0.0
+					out[f"mean_chunk_len_level{level}"] = z_l.new_tensor(float(vm_prev.size(1)))
+				out[f"dur_loss_level{level}"] = loss_dur
+
+				c_next, u_bar, loss_dechunk = stage.dechunker(
+					z_chk=z_l,
+					z_hat=z_hat,
+					p_chk=gathered.p_chk,
+					p_full=sc["p_dense"],
+					b_full=sc["b_dense"],
+					a_prev_full=sc["a_prev_shifted"],
+					valid_mask_prev=vm_prev,
+					y_target_full=sc["y_dense"],
+				)
+				out[f"u_bar_{level}"] = u_bar
+				out[f"c_topdown_{level}_to_{level - 1}"] = c_next
+				out[f"dechunk_loss_level{level}"] = loss_dechunk
+
+				c_topdown = c_next
+				upper_stage = stage
+
+		return out
 
 	@property
 	def num_levels(self) -> int:
