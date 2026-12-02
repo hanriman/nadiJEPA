@@ -11,11 +11,14 @@ def init_module_weights(m, std=0.02):
 
 
 class SIGReg(torch.nn.Module):
-    """Sketch Isotropic Gaussian Regularizer (ECF means averaged across DDP ranks)"""
+    """Sketch Isotropic Gaussian Regularizer with float32 safety, DDP broadcast,
+    coalesced straight-through all-reduce, and valid-count-weighted masked support.
+    """
 
-    def __init__(self, knots=17, num_proj=1024):
+    def __init__(self, knots=17, num_proj=1024, n_min=16):
         super().__init__()
-        self.num_proj = num_proj
+        self.num_proj = int(num_proj)
+        self.n_min = int(n_min)
         t = torch.linspace(0, 3, knots, dtype=torch.float32)
         dt = 3 / (knots - 1)
         weights = torch.full((knots,), 2 * dt, dtype=torch.float32)
@@ -25,26 +28,186 @@ class SIGReg(torch.nn.Module):
         self.register_buffer("phi", window)
         self.register_buffer("weights", weights * window)
 
-    def forward(self, proj):
-        """
-        proj: (T, B, D)
-        """
-        A = torch.randn(proj.size(-1), self.num_proj, device=proj.device)
-        A = A.div_(A.norm(p=2, dim=0))
-        x_t = (proj @ A).unsqueeze(-1) * self.t
-        cos, sin = x_t.cos().mean(-3), x_t.sin().mean(-3)
-        n = proj.size(-2)
+    def _sample_projections(self, dim: int, device: torch.device) -> torch.Tensor:
+        A = torch.randn(dim, self.num_proj, device=device, dtype=torch.float32)
         if torch.distributed.is_available() and torch.distributed.is_initialized():
-            # untracked by autograd: each rank backprops its local ECF, DDP's grad average
-            # then yields the gradient of the global statistic
-            world_size = torch.distributed.get_world_size()
-            for ecf in (cos, sin):
-                torch.distributed.all_reduce(ecf)
-                ecf.data.div_(world_size)
-            n = n * world_size
-        err = (cos - self.phi).square() + sin.square()
-        statistic = (err @ self.weights) * n
-        return statistic.mean()
+            torch.distributed.broadcast(A, src=0)
+        return A / A.norm(p=2, dim=0).clamp_min(1e-12)
+
+    def forward(
+        self,
+        proj: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        n_min: int | None = None,
+        proj_matrix: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Args:
+            proj: (T, B, D) when mask is None (baseline H-JEPA layout),
+                  (N, D) for flat unmasked rows, or (..., D) matching mask shape.
+            mask: Optional bool tensor of shape matching proj.shape[:-1]. When set,
+                  computes flattened valid-count-weighted SIGReg over proj[mask].
+            n_min: Minimum global valid rows required when mask is provided.
+            proj_matrix: Optional (D, num_proj) unit projection matrix (for deterministic tests).
+        """
+        device_type = proj.device.type if proj.device.type in ("cuda", "cpu") else "cpu"
+        min_rows = self.n_min if n_min is None else int(n_min)
+        is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+        world_size = torch.distributed.get_world_size() if is_dist else 1
+
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            proj_f = proj.float()
+            dim = proj_f.size(-1)
+            A = (
+                proj_matrix.to(device=proj_f.device, dtype=torch.float32)
+                if proj_matrix is not None
+                else self._sample_projections(dim, proj_f.device)
+            )
+            t = self.t.to(device=proj_f.device, dtype=torch.float32)
+            phi = self.phi.to(device=proj_f.device, dtype=torch.float32)
+            weights = self.weights.to(device=proj_f.device, dtype=torch.float32)
+
+            if mask is not None:
+                m = mask.to(device=proj_f.device, dtype=torch.bool)
+                valid_proj = proj_f[m]  # (n_local, D)
+                n_local = int(valid_proj.size(0))
+                if n_local > 0:
+                    x_t = (valid_proj @ A).unsqueeze(-1) * t  # (n_local, M, K)
+                    cos_local = x_t.cos().mean(dim=0)
+                    sin_local = x_t.sin().mean(dim=0)
+                else:
+                    zero_scalar = proj_f.sum() * 0.0
+                    cos_local = zero_scalar + torch.zeros(
+                        self.num_proj, t.numel(), device=proj_f.device, dtype=torch.float32
+                    )
+                    sin_local = zero_scalar + torch.zeros(
+                        self.num_proj, t.numel(), device=proj_f.device, dtype=torch.float32
+                    )
+
+                if is_dist:
+                    with torch.no_grad():
+                        packed = torch.cat(
+                            [
+                                torch.tensor([float(n_local)], device=proj_f.device, dtype=torch.float32),
+                                (cos_local.detach() * float(n_local)).reshape(-1),
+                                (sin_local.detach() * float(n_local)).reshape(-1),
+                            ]
+                        )
+                        torch.distributed.all_reduce(packed)
+                        n_global = float(packed[0].item())
+                        num_ecf = cos_local.numel()
+                        if n_global > 0.0:
+                            cos_global = packed[1 : 1 + num_ecf].view_as(cos_local) / n_global
+                            sin_global = packed[1 + num_ecf :].view_as(sin_local) / n_global
+                        else:
+                            cos_global = cos_local.detach()
+                            sin_global = sin_local.detach()
+                    if n_global < min_rows:
+                        return proj_f.sum() * 0.0
+                    # Scale local rank's STE contribution by (world_size * n_local / n_global)
+                    # so DDP's 1/world_size grad averaging recovers exact global-batch gradients
+                    # even when ranks have uneven valid chunk counts.
+                    scale_r = float(world_size) * float(n_local) / n_global
+                    cos_scaled = scale_r * cos_local
+                    sin_scaled = scale_r * sin_local
+                    cos = cos_scaled + (cos_global - cos_scaled.detach())
+                    sin = sin_scaled + (sin_global - sin_scaled.detach())
+                    n_total = n_global
+                else:
+                    if n_local < min_rows:
+                        return proj_f.sum() * 0.0
+                    cos, sin = cos_local, sin_local
+                    n_total = float(n_local)
+
+                err = (cos - phi).square() + sin.square()
+                statistic = (err @ weights) * n_total
+                return statistic.mean()
+
+            # Unmasked path: supports both (T, B, D) baseline layout and (N, D) flat layout.
+            x_t = (proj_f @ A).unsqueeze(-1) * t
+            sample_dim = -3 if proj_f.ndim >= 3 else 0
+            cos_local = x_t.cos().mean(dim=sample_dim)
+            sin_local = x_t.sin().mean(dim=sample_dim)
+            n_local = int(proj_f.size(-2))
+
+            if is_dist:
+                with torch.no_grad():
+                    packed = torch.cat(
+                        [
+                            torch.tensor([float(n_local)], device=proj_f.device, dtype=torch.float32),
+                            (cos_local.detach() * float(n_local)).reshape(-1),
+                            (sin_local.detach() * float(n_local)).reshape(-1),
+                        ]
+                    )
+                    torch.distributed.all_reduce(packed)
+                    n_global = float(packed[0].item())
+                    num_ecf = cos_local.numel()
+                    cos_global = packed[1 : 1 + num_ecf].view_as(cos_local) / n_global
+                    sin_global = packed[1 + num_ecf :].view_as(sin_local) / n_global
+                scale_r = float(world_size) * float(n_local) / n_global
+                cos_scaled = scale_r * cos_local
+                sin_scaled = scale_r * sin_local
+                cos = cos_scaled + (cos_global - cos_scaled.detach())
+                sin = sin_scaled + (sin_global - sin_scaled.detach())
+                n_total = n_global
+            else:
+                cos, sin = cos_local, sin_local
+                n_total = float(n_local)
+
+            err = (cos - phi).square() + sin.square()
+            statistic = (err @ weights) * n_total
+            return statistic.mean()
+
+
+@torch.no_grad()
+def compute_effective_rank(
+    features: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    center: bool = False,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """Compute uncentered RankMe effective rank in float32.
+
+    Args:
+        features: Tensor of shape (..., D).
+        mask: Optional boolean mask of shape features.shape[:-1].
+        center: False by default (uncentered RankMe per NadiJEPA spec).
+    """
+    device_type = features.device.type if features.device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=device_type, enabled=False):
+        x = features.detach().float()
+        if mask is not None:
+            x = x[mask.to(device=x.device, dtype=torch.bool)]
+        else:
+            x = x.reshape(-1, x.size(-1))
+        if x.size(0) < 2:
+            return x.new_tensor(0.0)
+        if center:
+            x = x - x.mean(dim=0, keepdim=True)
+        # Use Gram/covariance or direct SVD; svdvals is fast for D <= 384.
+        s = torch.linalg.svdvals(x)
+        p = s / s.sum().clamp_min(eps)
+        entropy = -(p * p.clamp_min(eps).log()).sum()
+        return entropy.exp()
+
+
+def sadl_supply_loss(
+    features: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Zero-parameter SADL-style log-variance supply guard against rank collapse."""
+    device_type = features.device.type if features.device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=device_type, enabled=False):
+        x = features.float()
+        if mask is not None:
+            x = x[mask.to(device=x.device, dtype=torch.bool)]
+        else:
+            x = x.reshape(-1, x.size(-1))
+        if x.size(0) < 2:
+            return features.sum() * 0.0
+        std = x.var(dim=0, unbiased=False).add(eps).sqrt()
+        return F.relu(1.0 - std).mean()
 
 
 class InverseDynamicsModel(nn.Module):

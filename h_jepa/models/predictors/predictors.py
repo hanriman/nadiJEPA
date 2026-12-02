@@ -19,11 +19,18 @@ class ARPredictor(nn.Module):
         dim_head=64,
         dropout=0.0,
         emb_dropout=0.0,
+        max_seq_len=None,
+        use_rope: bool = False,
     ):
         super().__init__()
         from ..module import ConditionalBlock, Transformer
 
-        self.pos_embedding = nn.Parameter(torch.randn(1, num_frames, input_dim))
+        pos_len = int(max_seq_len) if max_seq_len is not None else int(num_frames)
+        self.max_seq_len = pos_len
+        self.use_rope = bool(use_rope)
+        self.pos_embedding = (
+            None if self.use_rope else nn.Parameter(torch.randn(1, pos_len, input_dim))
+        )
         self.dropout = nn.Dropout(emb_dropout)
         self.transformer = Transformer(
             input_dim,
@@ -35,17 +42,25 @@ class ARPredictor(nn.Module):
             mlp_dim,
             dropout,
             block_class=ConditionalBlock,
+            use_rope=self.use_rope,
         )
 
-    def forward(self, x, c):
+    def forward(self, x, c, attn_mask=None):
         """
         x: (B, T, d)
         c: (B, T, act_dim)
+        attn_mask: Optional boolean causal+padding mask (B, 1, T, T).
         """
         T = x.size(1)
-        x = x + self.pos_embedding[:, :T]
+        if self.pos_embedding is not None:
+            if T > self.pos_embedding.size(1):
+                raise ValueError(
+                    f"Sequence length T={T} exceeds pos_embedding length "
+                    f"{self.pos_embedding.size(1)}. Increase max_seq_len or enable use_rope."
+                )
+            x = x + self.pos_embedding[:, :T]
         x = self.dropout(x)
-        x = self.transformer(x, c)
+        x = self.transformer(x, c, attn_mask=attn_mask)
         return x
 
 

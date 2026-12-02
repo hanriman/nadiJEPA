@@ -90,9 +90,15 @@ def get_dataset(cfg, dataset_name):
     )
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def save_eval_config(results_dir: Path, cfg: DictConfig) -> Path:
     config_path = results_dir / "eval_config.yaml"
-    config_path.write_text(OmegaConf.to_yaml(cfg, resolve=True))
+    _atomic_write_text(config_path, OmegaConf.to_yaml(cfg, resolve=True))
     return config_path
 
 
@@ -341,12 +347,21 @@ def _run_chunked_eval(
     callables = OmegaConf.to_container(cfg.eval.get("callables"), resolve=True)
     chunk_dir = results_dir / "chunks"
     chunk_dir.mkdir(parents=True, exist_ok=True)
+    all_chunk_starts = list(range(0, n, chunk_size))
     chunk_paths = {
-        s: chunk_dir / f"tasks_{s:03d}-{min(s + chunk_size, n):03d}.json" for s in range(0, n, chunk_size)
+        s: chunk_dir / f"tasks_{s:03d}-{min(s + chunk_size, n):03d}.json" for s in all_chunk_starts
     }
+    num_shards = max(1, int(cfg.eval.get("num_shards", 1)))
+    shard_idx = int(cfg.eval.get("shard_idx", 0))
+    if shard_idx < 0 or shard_idx >= num_shards:
+        raise ValueError(f"eval.shard_idx={shard_idx} out of range for eval.num_shards={num_shards}")
+    assigned_starts = [
+        s for i, s in enumerate(all_chunk_starts) if (i % num_shards) == shard_idx
+    ]
 
     policy, gens = None, []
-    for start, path in chunk_paths.items():
+    for start in assigned_starts:
+        path = chunk_paths[start]
         if path.exists():
             continue
         end = min(start + chunk_size, n)
@@ -388,6 +403,14 @@ def _run_chunked_eval(
         os.replace(tmp, path)  # atomic: a preemption never leaves a partial chunk file
         print(f"tasks {start}-{end}: success_rate {metrics['success_rate']:.1f}")
 
+    missing_chunks = [p for p in chunk_paths.values() if not p.exists()]
+    if missing_chunks and num_shards > 1:
+        print(
+            f"Shard {shard_idx}/{num_shards} finished its assigned chunks; "
+            f"{len(missing_chunks)} sibling chunk(s) still pending before metrics.yaml aggregation."
+        )
+        return {"shard_idx": shard_idx, "num_shards": num_shards, "pending_chunks": len(missing_chunks)}
+
     chunks = [json.loads(p.read_text()) for p in chunk_paths.values()]
     successes = np.concatenate([np.asarray(c["episode_successes"], dtype=bool) for c in chunks])
     steps = np.concatenate([np.asarray(c["steps_to_success"], dtype=np.float64) for c in chunks])
@@ -407,11 +430,11 @@ def _run_chunked_eval(
         "evaluation_time": sum(c["evaluation_time"] for c in chunks),
         "chunk_size": chunk_size,
     }
-    (results_dir / "metrics.yaml").write_text(OmegaConf.to_yaml(metrics_to_save))
+    _atomic_write_text(results_dir / "metrics.yaml", OmegaConf.to_yaml(metrics_to_save))
     print(metrics_to_save)
     solve_records = [r for c in chunks for r in c["solve_records"]]
     if solve_records:
-        (results_dir / "planning_compute.json").write_text(json.dumps(solve_records))
+        _atomic_write_text(results_dir / "planning_compute.json", json.dumps(solve_records))
     return metrics_to_save
 
 

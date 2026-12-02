@@ -31,12 +31,35 @@ from data import (
 )
 
 # uuid
+from datetime import datetime, timedelta
 import uuid
-from datetime import datetime
 
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+def _is_rank_zero() -> bool:
+    return int(os.environ.get("RANK", "0")) == 0 and int(
+        os.environ.get("LOCAL_RANK", "0")
+    ) == 0
+
+
+def _resolve_trainer_precision(precision: str) -> str:
+    if str(precision).lower() != "auto":
+        return str(precision)
+    if not torch.cuda.is_available():
+        return "32-true"
+    major, _ = torch.cuda.get_device_capability(0)
+    if major >= 8 and torch.cuda.is_bf16_supported(including_emulation=False):
+        return "bf16-mixed"
+    return "16-mixed"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    tmp_path.write_text(text)
+    os.replace(tmp_path, path)
 
 
 class GradClipModule(spt.Module):
@@ -191,6 +214,13 @@ def run(cfg):
     val_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
     val_cfg["shuffle"] = True
     val_cfg["drop_last"] = False
+    # Never keep idle val workers pinned in /dev/shm after sanity validation.
+    val_cfg["persistent_workers"] = False
+    if int(val_cfg.get("num_workers", 0)) > 0:
+        if val_cfg.get("prefetch_factor") is not None:
+            val_cfg["prefetch_factor"] = min(2, int(val_cfg["prefetch_factor"]))
+    else:
+        val_cfg["prefetch_factor"] = None
     val = DataLoader(val_dataset, **val_cfg)
 
     ##############################
@@ -221,12 +251,13 @@ def run(cfg):
                 module,
             )
 
+    scheduler_interval = "step" if warmup_ratio is not None else "epoch"
     for model_name in models.keys():
         optimizers[f"{model_name}_opt"] = {
             "modules": str(model_name),
             "optimizer": hjepa_optimizer,
             "scheduler": scheduler,
-            "interval": "epoch",
+            "interval": scheduler_interval,
         }
 
     data_module = spt.data.DataModule(train=train, val=val)
@@ -268,10 +299,10 @@ def run(cfg):
         logger = CSVLogger(save_dir=str(run_dir), name="lightning_logs")
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    with open(run_dir / "config.yaml", "w") as f:
-        OmegaConf.save(cfg, f)
-    normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
-    logging.info(f"Saved training normalizer artifact to {normalizer_path}")
+    if _is_rank_zero():
+        _atomic_write_text(run_dir / "config.yaml", OmegaConf.to_yaml(cfg))
+        normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
+        logging.info(f"Saved training normalizer artifact to {normalizer_path}")
 
     lr_callback = pl.pytorch.callbacks.LearningRateMonitor(logging_interval="step")
     object_dump_callback = ModelObjectCallBack(
@@ -306,10 +337,27 @@ def run(cfg):
     resume_file = run_dir / "lightning_resume" / "last.ckpt"
     resume_every = cfg.get("resume_every_n_steps", 2000)
     resume_callbacks = [ResumeCheckpoint(resume_file, resume_every)] if resume_every else []
-    spt.set(requeue_checkpoint=not resume_every)  # lightning_resume/ already holds the full state
+    # Only enable spt requeue_checkpoint on SLURM jobs (avoids 266 MiB/epoch last.ckpt bloat on Colab/Kaggle).
+    spt.set(requeue_checkpoint=bool(os.environ.get("SLURM_JOB_ID")) and not resume_every)
+
+    trainer_kwargs = OmegaConf.to_container(cfg.trainer, resolve=True)
+    trainer_kwargs["precision"] = _resolve_trainer_precision(
+        trainer_kwargs.get("precision", "auto")
+    )
+    ddp_timeout_sec = cfg.get("ddp_timeout_sec", None)
+    if (
+        trainer_kwargs.get("strategy") == "ddp"
+        and ddp_timeout_sec is not None
+    ):
+        from lightning.pytorch.strategies import DDPStrategy
+
+        trainer_kwargs["strategy"] = DDPStrategy(
+            find_unused_parameters=False,
+            timeout=timedelta(seconds=int(ddp_timeout_sec)),
+        )
 
     trainer = pl.Trainer(
-        **cfg.trainer,
+        **trainer_kwargs,
         callbacks=[
         *resume_callbacks,
         debug_cleanup_callback,
