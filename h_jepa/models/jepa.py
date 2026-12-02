@@ -164,6 +164,7 @@ class JEPA(nn.Module):
         action_encoder=None,
         level:int=1,
         action_queue_size: int = 0,
+        action_queue_dim: int | None = None,
         temporal_stride: int = 1,
         temporal_window_size: int = 1,
         target_length: int | None = None,
@@ -178,7 +179,9 @@ class JEPA(nn.Module):
         self.temporal_stride = int(temporal_stride)
         self.temporal_window_size = int(temporal_window_size)
         self.target_length = None if target_length is None else int(target_length)
-        self.configure_action_queue(action_queue_size)
+        if action_queue_dim is None and action_encoder is not None:
+            action_queue_dim = getattr(action_encoder, "output_dim", None)
+        self.configure_action_queue(action_queue_size, action_dim=action_queue_dim)
 
     def _state_windows(
         self,
@@ -304,65 +307,212 @@ class JEPA(nn.Module):
 
         return chunked
 
-    def configure_action_queue(self, queue_size: int = 0) -> None:
-        """Configure latent action queue used to initialize planner priors."""
-        queue_size = int(queue_size)
+    def configure_action_queue(
+        self, queue_size: int = 0, action_dim: int | None = None
+    ) -> None:
+        """Configure pre-allocated fixed-shape empirical ring buffers (DDP & strict-ckpt safe).
 
+        Stores:
+            latent_action_queue: (queue_size, action_dim) macro-actions
+            duration_queue: (queue_size,) chunk durations
+            queue_len: scalar int64 count of valid entries in [0, queue_size]
+            queue_ptr: scalar int64 ring write pointer
+        """
+        queue_size = int(queue_size)
         self.action_queue_size = queue_size
+        self.action_queue_dim = None if action_dim is None else int(action_dim)
         if queue_size == 0:
             self.latent_action_queue = None
+            self.duration_queue = None
+            self.queue_len = None
+            self.queue_ptr = None
             return
 
-        if "latent_action_queue" not in self._buffers:
-            self.register_buffer(
-                "latent_action_queue", torch.empty(0, 0), persistent=True
-            )
-        elif self.latent_action_queue is None:
-            self._buffers["latent_action_queue"] = torch.empty(0, 0)
+        if self.action_queue_dim is not None and self.action_queue_dim > 0:
+            act_buf = torch.zeros(queue_size, self.action_queue_dim, dtype=torch.float32)
+        else:
+            act_buf = torch.empty(0, 0, dtype=torch.float32)
+        dur_buf = torch.ones(queue_size, dtype=torch.float32) * float(self.temporal_stride)
+        len_buf = torch.zeros((), dtype=torch.long)
+        ptr_buf = torch.zeros((), dtype=torch.long)
 
-        queue = self.latent_action_queue
-        if torch.is_tensor(queue) and queue.ndim == 2 and queue.numel() > 0:
-            self._buffers["latent_action_queue"] = queue[-queue_size:]
+        for name, tensor in (
+            ("latent_action_queue", act_buf),
+            ("duration_queue", dur_buf),
+            ("queue_len", len_buf),
+            ("queue_ptr", ptr_buf),
+        ):
+            if name not in self._buffers:
+                self.register_buffer(name, tensor, persistent=True)
+            else:
+                self._buffers[name] = tensor
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # latent_action_queue grows during training, so a fresh model's empty (0,0)
-        # buffer can't receive a checkpoint's (queue_size, A_emb) tensor under strict
-        # load. Resize it to the saved shape before the parent copies into it.
-        key = prefix + "latent_action_queue"
-        if key in state_dict and "latent_action_queue" in self._buffers:
-            saved = state_dict[key]
-            self._buffers["latent_action_queue"] = saved.new_empty(saved.shape)
+        # Support loading both pre-allocated fixed-shape NadiJEPA checkpoints and legacy
+        # upstream H-JEPA checkpoints (which only saved variable-length `latent_action_queue`).
+        act_key = prefix + "latent_action_queue"
+        len_key = prefix + "queue_len"
+        ptr_key = prefix + "queue_ptr"
+        dur_key = prefix + "duration_queue"
+
+        if act_key in state_dict and "latent_action_queue" in self._buffers:
+            saved = state_dict[act_key]
+            if len_key not in state_dict:
+                # Legacy checkpoint: populate fixed buffer or resize cleanly
+                if (
+                    self.action_queue_size > 0
+                    and saved.ndim == 2
+                    and saved.size(0) <= self.action_queue_size
+                    and saved.numel() > 0
+                ):
+                    n = int(saved.size(0))
+                    full = saved.new_zeros((self.action_queue_size, saved.size(1)))
+                    full[:n] = saved
+                    state_dict[act_key] = full
+                    state_dict[len_key] = torch.tensor(n, dtype=torch.long, device=saved.device)
+                    state_dict[ptr_key] = torch.tensor(
+                        n % self.action_queue_size, dtype=torch.long, device=saved.device
+                    )
+                    if dur_key not in state_dict and "duration_queue" in self._buffers:
+                        state_dict[dur_key] = torch.full(
+                            (self.action_queue_size,),
+                            float(self.temporal_stride),
+                            dtype=torch.float32,
+                            device=saved.device,
+                        )
+                    self._buffers["latent_action_queue"] = full.new_empty(full.shape)
+                else:
+                    self._buffers["latent_action_queue"] = saved.new_empty(saved.shape)
+            else:
+                if self._buffers["latent_action_queue"].shape != saved.shape:
+                    self._buffers["latent_action_queue"] = saved.new_empty(saved.shape)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def _update_latent_action_queue(self, latent_actions: torch.Tensor) -> None:
-        """latent_actions: (B, T, A_emb)"""
+    @torch.no_grad()
+    def _update_latent_action_queue(
+        self,
+        latent_actions: torch.Tensor,
+        durations: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Update fixed-shape ring buffers in-place (DDP broadcast_buffers safe).
 
+        Args:
+            latent_actions: (B, T, A_emb) or (N, A_emb)
+            durations: Optional (B, T) or (N,) chunk spans in level-(l-1) steps
+            valid_mask: Optional bool mask matching latent_actions.shape[:-1]
+        """
         if not self.training or self.action_queue_size <= 0:
             return
 
-        assert latent_actions.ndim == 3, "latent_actions must be (B, T, A_emb)"
-
-        samples = latent_actions[:, 0].detach()
-
-        queue = self.latent_action_queue
-        queue_size = int(self.action_queue_size)
-
-        if queue.numel() == 0:
-            updated = samples
-        else:
-            updated = torch.cat(
-                [queue.to(device=samples.device, dtype=samples.dtype), samples],
-                dim=0,
+        if latent_actions.ndim == 3:
+            if valid_mask is not None:
+                m = valid_mask.to(device=latent_actions.device, dtype=torch.bool)
+                samples = latent_actions[m].detach().float()
+                dur_samples = (
+                    durations[m].detach().float()
+                    if durations is not None
+                    else torch.full(
+                        (samples.size(0),),
+                        float(self.temporal_stride),
+                        device=samples.device,
+                        dtype=torch.float32,
+                    )
+                )
+            else:
+                samples = latent_actions[:, 0].detach().float()
+                dur_samples = (
+                    durations[:, 0].detach().float()
+                    if durations is not None
+                    else torch.full(
+                        (samples.size(0),),
+                        float(self.temporal_stride),
+                        device=samples.device,
+                        dtype=torch.float32,
+                    )
+                )
+        elif latent_actions.ndim == 2:
+            samples = latent_actions.detach().float()
+            dur_samples = (
+                durations.detach().float()
+                if durations is not None
+                else torch.full(
+                    (samples.size(0),),
+                    float(self.temporal_stride),
+                    device=samples.device,
+                    dtype=torch.float32,
+                )
             )
+        else:
+            raise ValueError(f"Expected 2D or 3D latent_actions, got {tuple(latent_actions.shape)}")
 
-        self._buffers["latent_action_queue"] = updated[-queue_size:]
+        n_new = int(samples.size(0))
+        if n_new == 0:
+            return
+
+        queue_size = int(self.action_queue_size)
+        if self.latent_action_queue.numel() == 0:
+            self._buffers["latent_action_queue"] = torch.zeros(
+                queue_size, samples.size(-1), device=samples.device, dtype=torch.float32
+            )
+            self._buffers["duration_queue"] = torch.full(
+                (queue_size,), float(self.temporal_stride), device=samples.device, dtype=torch.float32
+            )
+            self._buffers["queue_len"] = torch.zeros((), device=samples.device, dtype=torch.long)
+            self._buffers["queue_ptr"] = torch.zeros((), device=samples.device, dtype=torch.long)
+
+        if n_new >= queue_size:
+            samples = samples[-queue_size:]
+            dur_samples = dur_samples[-queue_size:]
+            self.latent_action_queue.copy_(samples.to(self.latent_action_queue.dtype))
+            self.duration_queue.copy_(dur_samples.to(self.duration_queue.dtype))
+            self.queue_ptr.zero_()
+            self.queue_len.fill_(queue_size)
+            return
+
+        ptr = int(self.queue_ptr.item())
+        end = ptr + n_new
+        if end <= queue_size:
+            self.latent_action_queue[ptr:end].copy_(samples.to(self.latent_action_queue.dtype))
+            self.duration_queue[ptr:end].copy_(dur_samples.to(self.duration_queue.dtype))
+        else:
+            first = queue_size - ptr
+            self.latent_action_queue[ptr:].copy_(samples[:first].to(self.latent_action_queue.dtype))
+            self.latent_action_queue[: n_new - first].copy_(
+                samples[first:].to(self.latent_action_queue.dtype)
+            )
+            self.duration_queue[ptr:].copy_(dur_samples[:first].to(self.duration_queue.dtype))
+            self.duration_queue[: n_new - first].copy_(
+                dur_samples[first:].to(self.duration_queue.dtype)
+            )
+        self.queue_ptr.fill_(end % queue_size)
+        new_len = min(queue_size, int(self.queue_len.item()) + n_new)
+        self.queue_len.fill_(new_len)
 
     def get_latent_action_queue(self) -> torch.Tensor | None:
-        """Return latent action queue, or None if disabled/empty."""
+        """Return valid macro-action samples from the ring buffer, or None if disabled/empty."""
         queue = getattr(self, "latent_action_queue", None)
         if not torch.is_tensor(queue) or queue.numel() == 0:
             return None
+        q_len = getattr(self, "queue_len", None)
+        if torch.is_tensor(q_len):
+            n = int(q_len.item())
+            if n <= 0:
+                return None
+            return queue[:n]
+        return queue
 
+    def get_duration_queue(self) -> torch.Tensor | None:
+        """Return valid chunk durations from the ring buffer, or None if disabled/empty."""
+        queue = getattr(self, "duration_queue", None)
+        if not torch.is_tensor(queue) or queue.numel() == 0:
+            return None
+        q_len = getattr(self, "queue_len", None)
+        if torch.is_tensor(q_len):
+            n = int(q_len.item())
+            if n <= 0:
+                return None
+            return queue[:n]
         return queue
 
     def encode(
