@@ -1,3 +1,28 @@
+# NadiJEPA: Pure-U-Net Temporal H-Net Hierarchical JEPA
+
+> **NadiJEPA** (*nadi* — Indonesian for *pulse / heartbeat / adaptive rhythm*) extends [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) by replacing fixed temporal strides with end-to-end **Mamba-2 Dynamic Chunking**, **Causal Segment-Masked Transformer** action pooling, **top-down residual Mamba-2 dechunking** into AdaLN gates, and **cascading asynchronous event-triggered planning**—while keeping unmodified baseline H-JEPA and Arm 1b variable-clip controls runnable behind Hydra config flags.
+
+### Quick Links
+- **Documentation Hub:** [`docs/README.md`](docs/README.md)
+  - [Architecture & Codebase Map](docs/ARCHITECTURE.md)
+  - [Training & Ablation Guide (Arms 1a–6)](docs/TRAINING_AND_ABLATIONS.md)
+  - [Kaggle `T4 x2` (`Hanifanrn/pusht-5k`), Colab & SLURM Playbook](docs/KAGGLE_AND_RUNTIMES.md)
+  - [Sharded Evaluation & Offline Latent X-Ray (`scripts/probe_latents.py`)](docs/EVAL_AND_PROBING.md)
+  - [Phase 0–5 Testing Suite (`uv run pytest`)](docs/TESTING.md)
+  - [Full Technical Specification](docs/nadiJEPA.md)
+- **Turnkey Kaggle Notebook:** [`notebooks/kaggle_pusht5k_nadijepa.ipynb`](notebooks/kaggle_pusht5k_nadijepa.ipynb)
+
+### Quickstart (`uv`)
+```bash
+git clone https://github.com/hanriman/nadiJEPA.git && cd nadiJEPA
+uv sync --python 3.11 --extra train --extra pusht --group dev
+uv run pytest tests/ -v
+```
+
+---
+
+## Upstream Base Repository (`kevinghst/H-JEPA`)
+
 <h1 align="center">
     <p><b>H-JEPA: End-to-End Learning of Hierarchical World Models for Visual Planning</b></p>
 </h1>
