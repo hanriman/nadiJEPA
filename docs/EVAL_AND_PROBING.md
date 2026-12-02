@@ -1,0 +1,81 @@
+# Evaluation, Compute Telemetry & Offline Latent X-Ray
+
+---
+
+## 1. Standalone & Sharded Planning Evaluation (`h_jepa/eval.py`)
+
+`eval.py` automatically detects `model.dynamic_chunking == True` and dispatches to `NadiHierarchicalSolver` (keeping unmodified `HierarchicalSolver` for baseline H-JEPA and Arm 1b checkpoints).
+
+### Single-GPU Evaluation
+```bash
+cd h_jepa
+uv run python eval.py \
+  --config-name pusht_nadijepa_l2 \
+  seed=42 \
+  policy="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt" \
+  eval.num_eval=50 \
+  output.dir=eval_cascading
+```
+
+### Ablation Arm 5: Every-Step vs. Cascading Replanning (Same Checkpoint)
+```bash
+uv run python eval.py \
+  --config-name pusht_nadijepa_l2 \
+  seed=42 \
+  policy="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt" \
+  eval.num_eval=50 \
+  nadi_plan.every_step_replan=true \
+  output.dir=eval_everystep
+```
+
+### Sharded 2-GPU Evaluation (Kaggle `T4 x2` / Multi-GPU)
+Pass `hydra.output_subdir=null hydra.run.dir=.` so concurrent shards never race on Hydra's log directory:
+
+```bash
+OUT_DIR="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/eval_sharded"
+
+CUDA_VISIBLE_DEVICES=0 uv run python eval.py \
+  --config-name pusht_nadijepa_l2 hydra.output_subdir=null hydra.run.dir=. \
+  policy="$CKPT" eval.num_eval=50 +eval.num_shards=2 +eval.shard_idx=0 output.dir="$OUT_DIR" &
+
+CUDA_VISIBLE_DEVICES=1 uv run python eval.py \
+  --config-name pusht_nadijepa_l2 hydra.output_subdir=null hydra.run.dir=. \
+  policy="$CKPT" eval.num_eval=50 +eval.num_shards=2 +eval.shard_idx=1 output.dir="$OUT_DIR" &
+wait
+
+# Instant aggregation pass writes metrics.yaml + planning_compute.json from completed chunks/
+CUDA_VISIBLE_DEVICES=0 uv run python eval.py \
+  --config-name pusht_nadijepa_l2 hydra.output_subdir=null hydra.run.dir=. \
+  policy="$CKPT" eval.num_eval=50 output.dir="$OUT_DIR"
+```
+
+### Logged Compute Telemetry (`planning_compute.json`)
+Every solve record logs:
+- `level`, `horizon`, `num_samples`, `n_iters`, `wall_clock`, `wall_clock_per_env`
+- `hit_max_iters` (binary per-env indicator of GD budget saturation)
+- `predictor_calls` (exact autoregressive predictor invocations)
+- `estimated_tflops` (planner TFLOPs for Compute Pareto curves)
+- `highest_replan_level` (tracks cascading wakeup depth per tick)
+
+---
+
+## 2. Offline 3-in-1 Latent X-Ray + GD Landscape Audit (`scripts/probe_latents.py`)
+
+Run zero-env-cost offline diagnostics on any frozen checkpoint over a held-out validation `.h5` file:
+
+```bash
+uv run python scripts/probe_latents.py \
+  --ckpt "$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt" \
+  --h5 "$HJEPA_HOME/pusht_expert_val.h5" \
+  --device auto \
+  --max-episodes 40 \
+  --planning-compute "$OUT_DIR/planning_compute.json" \
+  --out "$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/probe_xray.json"
+```
+
+### Report Schema (`probe_xray.json`)
+1. **`ridge_probes`:** Episode-disjoint closed-form `RidgeCV` (`R²`, `NMSE`, optimal `alpha`) on `pre_proj` and `post_proj` features across all levels for `agent_xy`, `block_xy`, `block_ori`, `agent_vel`, and `state`.
+2. **`open_loop_rollout`:** Multi-step Level-1 open-loop rollout `mse` and `nmse` for horizons `h = 1..20` plus `mean_nmse`.
+3. **`goal_monotonicity`:** Per-level Pearson $r$ and Spearman $\rho$ between latent distance $\|z_{t+\Delta t}^{(\ell)} - z_t^{(\ell)}\|_2$ and spatial distance $\|s_{t+\Delta t} - s_t\|_2$ across $\Delta t \in \{5, 15, 30, 50, 75\}$ raw steps.
+4. **`gd_landscape_audit`:** Ground-truth action cost `cost_gt_mean`, converged AdamW `gd_final_mean`, initial $\|\partial \mathcal{C}/\partial a\|$ (`init_grad_norm_mean`), planned-vs-GT direction cosine similarity (`gt_planned_cosine_mean`), plus `hit_max_iters_fraction` and `total_tflops` when `--planning-compute` is provided.
+5. **`nadijepa_boundaries`:** Empirical boundary rate $F_\ell$, chunk duration $\Delta t_k^{(\ell)}$ statistics & exact histogram per upper level, and Push-T block-motion onset boundary rate vs. background boundary rate (`contact_alignment`).
