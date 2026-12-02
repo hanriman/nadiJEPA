@@ -1,6 +1,45 @@
 import torch
 from torch.nn import functional as F
 
+from loss import compute_effective_rank, sadl_supply_loss
+
+
+def _should_compute_erank(module, stage: str) -> bool:
+    if stage != "fit":
+        return True
+    trainer = getattr(module, "trainer", None)
+    if trainer is None:
+        return True
+    log_every = max(1, int(getattr(trainer, "log_every_n_steps", 50)))
+    return int(getattr(trainer, "global_step", 0)) % log_every == 0
+
+
+def _is_fp16_mixed_fit(module, stage: str, cfg) -> bool:
+    if stage != "fit":
+        return False
+    trainer = getattr(module, "trainer", None)
+    precision = getattr(trainer, "precision", None) if trainer is not None else None
+    if precision is None and cfg is not None and "trainer" in cfg:
+        precision = cfg.trainer.get("precision", None)
+    return str(precision) in ("16-mixed", "16", "16-true")
+
+
+def _check_finite_level_loss(module, level_loss: torch.Tensor, level: int, stage: str, cfg) -> None:
+    is_finite = bool(torch.isfinite(level_loss).all().item())
+    if is_finite:
+        if stage == "fit":
+            module._nonfinite_fit_streak = 0
+        return
+    if _is_fp16_mixed_fit(module, stage, cfg):
+        streak = int(getattr(module, "_nonfinite_fit_streak", 0)) + 1
+        module._nonfinite_fit_streak = streak
+        if streak >= 5:
+            raise ValueError(
+                f"Non-finite loss encountered at level {level} for {streak} consecutive 16-mixed fit steps!"
+            )
+        return
+    raise ValueError(f"NaN/Inf loss encountered at level {level} (stage={stage})!")
+
 
 def _loss_components(loss_cfg):
     components = {name: loss_cfg[name] for name in ("embed", "pixel", "proprio") if name in loss_cfg}
@@ -164,17 +203,38 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             output[f"idm_loss{level_suffix}"] = idm_loss
             level_loss = level_loss + idm_coeff * idm_loss
 
+        if _should_compute_erank(self, stage):
+            output[f"erank{level_suffix}"] = compute_effective_rank(emb, center=False)
+
+        sadl_cfg = level_cfg.get("sadl", None)
+        if sadl_cfg and bool(sadl_cfg.get("enabled", False)):
+            sadl_weight = float(sadl_cfg.get("weight", 0.01))
+            s_loss = sadl_supply_loss(emb)
+            output[f"sadl_loss{level_suffix}"] = s_loss
+            level_loss = s_loss * sadl_weight if level_loss is None else level_loss + sadl_weight * s_loss
+
         if level_loss is None:
             continue
         output[f"loss{level_suffix}"] = level_loss
-        if level_loss.isnan():
-            raise ValueError(f"NaN loss encountered at level {level}!")
+        _check_finite_level_loss(self, level_loss, level, stage, cfg)
         total_loss = level_loss if total_loss is None else total_loss + level_loss
+
+    eranks = [
+        output[f"erank_level{lvl}"]
+        for lvl in range(1, int(cfg.num_levels) + 1)
+        if f"erank_level{lvl}" in output
+    ]
+    if eranks:
+        output["erank_min"] = torch.stack(eranks).min()
 
     output["loss"] = total_loss
 
-    losses_dict = {f"{stage}/{k}": v.detach() for k, v in output.items() if "loss" in k}
-    self.log_dict(losses_dict, on_step=True, sync_dist=True)
+    metrics_dict = {
+        f"{stage}/{k}": v.detach()
+        for k, v in output.items()
+        if ("loss" in k or k.startswith("erank")) and torch.is_tensor(v)
+    }
+    self.log_dict(metrics_dict, on_step=True, sync_dist=(stage != "fit"))
 
     return output
 

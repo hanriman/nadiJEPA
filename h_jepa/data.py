@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import numpy as np
@@ -220,7 +221,9 @@ def build_normalizer_artifact(cfg, train_dataset) -> dict:
 
 def save_normalizer_artifact(artifact: dict, run_dir: str | Path) -> Path:
     path = Path(run_dir) / NORMALIZER_ARTIFACT_FILENAME
-    torch.save(artifact, path)
+    tmp_path = path.with_suffix(f".tmp.{os.getpid()}")
+    torch.save(artifact, tmp_path)
+    os.replace(tmp_path, path)
     return path
 
 

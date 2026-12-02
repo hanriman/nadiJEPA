@@ -56,16 +56,60 @@ class FeedForward(nn.Module):
         return self.net(x)
 
 
-class Attention(nn.Module):
-    """Scaled dot-product attention with causal masking"""
+def apply_rope_1d(q: torch.Tensor, k: torch.Tensor, base: float = 10000.0):
+    """Apply 1D rotary positional embeddings to q, k of shape (B, H, T, D_head)."""
+    T = q.size(-2)
+    dim = q.size(-1)
+    half = dim // 2
+    if half == 0:
+        return q, k
+    inv_freq = 1.0 / (
+        base ** (torch.arange(0, half, device=q.device, dtype=torch.float32) / half)
+    )
+    pos = torch.arange(T, device=q.device, dtype=torch.float32)
+    angles = torch.outer(pos, inv_freq)  # (T, half)
+    cos = angles.cos().to(dtype=q.dtype)[None, None, :, :]
+    sin = angles.sin().to(dtype=q.dtype)[None, None, :, :]
 
-    def __init__(self, dim, heads=8, dim_head=64, dropout=0.0):
+    def _rotate(x: torch.Tensor) -> torch.Tensor:
+        x_rot = x[..., : 2 * half]
+        x_pass = x[..., 2 * half :]
+        x1, x2 = x_rot[..., :half], x_rot[..., half:]
+        rotated = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+        return torch.cat([rotated, x_pass], dim=-1) if x_pass.numel() > 0 else rotated
+
+    return _rotate(q), _rotate(k)
+
+
+def build_causal_padding_mask(valid_mask: torch.Tensor) -> torch.Tensor:
+    """Build boolean causal + key-padding mask (B, 1, T, T) for native SDPA (is_causal=False).
+
+    Diagonal entries are forced True so padded query rows never attend to zero keys (no NaNs).
+    """
+    if valid_mask.ndim != 2:
+        raise ValueError(f"Expected valid_mask of shape (B, T), got {tuple(valid_mask.shape)}")
+    B, T = valid_mask.shape
+    device = valid_mask.device
+    valid = valid_mask.to(dtype=torch.bool)
+    causal = torch.tril(torch.ones(T, T, device=device, dtype=torch.bool))  # (T, T)
+    key_valid = valid[:, None, :]  # (B, 1, T)
+    mask = causal.unsqueeze(0) & key_valid  # (B, T, T)
+    eye = torch.eye(T, device=device, dtype=torch.bool).unsqueeze(0)
+    mask = mask | eye
+    return mask.unsqueeze(1)  # (B, 1, T, T)
+
+
+class Attention(nn.Module):
+    """Scaled dot-product attention with causal masking and optional boolean attn_mask."""
+
+    def __init__(self, dim, heads=8, dim_head=64, dropout=0.0, use_rope: bool = False):
         super().__init__()
         inner_dim = dim_head * heads
         project_out = not (heads == 1 and dim_head == dim)
         self.heads = heads
         self.scale = dim_head**-0.5
         self.dropout = dropout
+        self.use_rope = bool(use_rope)
         self.norm = nn.LayerNorm(dim)
         self.attend = nn.Softmax(dim=-1)
         self.to_qkv = nn.Linear(dim, inner_dim * 3, bias=False)
@@ -75,15 +119,26 @@ class Attention(nn.Module):
             else nn.Identity()
         )
 
-    def forward(self, x, causal=True):
+    def forward(self, x, causal=True, attn_mask=None):
         """
         x : (B, T, D)
+        attn_mask: Optional boolean/additive attention mask broadcastable to (B, H, T, T).
+            When provided, is_causal=False is passed to SDPA (causality must be in attn_mask).
         """
         x = self.norm(x)
         drop = self.dropout if self.training else 0.0
         qkv = self.to_qkv(x).chunk(3, dim=-1)  # q, k, v: (B, heads, T, dim_head)
         q, k, v = (rearrange(t, "b t (h d) -> b h t d", h=self.heads) for t in qkv)
-        out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop, is_causal=causal)
+        if self.use_rope:
+            q, k = apply_rope_1d(q, k)
+        if attn_mask is not None:
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, dropout_p=drop, is_causal=False
+            )
+        else:
+            out = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=drop, is_causal=causal
+            )
         out = rearrange(out, "b h t d -> b t (h d)")
         return self.to_out(out)
 
@@ -91,10 +146,12 @@ class Attention(nn.Module):
 class ConditionalBlock(nn.Module):
     """Transformer block with AdaLN-zero conditioning"""
 
-    def __init__(self, dim, heads, dim_head, mlp_dim, dropout=0.0):
+    def __init__(self, dim, heads, dim_head, mlp_dim, dropout=0.0, use_rope: bool = False):
         super().__init__()
 
-        self.attn = Attention(dim, heads=heads, dim_head=dim_head, dropout=dropout)
+        self.attn = Attention(
+            dim, heads=heads, dim_head=dim_head, dropout=dropout, use_rope=use_rope
+        )
         self.mlp = FeedForward(dim, mlp_dim, dropout=dropout)
         self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
@@ -105,11 +162,13 @@ class ConditionalBlock(nn.Module):
         nn.init.constant_(self.adaLN_modulation[-1].weight, 0)
         nn.init.constant_(self.adaLN_modulation[-1].bias, 0)
 
-    def forward(self, x, c):
+    def forward(self, x, c, attn_mask=None):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.adaLN_modulation(c).chunk(6, dim=-1)
         )
-        x = x + gate_msa * self.attn(modulate(self.norm1(x), shift_msa, scale_msa))
+        x = x + gate_msa * self.attn(
+            modulate(self.norm1(x), shift_msa, scale_msa), attn_mask=attn_mask
+        )
         x = x + gate_mlp * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
         return x
 
@@ -117,16 +176,18 @@ class ConditionalBlock(nn.Module):
 class Block(nn.Module):
     """Standard Transformer block"""
 
-    def __init__(self, dim, heads, dim_head, mlp_dim, dropout=0.0):
+    def __init__(self, dim, heads, dim_head, mlp_dim, dropout=0.0, use_rope: bool = False):
         super().__init__()
 
-        self.attn = Attention(dim, heads=heads, dim_head=dim_head, dropout=dropout)
+        self.attn = Attention(
+            dim, heads=heads, dim_head=dim_head, dropout=dropout, use_rope=use_rope
+        )
         self.mlp = FeedForward(dim, mlp_dim, dropout=dropout)
         self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
 
-    def forward(self, x):
-        x = x + self.attn(self.norm1(x))
+    def forward(self, x, attn_mask=None):
+        x = x + self.attn(self.norm1(x), attn_mask=attn_mask)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -145,6 +206,7 @@ class Transformer(nn.Module):
         mlp_dim,
         dropout=0.0,
         block_class=Block,
+        use_rope: bool = False,
     ):
         super().__init__()
         self.norm = nn.LayerNorm(hidden_dim)
@@ -170,17 +232,22 @@ class Transformer(nn.Module):
 
         for _ in range(depth):
             self.layers.append(
-                block_class(hidden_dim, heads, dim_head, mlp_dim, dropout)
+                block_class(
+                    hidden_dim, heads, dim_head, mlp_dim, dropout, use_rope=use_rope
+                )
             )
 
-    def forward(self, x, c=None):
+    def forward(self, x, c=None, attn_mask=None):
         x = self.input_proj(x)
 
         if c is not None:
             c = self.cond_proj(c)
 
         for block in self.layers:
-            x = block(x) if isinstance(block, Block) else block(x, c)
+            if isinstance(block, Block):
+                x = block(x, attn_mask=attn_mask)
+            else:
+                x = block(x, c, attn_mask=attn_mask)
         x = self.norm(x)
         x = self.output_proj(x)
         return x

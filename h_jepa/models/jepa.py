@@ -110,8 +110,11 @@ class ProjectedPredictor(nn.Module):
         self.predictor = predictor
         self.projector = projector or nn.Identity()
 
-    def forward(self, emb, act_emb):
-        preds = self.predictor(emb, act_emb)
+    def forward(self, emb, act_emb, attn_mask=None):
+        if attn_mask is not None:
+            preds = self.predictor(emb, act_emb, attn_mask=attn_mask)
+        else:
+            preds = self.predictor(emb, act_emb)
         preds = self.projector(rearrange(preds, "b t d -> (b t) d"))
         return rearrange(preds, "(b t) ... -> b t ...", b=emb.size(0))
 
@@ -352,11 +355,14 @@ class JEPA(nn.Module):
 
         return info
 
-    def predict(self, emb, act_emb):
+    def predict(self, emb, act_emb, attn_mask=None):
         """Predict next state embedding
         emb: (B, T, D)
         act_emb: (B, T, A_emb)
+        attn_mask: Optional boolean causal+padding mask (B, 1, T, T)
         """
+        if attn_mask is not None:
+            return self.predictor(emb, act_emb, attn_mask=attn_mask)
         return self.predictor(emb, act_emb)
 
     def parallel_unroll(self, emb, act_emb, nsteps):
