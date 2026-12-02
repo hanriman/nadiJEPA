@@ -1,0 +1,165 @@
+"""Phase 5 Exit Criteria: Offline Latent X-Ray probe_latents.py, Kaggle notebook & Hydra configs."""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import re
+
+import h5py
+from hydra import compose, initialize_config_dir
+import nbformat
+import numpy as np
+import pytest
+import torch
+
+from hjepa_utils import create_world_model
+from scripts.probe_latents import run_probe_latents
+from tests.test_phase3_pass2_unet import _make_nadijepa_cfg
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _write_pusht_val_h5(path: Path, n_eps: int = 6, ep_len: int = 45, img_size: int = 32) -> None:
+    lengths = [ep_len] * n_eps
+    offsets = np.cumsum([0] + lengths[:-1]).astype(np.int64)
+    total = sum(lengths)
+    rng = np.random.default_rng(42)
+
+    pixels = rng.integers(0, 255, size=(total, img_size, img_size, 3), dtype=np.uint8)
+    actions = rng.standard_normal((total, 2)).astype(np.float32)
+    # Create smooth state trajectory with a block-motion onset halfway through each episode
+    state = np.zeros((total, 7), dtype=np.float32)
+    block_ori = np.zeros((total, 1), dtype=np.float32)
+    for ep in range(n_eps):
+        o = offsets[ep]
+        t = np.linspace(0.0, 1.0, ep_len, dtype=np.float32)
+        state[o : o + ep_len, 0] = t + 0.05 * ep
+        state[o : o + ep_len, 1] = 0.5 * t
+        # Block stays stationary for first half, then moves (simulating contact onset)
+        mid = ep_len // 2
+        state[o + mid : o + ep_len, 2] = np.linspace(0.0, 0.4, ep_len - mid)
+        state[o + mid : o + ep_len, 3] = np.linspace(0.0, 0.2, ep_len - mid)
+        state[o : o + ep_len, 5:7] = rng.standard_normal((ep_len, 2)).astype(np.float32) * 0.1
+        block_ori[o : o + ep_len, 0] = np.sin(t)
+
+    with h5py.File(path, "w") as f:
+        f.create_dataset("ep_len", data=np.asarray(lengths, dtype=np.int64))
+        f.create_dataset("ep_offset", data=offsets)
+        f.create_dataset("pixels", data=pixels, chunks=(1, img_size, img_size, 3))
+        f.create_dataset("action", data=actions)
+        f.create_dataset("state", data=state)
+        f.create_dataset("block_ori", data=block_ori)
+
+
+def test_probe_latents_end_to_end_nadijepa(tmp_path: Path):
+    torch.manual_seed(0)
+    h5_path = tmp_path / "pusht_expert_val.h5"
+    _write_pusht_val_h5(h5_path, n_eps=6, ep_len=45, img_size=32)
+
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    model, _ = create_world_model(cfg)
+    for lvl in (1, 2):
+        for block in model.get_level(lvl).predictor.predictor.transformer.layers:
+            torch.nn.init.normal_(block.adaLN_modulation[-1].weight, std=0.1)
+    model.eval()
+
+    ckpt_path = tmp_path / "pusht5k_nadijepa_l2_object.ckpt"
+    torch.save(model, ckpt_path)
+
+    pc_path = tmp_path / "planning_compute.json"
+    pc_path.write_text(
+        json.dumps(
+            [
+                {"level": 1, "hit_max_iters": [0], "estimated_tflops": 0.05},
+                {"level": 2, "hit_max_iters": [1], "estimated_tflops": 0.02},
+            ]
+        )
+    )
+    out_json = tmp_path / "probe_xray.json"
+
+    report = run_probe_latents(
+        ckpt_path=ckpt_path,
+        h5_path=h5_path,
+        device="cpu",
+        frameskip=5,
+        max_episodes=6,
+        max_horizon=6,
+        gd_steps=4,
+        planning_compute_path=pc_path,
+        out_path=out_json,
+    )
+
+    assert out_json.is_file()
+    assert report["dynamic_chunking"] is True
+    assert report["episodes_evaluated"] == 6
+    assert "agent_xy" in report["ridge_probes"]["level1"]["pre_proj"]
+    assert "block_xy" in report["ridge_probes"]["level2"]["post_proj"]
+    assert "block_ori" in report["ridge_probes"]["level1"]["post_proj"]
+    assert "1" in report["open_loop_rollout"]["horizons"]
+    assert np.isfinite(report["open_loop_rollout"]["mean_nmse"])
+    assert "level1" in report["goal_monotonicity"] and "level2" in report["goal_monotonicity"]
+    assert report["gd_landscape_audit"]["n_audited"] > 0
+    assert report["gd_landscape_audit"]["hit_max_iters_fraction"] == pytest.approx(0.5)
+    assert report["nadijepa_boundaries"]["enabled"] is True
+    assert "level2" in report["nadijepa_boundaries"]["levels"]
+    assert report["nadijepa_boundaries"]["contact_alignment"]["onset_frames"] > 0
+
+
+def test_kaggle_notebook_schema_syntax_and_guardrails():
+    nb_path = ROOT / "notebooks" / "kaggle_pusht5k_nadijepa.ipynb"
+    assert nb_path.is_file()
+    nb = nbformat.read(nb_path, as_version=4)
+    nbformat.validate(nb)
+
+    code_cells = [c for c in nb.cells if c.cell_type == "code"]
+    assert len(code_cells) >= 6
+
+    full_source = "\n".join(c.source for c in code_cells)
+    for idx, cell in enumerate(code_cells):
+        ast.parse(cell.source, filename=f"cell_{idx}")
+
+    # Mandatory operational guardrails from docs/nadiJEPA.md Section 8
+    assert "Hanifanrn/pusht-5k" in full_source
+    assert "https://github.com/hanriman/nadiJEPA.git" in full_source
+    assert "if not os.path.exists(VENV_PY):" in full_source
+    assert "uv" in full_source
+    assert "UserSecretsClient" in full_source
+    assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None  # never hardcode a Hugging Face token!
+    assert 'env.pop("PYTORCH_CUDA_ALLOC_CONF", None)' in full_source
+    assert "GLOBAL_BATCH_SIZE = 128" in full_source
+    assert "CLIP_START_STRIDE = 5" in full_source
+    assert "UPLOAD_TO_HF" in full_source
+    assert "probe_latents.py" in full_source
+    assert "lightning_resume/" in full_source
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "pusht_hjepa_l2",
+        "pusht_hjepa_varclip_l2",
+        "pusht_hjepa_varclip_l3",
+        "pusht_nadijepa_l2",
+        "pusht_nadijepa_l3",
+    ],
+)
+def test_hydra_train_configs_compose_cleanly(config_name: str):
+    from omegaconf import OmegaConf
+
+    if not OmegaConf.has_resolver("eval"):
+        OmegaConf.register_new_resolver("eval", eval)
+    cfg_dir = str((ROOT / "h_jepa" / "config" / "train").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name=config_name)
+        assert cfg.env == "pusht"
+        assert cfg.level1.encoder.use_mask_token is False
+
+
+@pytest.mark.parametrize("config_name", ["pusht_l2", "pusht_nadijepa_l2", "pusht_nadijepa_l3"])
+def test_hydra_eval_configs_compose_cleanly(config_name: str):
+    cfg_dir = str((ROOT / "h_jepa" / "config" / "eval").resolve())
+    with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+        cfg = compose(config_name=config_name)
+        assert cfg.world.env_name == "swm/PushT-v1"
