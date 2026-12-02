@@ -20,6 +20,11 @@ from stable_worldmodel.solver.solver import (
 
 def build_hierarchical_solver(cfg: Any, model: Any) -> "HierarchicalSolver":
     """Build one GradientSolver per level from cfg.solver.solvers.levelN."""
+    if getattr(model, "dynamic_chunking", False):
+        from nadi_solver import build_nadi_hierarchical_solver
+
+        return build_nadi_hierarchical_solver(cfg, model)
+
     level_models = [model.get_level(level) for level in range(1, model.num_levels + 1)]
     level_solvers = {}
     for level, level_model in enumerate(level_models, start=1):
