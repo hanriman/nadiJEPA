@@ -1,0 +1,552 @@
+"""Fast Offline 3-in-1 Latent X-Ray + GD Landscape Audit for H-JEPA / NadiJEPA checkpoints.
+
+Evaluates a frozen world-model checkpoint on a held-out validation HDF5 dataset:
+  1. Episode-disjoint closed-form RidgeCV state probing (R^2 & NMSE on pre_proj and post_proj).
+  2. Multi-step open-loop rollout MSE & NMSE across horizons h = 1..20.
+  3. Latent-to-spatial goal-distance monotonicity (Pearson r & Spearman rho across dt in {5,15,30,50,75}).
+  4. GD planning-landscape audit (cost_gt vs GD_final, initial ||dC/da||, action cosine similarity,
+     plus optional planning_compute.json hit_max_iters aggregation).
+  5. NadiJEPA event & boundary diagnostics (empirical boundary rate F_l, chunk duration histogram,
+     and Push-T block-contact boundary alignment).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import h5py
+import hdf5plugin  # noqa: F401
+import numpy as np
+from scipy.stats import pearsonr, spearmanr
+from sklearn.linear_model import RidgeCV
+import torch
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parent.parent
+HJEPA_DIR = ROOT / "h_jepa"
+for _p in (str(ROOT), str(HJEPA_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
+
+def _resolve_device(device_arg: str) -> torch.device:
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_arg)
+
+
+def _normalize_pixels(pix_uint8: np.ndarray, device: torch.device) -> torch.Tensor:
+    # (T, H, W, 3) uint8 -> (T, 3, H, W) ImageNet-normalized float32
+    x = np.transpose(pix_uint8, (0, 3, 1, 2)).astype(np.float32) / 255.0
+    x = (x - IMAGENET_MEAN) / IMAGENET_STD
+    return torch.from_numpy(x).to(device)
+
+
+def _normalize_action(act: np.ndarray, normalizer: dict | None) -> np.ndarray:
+    if normalizer is None or "stats" not in normalizer or "action" not in normalizer["stats"]:
+        return act.astype(np.float32)
+    st = normalizer["stats"]["action"]
+    mean = np.asarray(st["mean"], dtype=np.float32)
+    std = np.asarray(st["std"], dtype=np.float32)
+    out = (act.astype(np.float32) - mean) / np.where(std == 0, 1.0, std)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+@torch.no_grad()
+def _encode_episode_features(
+    model: torch.nn.Module,
+    pixels_t: torch.Tensor,
+    batch_size: int = 64,
+) -> dict[int, dict[str, torch.Tensor]]:
+    """Encode a single episode's Level-1 frames across all levels returning pre_proj and post_proj."""
+    T = pixels_t.size(0)
+    jepa1 = model.get_level(1)
+    enc1 = jepa1.encoder
+    pre1_list, post1_list = [], []
+    for s in range(0, T, batch_size):
+        chunk = pixels_t[s : s + batch_size]
+        if hasattr(enc1, "encoder") and hasattr(enc1, "projector"):
+            raw = enc1.encoder(chunk, interpolate_pos_encoding=True)
+            hid = raw.last_hidden_state[:, 0] if hasattr(raw, "last_hidden_state") else raw
+            proj = enc1.projector(hid)
+        else:
+            proj = enc1(chunk)
+            hid = proj
+        pre1_list.append(hid.detach())
+        post1_list.append(proj.detach())
+
+    feats: dict[int, dict[str, torch.Tensor]] = {
+        1: {
+            "pre_proj": torch.cat(pre1_list, dim=0),
+            "post_proj": torch.cat(post1_list, dim=0),
+        }
+    }
+    for lvl in range(2, model.num_levels + 1):
+        jepa_l = model.get_level(lvl)
+        enc_l = jepa_l.encoder
+        z_in = feats[lvl - 1]["post_proj"]
+        if hasattr(enc_l, "encoder") and hasattr(enc_l, "projector"):
+            hid = enc_l.encoder(z_in)
+            proj = enc_l.projector(hid)
+        else:
+            proj = enc_l(z_in)
+            hid = proj
+        feats[lvl] = {"pre_proj": hid.detach(), "post_proj": proj.detach()}
+    return feats
+
+
+def _ridge_probe(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+) -> dict[str, float]:
+    """Episode-disjoint closed-form RidgeCV returning R^2 and NMSE."""
+    if X_train.shape[0] < 4 or X_val.shape[0] < 4:
+        return {"r2": float("nan"), "nmse": float("nan")}
+    alphas = np.logspace(-3, 4, 15)
+    reg = RidgeCV(alphas=alphas)
+    reg.fit(X_train, y_train)
+    pred = reg.predict(X_val)
+    mse = float(np.mean((pred - y_val) ** 2))
+    var = float(np.var(y_val))
+    nmse = mse / max(var, 1e-8)
+    r2 = 1.0 - nmse
+    return {"r2": float(r2), "nmse": float(nmse), "alpha": float(reg.alpha_)}
+
+
+def _compute_rollout_metrics(
+    model: torch.nn.Module,
+    ep_z1: list[torch.Tensor],
+    ep_a1_emb: list[torch.Tensor],
+    max_horizon: int = 20,
+) -> dict[str, Any]:
+    """Multi-step open-loop Level-1 rollout MSE & NMSE for h = 1..max_horizon."""
+    jepa1 = model.get_level(1)
+    max_ctx = int(getattr(getattr(jepa1.predictor, "predictor", jepa1.predictor), "max_seq_len", 3))
+    per_h_sq: dict[int, list[float]] = {h: [] for h in range(1, max_horizon + 1)}
+    var_accum: list[np.ndarray] = []
+
+    with torch.no_grad():
+        for z_seq, a_emb in zip(ep_z1, ep_a1_emb):
+            T = z_seq.size(0)
+            if T < 3:
+                continue
+            var_accum.append(z_seq.detach().cpu().numpy())
+            H = min(max_horizon, T - 1)
+            cur = z_seq[:1].unsqueeze(0)  # (1, 1, d)
+            for h in range(1, H + 1):
+                ctx = min(cur.size(1), max_ctx)
+                x_in = cur[:, -ctx:]
+                a_in = a_emb[max(0, h - ctx) : h].unsqueeze(0)
+                pred_next = jepa1.predict(x_in, a_in)[:, -1:]  # (1, 1, d)
+                cur = torch.cat([cur, pred_next], dim=1)
+                mse_h = float(F.mse_loss(pred_next[0, 0], z_seq[h]).item())
+                per_h_sq[h].append(mse_h)
+
+    if not var_accum:
+        return {"horizons": {}, "mean_nmse": float("nan")}
+    all_z = np.concatenate(var_accum, axis=0)
+    z_var = max(float(np.var(all_z)), 1e-8)
+
+    horizons = {}
+    nmses = []
+    for h, vals in per_h_sq.items():
+        if vals:
+            mse = float(np.mean(vals))
+            nmse = mse / z_var
+            horizons[str(h)] = {"mse": mse, "nmse": nmse, "count": len(vals)}
+            nmses.append(nmse)
+    return {"horizons": horizons, "mean_nmse": float(np.mean(nmses)) if nmses else float("nan")}
+
+
+def _compute_monotonicity(
+    ep_feats: list[dict[int, dict[str, torch.Tensor]]],
+    ep_states: list[np.ndarray],
+    num_levels: int,
+    frameskip: int = 5,
+    raw_deltas: tuple[int, ...] = (5, 15, 30, 50, 75),
+) -> dict[str, Any]:
+    """Pearson r & Spearman rho between latent L2 distance and spatial state L2 distance."""
+    results: dict[str, Any] = {}
+    for lvl in range(1, num_levels + 1):
+        lat_dists, spa_dists = [], []
+        by_dt: dict[str, dict[str, float]] = {}
+        for dt_raw in raw_deltas:
+            dt_l1 = max(1, int(round(dt_raw / frameskip)))
+            ld_dt, sd_dt = [], []
+            for feats, st in zip(ep_feats, ep_states):
+                z = feats[lvl]["post_proj"].detach().cpu().numpy()
+                T = min(z.shape[0], st.shape[0])
+                if T <= dt_l1:
+                    continue
+                ld = np.linalg.norm(z[dt_l1:T] - z[: T - dt_l1], axis=-1)
+                sd = np.linalg.norm(st[dt_l1:T] - st[: T - dt_l1], axis=-1)
+                ld_dt.append(ld)
+                sd_dt.append(sd)
+            if ld_dt:
+                ld_all = np.concatenate(ld_dt)
+                sd_all = np.concatenate(sd_dt)
+                lat_dists.append(ld_all)
+                spa_dists.append(sd_all)
+                if np.std(ld_all) > 1e-8 and np.std(sd_all) > 1e-8:
+                    r_val = float(pearsonr(ld_all, sd_all)[0])
+                    rho_val = float(spearmanr(ld_all, sd_all)[0])
+                else:
+                    r_val, rho_val = float("nan"), float("nan")
+                by_dt[str(dt_raw)] = {"pearson_r": r_val, "spearman_rho": rho_val, "n": int(ld_all.size)}
+
+        if lat_dists:
+            ld_cat = np.concatenate(lat_dists)
+            sd_cat = np.concatenate(spa_dists)
+            if np.std(ld_cat) > 1e-8 and np.std(sd_cat) > 1e-8:
+                r_all = float(pearsonr(ld_cat, sd_cat)[0])
+                rho_all = float(spearmanr(ld_cat, sd_cat)[0])
+            else:
+                r_all, rho_all = float("nan"), float("nan")
+        else:
+            r_all, rho_all = float("nan"), float("nan")
+        results[f"level{lvl}"] = {"pearson_r": r_all, "spearman_rho": rho_all, "by_dt": by_dt}
+    return results
+
+
+def _gd_landscape_audit(
+    model: torch.nn.Module,
+    ep_z1: list[torch.Tensor],
+    ep_a1_raw: list[torch.Tensor],
+    *,
+    horizon: int = 4,
+    gd_steps: int = 30,
+    lr: float = 0.1,
+    max_samples: int = 8,
+    planning_compute_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compare true-action cost_gt vs AdamW GD_final, initial ||dC/da||, and cosine similarity."""
+    jepa1 = model.get_level(1)
+    max_ctx = int(getattr(getattr(jepa1.predictor, "predictor", jepa1.predictor), "max_seq_len", 3))
+    cost_gt_list, gd_final_list, init_grad_norms, cos_sims = [], [], [], []
+
+    def _rollout_cost(z0: torch.Tensor, goal: torch.Tensor, act_seq: torch.Tensor) -> torch.Tensor:
+        # act_seq: (1, H, d_raw)
+        a_emb = jepa1.action_embed(act_seq)
+        cur = z0.unsqueeze(0).unsqueeze(0)  # (1, 1, d)
+        for t in range(act_seq.size(1)):
+            ctx = min(cur.size(1), max_ctx)
+            pred_next = jepa1.predict(cur[:, -ctx:], a_emb[:, max(0, t + 1 - ctx) : t + 1])[:, -1:]
+            cur = torch.cat([cur, pred_next], dim=1)
+        return F.mse_loss(cur[0, -1], goal)
+
+    sampled = 0
+    for z_seq, a_seq in zip(ep_z1, ep_a1_raw):
+        if sampled >= max_samples:
+            break
+        if z_seq.size(0) <= horizon:
+            continue
+        z0 = z_seq[0].detach()
+        goal = z_seq[horizon].detach()
+        a_gt = a_seq[:horizon].detach().unsqueeze(0)  # (1, H, d_raw)
+
+        with torch.no_grad():
+            c_gt = float(_rollout_cost(z0, goal, a_gt).item())
+
+        a_opt = torch.zeros_like(a_gt, requires_grad=True)
+        opt = torch.optim.AdamW([a_opt], lr=lr)
+        init_gn = 0.0
+        final_c = c_gt
+        for step in range(gd_steps):
+            opt.zero_grad()
+            c = _rollout_cost(z0, goal, a_opt)
+            c.backward()
+            if step == 0 and a_opt.grad is not None:
+                init_gn = float(a_opt.grad.norm().item())
+            opt.step()
+            final_c = float(c.item())
+
+        with torch.no_grad():
+            cos = float(
+                F.cosine_similarity(
+                    a_opt.detach().reshape(1, -1), a_gt.reshape(1, -1), eps=1e-8
+                ).item()
+            )
+        cost_gt_list.append(c_gt)
+        gd_final_list.append(final_c)
+        init_grad_norms.append(init_gn)
+        cos_sims.append(cos)
+        sampled += 1
+
+    out: dict[str, Any] = {
+        "n_audited": sampled,
+        "cost_gt_mean": float(np.mean(cost_gt_list)) if cost_gt_list else float("nan"),
+        "gd_final_mean": float(np.mean(gd_final_list)) if gd_final_list else float("nan"),
+        "init_grad_norm_mean": float(np.mean(init_grad_norms)) if init_grad_norms else float("nan"),
+        "gt_planned_cosine_mean": float(np.mean(cos_sims)) if cos_sims else float("nan"),
+    }
+
+    if planning_compute_path is not None and planning_compute_path.is_file():
+        records = json.loads(planning_compute_path.read_text())
+        hits = [
+            h
+            for r in records
+            for h in (r.get("hit_max_iters") or [])
+        ]
+        if hits:
+            out["hit_max_iters_fraction"] = float(np.mean(hits))
+        tflops = [float(r["estimated_tflops"]) for r in records if "estimated_tflops" in r]
+        if tflops:
+            out["mean_solve_tflops"] = float(np.mean(tflops))
+            out["total_tflops"] = float(np.sum(tflops))
+    return out
+
+
+@torch.no_grad()
+def _nadijepa_boundary_diagnostics(
+    model: torch.nn.Module,
+    ep_pixels: list[torch.Tensor],
+    ep_actions_raw: list[torch.Tensor],
+    ep_states: list[np.ndarray],
+) -> dict[str, Any]:
+    """Compute empirical boundary rate F_l, chunk duration histograms, and Push-T contact alignment."""
+    if not getattr(model, "dynamic_chunking", False):
+        return {"enabled": False}
+
+    per_level_rates: dict[int, list[float]] = {l: [] for l in range(2, model.num_levels + 1)}
+    per_level_dts: dict[int, list[int]] = {l: [] for l in range(2, model.num_levels + 1)}
+    contact_hits, contact_total = 0, 0
+    bg_hits, bg_total = 0, 0
+
+    for pix, act, st in zip(ep_pixels, ep_actions_raw, ep_states):
+        T = pix.size(0)
+        if T < 4:
+            continue
+        T_use = min(T, 32)
+        vm = torch.ones(1, T_use, device=pix.device, dtype=torch.bool)
+        out = model.forward_dynamic_chunking(
+            {
+                "pixels_level1": pix[:T_use].unsqueeze(0),
+                "action_level1": act[:T_use].unsqueeze(0),
+                "valid_mask_level1": vm,
+            }
+        )
+        for lvl in range(2, model.num_levels + 1):
+            per_level_rates[lvl].append(float(out[f"boundary_rate_level{lvl}"].item()))
+            dt = out[f"chunk_dt_{lvl}"][0]
+            tm = out[f"trans_mask_{lvl}"][0]
+            valid_dts = dt[tm].detach().cpu().tolist()
+            per_level_dts[lvl].extend(int(x) for x in valid_dts)
+
+        # Contact/block-motion onset alignment on Push-T (state[:, 2:4] is block_xy when dim >= 4)
+        if st.shape[-1] >= 4 and T_use >= 4:
+            block_xy = st[:T_use, 2:4]
+            disp = np.linalg.norm(np.diff(block_xy, axis=0), axis=-1)  # (T_use - 1,)
+            moving = disp > 1e-3
+            b2 = out["router_b_2"][0, 1:T_use].detach().cpu().numpy().astype(bool)
+            # Contact onset / motion transition frames
+            onset = np.zeros_like(moving)
+            onset[0] = moving[0]
+            onset[1:] = moving[1:] != moving[:-1]
+            if onset.any():
+                contact_hits += int(b2[onset].sum())
+                contact_total += int(onset.sum())
+            if (~onset).any():
+                bg_hits += int(b2[~onset].sum())
+                bg_total += int((~onset).sum())
+
+    levels_summary = {}
+    for lvl in range(2, model.num_levels + 1):
+        dts = per_level_dts[lvl]
+        hist_counts: dict[str, int] = {}
+        for d in dts:
+            hist_counts[str(d)] = hist_counts.get(str(d), 0) + 1
+        levels_summary[f"level{lvl}"] = {
+            "mean_boundary_rate": float(np.mean(per_level_rates[lvl])) if per_level_rates[lvl] else float("nan"),
+            "mean_chunk_dt": float(np.mean(dts)) if dts else float("nan"),
+            "std_chunk_dt": float(np.std(dts)) if dts else float("nan"),
+            "min_chunk_dt": int(min(dts)) if dts else 0,
+            "max_chunk_dt": int(max(dts)) if dts else 0,
+            "dt_histogram": dict(sorted(hist_counts.items(), key=lambda kv: int(kv[0]))),
+        }
+
+    return {
+        "enabled": True,
+        "levels": levels_summary,
+        "contact_alignment": {
+            "onset_boundary_rate": float(contact_hits / contact_total) if contact_total > 0 else float("nan"),
+            "background_boundary_rate": float(bg_hits / bg_total) if bg_total > 0 else float("nan"),
+            "onset_frames": int(contact_total),
+            "background_frames": int(bg_total),
+        },
+    }
+
+
+def run_probe_latents(
+    ckpt_path: Path,
+    h5_path: Path,
+    *,
+    device: str = "auto",
+    frameskip: int = 5,
+    max_episodes: int = 40,
+    max_horizon: int = 20,
+    gd_steps: int = 30,
+    planning_compute_path: Path | None = None,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    dev = _resolve_device(device)
+    model = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model = model.to(dev).eval()
+
+    normalizer = getattr(model, "normalizer_artifact", None)
+    norm_file = ckpt_path.parent / "normalizer.pt"
+    if normalizer is None and norm_file.is_file():
+        normalizer = torch.load(norm_file, map_location="cpu", weights_only=False)
+
+    # Preload non-pixel columns once for speed
+    ep_pixels: list[torch.Tensor] = []
+    ep_actions_raw: list[torch.Tensor] = []
+    ep_actions_emb: list[torch.Tensor] = []
+    ep_states: list[np.ndarray] = []
+    ep_targets: dict[str, list[np.ndarray]] = {}
+    ep_feats: list[dict[int, dict[str, torch.Tensor]]] = []
+
+    jepa1 = model.get_level(1)
+    with h5py.File(h5_path, "r") as f:
+        ep_lens = f["ep_len"][:]
+        ep_offs = f["ep_offset"][:]
+        actions_all = f["action"][:]
+        state_all = f["state"][:] if "state" in f else (f["xy"][:] if "xy" in f else None)
+        block_ori_all = f["block_ori"][:] if "block_ori" in f else None
+        pixels_dset = f["pixels"]
+
+        n_eps = min(len(ep_lens), int(max_episodes))
+        for ep in range(n_eps):
+            length = int(ep_lens[ep])
+            off = int(ep_offs[ep])
+            n_l1 = length // frameskip
+            if n_l1 < 4:
+                continue
+            # Per-frame indexed HDF5 read (avoids strided hyperslab trap)
+            pix_np = np.stack(
+                [pixels_dset[off + k * frameskip] for k in range(n_l1)], axis=0
+            )
+            pix_t = _normalize_pixels(pix_np, dev)
+            act_slice = _normalize_action(actions_all[off : off + n_l1 * frameskip], normalizer)
+            act_blocks = torch.from_numpy(act_slice.reshape(n_l1, -1)).to(dev)
+            with torch.no_grad():
+                a_emb = jepa1.action_embed(act_blocks.unsqueeze(0))[0].detach()
+            feats = _encode_episode_features(model, pix_t)
+
+            ep_pixels.append(pix_t)
+            ep_actions_raw.append(act_blocks)
+            ep_actions_emb.append(a_emb)
+            ep_feats.append(feats)
+
+            if state_all is not None:
+                st_l1 = state_all[off : off + n_l1 * frameskip : frameskip].astype(np.float32)
+                ep_states.append(st_l1)
+                ep_targets.setdefault("state", []).append(st_l1)
+                if st_l1.shape[-1] >= 7:
+                    ep_targets.setdefault("agent_xy", []).append(st_l1[:, 0:2])
+                    ep_targets.setdefault("block_xy", []).append(st_l1[:, 2:4])
+                    ep_targets.setdefault("agent_vel", []).append(st_l1[:, 5:7])
+            else:
+                ep_states.append(np.zeros((n_l1, 2), dtype=np.float32))
+
+            if block_ori_all is not None:
+                bo_l1 = block_ori_all[off : off + n_l1 * frameskip : frameskip].astype(np.float32)
+                if bo_l1.ndim == 1:
+                    bo_l1 = bo_l1[:, None]
+                ep_targets.setdefault("block_ori", []).append(bo_l1)
+
+    # 1. Episode-disjoint RidgeCV probing
+    n_used = len(ep_feats)
+    split = max(1, n_used // 2)
+    probes: dict[str, Any] = {}
+    for lvl in range(1, model.num_levels + 1):
+        probes[f"level{lvl}"] = {}
+        for rep_kind in ("pre_proj", "post_proj"):
+            X_tr = np.concatenate(
+                [ep_feats[i][lvl][rep_kind].detach().cpu().numpy() for i in range(split)], axis=0
+            )
+            X_va = np.concatenate(
+                [ep_feats[i][lvl][rep_kind].detach().cpu().numpy() for i in range(split, n_used)], axis=0
+            ) if split < n_used else X_tr
+            probes[f"level{lvl}"][rep_kind] = {}
+            for col_name, ep_list in ep_targets.items():
+                y_tr = np.concatenate(ep_list[:split], axis=0)
+                y_va = np.concatenate(ep_list[split:], axis=0) if split < n_used else y_tr
+                probes[f"level{lvl}"][rep_kind][col_name] = _ridge_probe(X_tr, y_tr, X_va, y_va)
+
+    # 2. Multi-step open-loop rollout MSE & NMSE
+    ep_z1 = [f[1]["post_proj"] for f in ep_feats]
+    rollout = _compute_rollout_metrics(model, ep_z1, ep_actions_emb, max_horizon=max_horizon)
+
+    # 3. Latent-to-spatial goal-distance monotonicity
+    monotonicity = _compute_monotonicity(ep_feats, ep_states, model.num_levels, frameskip=frameskip)
+
+    # 4. GD planning-landscape audit
+    gd_audit = _gd_landscape_audit(
+        model,
+        ep_z1,
+        ep_actions_raw,
+        gd_steps=gd_steps,
+        planning_compute_path=planning_compute_path,
+    )
+
+    # 5. NadiJEPA event & boundary diagnostics
+    boundaries = _nadijepa_boundary_diagnostics(model, ep_pixels, ep_actions_raw, ep_states)
+
+    report = {
+        "checkpoint": str(ckpt_path),
+        "dataset": str(h5_path),
+        "device": str(dev),
+        "num_levels": int(model.num_levels),
+        "dynamic_chunking": bool(getattr(model, "dynamic_chunking", False)),
+        "episodes_evaluated": int(n_used),
+        "ridge_probes": probes,
+        "open_loop_rollout": rollout,
+        "goal_monotonicity": monotonicity,
+        "gd_landscape_audit": gd_audit,
+        "nadijepa_boundaries": boundaries,
+    }
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2))
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Fast Offline 3-in-1 Latent X-Ray + GD Landscape Audit")
+    parser.add_argument("--ckpt", type=Path, required=True, help="Path to *_object.ckpt world model")
+    parser.add_argument("--h5", type=Path, required=True, help="Path to held-out validation .h5 file")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+    parser.add_argument("--frameskip", type=int, default=5)
+    parser.add_argument("--max-episodes", type=int, default=40)
+    parser.add_argument("--max-horizon", type=int, default=20)
+    parser.add_argument("--gd-steps", type=int, default=30)
+    parser.add_argument("--planning-compute", type=Path, default=None)
+    parser.add_argument("--out", type=Path, default=None, help="Output JSON report path")
+    args = parser.parse_args()
+
+    report = run_probe_latents(
+        ckpt_path=args.ckpt,
+        h5_path=args.h5,
+        device=args.device,
+        frameskip=args.frameskip,
+        max_episodes=args.max_episodes,
+        max_horizon=args.max_horizon,
+        gd_steps=args.gd_steps,
+        planning_compute_path=args.planning_compute,
+        out_path=args.out,
+    )
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()
