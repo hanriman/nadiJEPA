@@ -238,23 +238,33 @@ class HJEPA(nn.Module):
 
 	def encode_hierarchical(self, info: dict, sparse_level1_encode: bool = True) -> dict:
 		"""Encode the level-1 sequence ("pixels_level1", "action_level1") through
-		all levels and randomly crop each level's outputs to its target length."""
+		all levels and randomly crop each level's outputs to its target length.
+
+		When `valid_mask_level1` is present (variable-length Arm 1b), runs dense masked
+		encoding across all valid tokens without random cropping and propagates
+		`valid_mask_{level}` upward.
+		"""
 		level_info = self._collect_level_info(info, 1)
 		self._add_level_target_aliases(level_info, 1)
 		level1_working_keys = set(level_info)
 
+		has_valid_mask = "valid_mask" in level_info and torch.is_tensor(level_info["valid_mask"])
 		seq_len = level_info["pixels"].size(1)
-		if sparse_level1_encode:
+		if sparse_level1_encode and not has_valid_mask:
 			crop_starts, frame_indices = self._draw_crops_and_level1_frames(
 				seq_len, self.num_levels, level_info["pixels"].device
 			)
 		else:
 			crop_starts, frame_indices = {}, range(seq_len)
 		self._encode_level1(level_info, "pixels", frame_indices)
+		if has_valid_mask:
+			level_info["valid_mask_1"] = level_info["valid_mask"].to(dtype=torch.bool)
 
 		for level in range(2, self.num_levels + 1):
 			jepa = self.jepas[level - 1]
 			level_info["action"] = level_info[f"action_{level - 1}"]
+			if has_valid_mask:
+				level_info["valid_mask"] = level_info[f"valid_mask_{level - 1}"]
 			if self._level_uses_proprio(level):
 				level_info[jepa.encoder.proprio_key] = level_info[f"proprio_embed_{level - 1}"]
 
@@ -268,6 +278,8 @@ class HJEPA(nn.Module):
 				if f"{output_name}_0" in level_out:
 					level_info[f"{output_name}_{level}"] = level_out[f"{output_name}_0"]
 			level_info[f"action_{level}"] = level_out["action_0"]
+			if has_valid_mask and "valid_mask" in level_out:
+				level_info[f"valid_mask_{level}"] = level_out["valid_mask"].to(dtype=torch.bool)
 
 		output = dict(info)
 		output.update(
@@ -278,17 +290,18 @@ class HJEPA(nn.Module):
 			}
 		)
 
-		for level in range(1, self.num_levels + 1):
-			target_len = getattr(self.jepas[level - 1], "target_length", None)
-			if target_len is None:
-				continue
-			extra_keys = level1_working_keys if level == 1 else None
-			self._random_crop_level_outputs(
-				output,
-				level=level,
-				target_len=target_len,
-				extra_keys=extra_keys,
-				start=crop_starts.get(level),
-			)
+		if not has_valid_mask:
+			for level in range(1, self.num_levels + 1):
+				target_len = getattr(self.jepas[level - 1], "target_length", None)
+				if target_len is None:
+					continue
+				extra_keys = level1_working_keys if level == 1 else None
+				self._random_crop_level_outputs(
+					output,
+					level=level,
+					target_len=target_len,
+					extra_keys=extra_keys,
+					start=crop_starts.get(level),
+				)
 
 		return output

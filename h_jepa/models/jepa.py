@@ -56,9 +56,33 @@ class ProjectedEncoder(nn.Module):
         hidden = _split_encoder_output(output, allow_cls_token=allow_cls_token)
         return self.projector(hidden)
 
-    def encode_info(self, info, *, key: str, allow_cls_token: bool = True):
-        x = rearrange(info[key].float(), "b t ... -> (b t) ...")
-        return {"embed": self(x, allow_cls_token=allow_cls_token)}
+    def encode_info(
+        self,
+        info,
+        *,
+        key: str,
+        allow_cls_token: bool = True,
+        valid_mask: torch.Tensor | None = None,
+    ):
+        raw = info[key]
+        if valid_mask is None:
+            x = rearrange(raw.float(), "b t ... -> (b t) ...")
+            return {"embed": self(x, allow_cls_token=allow_cls_token)}
+        vm = valid_mask.to(device=raw.device, dtype=torch.bool)
+        if bool(vm.all().item()):
+            x = rearrange(raw.float(), "b t ... -> (b t) ...")
+            return {"embed": self(x, allow_cls_token=allow_cls_token)}
+        B, T = vm.shape
+        x_valid = raw[vm].float()
+        if x_valid.size(0) == 0:
+            # Degenerate all-padded sequence: run a single dummy frame with 0 weight to get dim
+            sample = self(raw[:1, :1].reshape(1, *raw.shape[2:]).float(), allow_cls_token=allow_cls_token)
+            out = sample.new_zeros((B, T, *sample.shape[1:])) + sample.sum() * 0.0
+            return {"embed": out.reshape(B * T, *sample.shape[1:])}
+        emb_valid = self(x_valid, allow_cls_token=allow_cls_token)
+        full = emb_valid.new_zeros((B, T, *emb_valid.shape[1:]))
+        full[vm] = emb_valid
+        return {"embed": full.reshape(B * T, *emb_valid.shape[1:])}
 
 
 class FusionEncoder(nn.Module):
@@ -77,7 +101,14 @@ class FusionEncoder(nn.Module):
         self.projector = projector or nn.Identity()
         self.proprio_key = proprio_key
 
-    def encode_info(self, info, *, key: str, allow_cls_token: bool = True):
+    def encode_info(
+        self,
+        info,
+        *,
+        key: str,
+        allow_cls_token: bool = True,
+        valid_mask: torch.Tensor | None = None,
+    ):
         if self.proprio_key not in info:
             raise KeyError(
                 "FusionEncoder requires a proprio stream, but "
@@ -88,13 +119,18 @@ class FusionEncoder(nn.Module):
             info,
             key=key,
             allow_cls_token=allow_cls_token,
+            valid_mask=valid_mask,
         )["embed"]
         proprio_embed = self.proprio_encoder.encode_info(
             info,
             key=self.proprio_key,
             allow_cls_token=allow_cls_token,
+            valid_mask=valid_mask,
         )["embed"]
         embed = self.projector(torch.cat([pixel_embed, proprio_embed], dim=-1))
+        if valid_mask is not None:
+            flat_m = valid_mask.to(device=embed.device, dtype=embed.dtype).reshape(-1, 1)
+            embed = embed * flat_m
         return {
             "embed": embed,
             "pixel_embed": pixel_embed,
@@ -244,6 +280,28 @@ class JEPA(nn.Module):
                     window_size=window_size,
                 )
 
+        valid_mask_in = info.get("valid_mask", None)
+        if torch.is_tensor(valid_mask_in) and valid_mask_in.ndim == 2 and valid_mask_in.size(1) == seq_len:
+            vm = valid_mask_in.to(device=ref.device, dtype=torch.bool)
+            if window_size == 1:
+                chunked["valid_mask"] = vm.index_select(1, starts)
+            else:
+                vm_win = self._state_windows(
+                    vm.unsqueeze(-1), starts=starts, window_size=window_size
+                ).squeeze(-1)
+                chunked["valid_mask"] = vm_win.all(dim=-1)
+
+            if "action_mask" in chunked:
+                # Mark actions outside the clip's valid prefix as padded as well
+                action_starts = starts + window_size - 1
+                offsets = torch.arange(stride, device=ref.device)
+                indices = (action_starts[:, None] + offsets[None, :]).clamp(max=seq_len - 1)
+                # Transition t -> t+1 is valid when both frame t and t+1 are valid
+                act_step_valid = vm[:, :-1] & vm[:, 1:]
+                act_step_valid = F.pad(act_step_valid, (0, 1), value=False)
+                act_valid_win = act_step_valid[:, indices]  # (B, num_starts, stride)
+                chunked["action_mask"] = chunked["action_mask"] | (~act_valid_win)
+
         return chunked
 
     def configure_action_queue(self, queue_size: int = 0) -> None:
@@ -332,10 +390,12 @@ class JEPA(nn.Module):
             )
 
         B = info[key].size(0)
+        valid_mask = info.get("valid_mask", None)
         encoder_outputs = self.encoder.encode_info(
             info,
             key=key,
             allow_cls_token=not chunked_state_input,
+            valid_mask=valid_mask,
         )
         for output_key, value in encoder_outputs.items():
             info[f"{output_key}_0"] = rearrange(
@@ -351,7 +411,12 @@ class JEPA(nn.Module):
             else:
                 latent_actions = self.action_encoder(info["action"], action_mask)
             self._update_latent_action_queue(latent_actions)
-            info["action_0"] = self.action_embed(latent_actions)
+            action_emb = self.action_embed(latent_actions)
+            if valid_mask is not None and action_emb.size(1) == valid_mask.size(1):
+                action_emb = action_emb * valid_mask.to(
+                    device=action_emb.device, dtype=action_emb.dtype
+                ).unsqueeze(-1)
+            info["action_0"] = action_emb
 
         return info
 
