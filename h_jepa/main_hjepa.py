@@ -63,14 +63,51 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 class GradClipModule(spt.Module):
-    def clip_gradients(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
-        if not self._train_cfg.get("grad_clip_per_level", False):
+    def _has_amp_scaler(self) -> bool:
+        trainer = getattr(self, "_trainer", None)
+        precision_plugin = getattr(trainer, "precision_plugin", None)
+        return getattr(precision_plugin, "scaler", None) is not None
+
+    def _apply_grad_clip(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
+        if gradient_clip_val is None:
+            trainer = getattr(self, "_trainer", None)
+            gradient_clip_val = getattr(trainer, "gradient_clip_val", None)
+        if gradient_clip_val is None or float(gradient_clip_val) <= 0.0:
+            return
+        train_cfg = getattr(self, "_train_cfg", {}) or {}
+        if not train_cfg.get("grad_clip_per_level", False):
             return super().clip_gradients(optimizer, gradient_clip_val, gradient_clip_algorithm)
         # grad_clip_per_level: each param group (level{N}) gets its own norm budget.
         for group in optimizer.param_groups:
             params = [p for p in group["params"] if p.grad is not None]
             if params:
                 torch.nn.utils.clip_grad_norm_(params, float(gradient_clip_val))
+
+    def clip_gradients(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
+        # Under 16-mixed AMP, spt.Module.training_step calls clip_gradients() BEFORE opt.step(),
+        # while gradients are still multiplied by GradScaler's scale (e.g. 65536x). Defer clipping
+        # to on_before_optimizer_step(), which Lightning runs AFTER scaler.unscale_(optimizer).
+        if self._has_amp_scaler():
+            pending = getattr(self, "_pending_amp_clip", None)
+            if pending is None:
+                pending = {}
+                self._pending_amp_clip = pending
+            raw_opt = getattr(optimizer, "optimizer", optimizer)
+            pending[id(raw_opt)] = (gradient_clip_val, gradient_clip_algorithm)
+            return
+        self._apply_grad_clip(optimizer, gradient_clip_val, gradient_clip_algorithm)
+
+    def on_before_optimizer_step(self, optimizer):
+        super().on_before_optimizer_step(optimizer)
+        pending = getattr(self, "_pending_amp_clip", None)
+        if not pending:
+            return
+        raw_opt = getattr(optimizer, "optimizer", optimizer)
+        entry = pending.pop(id(raw_opt), None)
+        if entry is None:
+            return
+        clip_val, clip_algo = entry
+        self._apply_grad_clip(raw_opt, clip_val, clip_algo)
 
 
 class ResumableManager(spt.Manager):
