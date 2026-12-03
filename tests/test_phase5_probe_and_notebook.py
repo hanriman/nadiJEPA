@@ -114,7 +114,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     nbformat.validate(nb)
 
     code_cells = [c for c in nb.cells if c.cell_type == "code"]
-    assert len(code_cells) >= 6
+    assert len(code_cells) >= 9
 
     full_source = "\n".join(c.source for c in code_cells)
     for idx, cell in enumerate(code_cells):
@@ -133,6 +133,18 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert "UPLOAD_TO_HF" in full_source
     assert "probe_latents.py" in full_source
     assert "lightning_resume/" in full_source
+
+    # Separated smoke test vs. actual training cells, per-cell + notebook timing, and final zip cell
+    assert "NOTEBOOK_T0" in code_cells[0].source
+    assert "cell_timer" in code_cells[0].source
+    assert "CELL_TIMINGS" in code_cells[0].source
+    smoke_cells = [c for c in code_cells if "smoke=True" in c.source]
+    train_cells = [c for c in code_cells if "smoke=False" in c.source]
+    assert len(smoke_cells) == 1 and len(train_cells) == 1
+    assert smoke_cells[0] is not train_cells[0]
+    assert "zipfile.ZipFile" in code_cells[-1].source
+    assert "CELL_TIMINGS" in code_cells[-1].source
+    assert "NOTEBOOK_END_UTC" in code_cells[-1].source
 
 
 @pytest.mark.parametrize(

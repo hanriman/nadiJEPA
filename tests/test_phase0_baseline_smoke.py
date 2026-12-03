@@ -125,3 +125,59 @@ def test_unmodified_hjepa_l2_smoke_zero_unused_params():
         name for name, p in world_model.named_parameters() if p.requires_grad and p.grad is None
     ]
     assert unused == [], f"Unused parameters in baseline H-JEPA L=2: {unused}"
+
+
+def test_grad_clip_module_defers_clipping_until_after_amp_unscale():
+    """Under 16-mixed AMP, GradClipModule must NOT clip GradScaler-scaled gradients before unscale_()."""
+    from lightning.pytorch.plugins.precision.precision import Precision
+    from main_hjepa import GradClipModule
+
+    class _FakeTrainer:
+        def __init__(self, with_scaler: bool):
+            plugin = Precision()
+            plugin.scaler = object() if with_scaler else None
+            self.precision_plugin = plugin
+            self.gradient_clip_val = 1.0
+            self.gradient_clip_algorithm = "norm"
+
+    for per_level in (False, True):
+        p1 = torch.nn.Parameter(torch.zeros(4))
+        p2 = torch.nn.Parameter(torch.zeros(4))
+        mod = GradClipModule(model=torch.nn.Identity(), forward=lambda s, b, st: {})
+        mod._train_cfg = {"grad_clip_per_level": per_level}
+        mod._trainer = _FakeTrainer(with_scaler=True)
+
+        opt = torch.optim.SGD([{"params": [p1]}, {"params": [p2]}], lr=0.1)
+        scale = 65536.0
+        # True unscaled norm of each param group is 10.0; scaled norm is 655360.0
+        p1.grad = torch.tensor([10.0, 0.0, 0.0, 0.0]) * scale
+        p2.grad = torch.tensor([10.0, 0.0, 0.0, 0.0]) * scale
+
+        # 1) spt.Module.training_step calls clip_gradients() BEFORE opt.step() -> MUST defer!
+        mod.clip_gradients(opt, gradient_clip_val=1.0, gradient_clip_algorithm="norm")
+        assert float(p1.grad.norm().item()) == scale * 10.0
+        assert float(p2.grad.norm().item()) == scale * 10.0
+
+        # 2) Simulate Lightning scaler.unscale_(opt), then on_before_optimizer_step(opt)
+        p1.grad.div_(scale)
+        p2.grad.div_(scale)
+        mod.on_before_optimizer_step(opt)
+
+        if per_level:
+            assert abs(float(p1.grad.norm().item()) - 1.0) < 1e-5
+            assert abs(float(p2.grad.norm().item()) - 1.0) < 1e-5
+        else:
+            total_norm = float(torch.sqrt(p1.grad.square().sum() + p2.grad.square().sum()).item())
+            assert abs(total_norm - 1.0) < 1e-5
+
+        # 3) Without GradScaler (bf16-mixed / 32-true), clip_gradients() clips immediately
+        mod._trainer = _FakeTrainer(with_scaler=False)
+        p1.grad = torch.tensor([10.0, 0.0, 0.0, 0.0])
+        p2.grad = torch.tensor([10.0, 0.0, 0.0, 0.0])
+        mod.clip_gradients(opt, gradient_clip_val=1.0, gradient_clip_algorithm="norm")
+        if per_level:
+            assert abs(float(p1.grad.norm().item()) - 1.0) < 1e-5
+            assert abs(float(p2.grad.norm().item()) - 1.0) < 1e-5
+        else:
+            total_norm = float(torch.sqrt(p1.grad.square().sum() + p2.grad.square().sum()).item())
+            assert abs(total_norm - 1.0) < 1e-5

@@ -23,18 +23,21 @@ Use the turnkey notebook **[`notebooks/kaggle_pusht5k_nadijepa.ipynb`](../notebo
    - **Accelerator:** `GPU T4 x2`
    - **Internet:** `On`
    - **Secrets:** Add `HF_TOKEN` under *Add-ons → Secrets* (loaded at runtime via `kaggle_secrets.UserSecretsClient`; never hardcoded).
-3. **Cell 1 Configuration:**
-   - Select `ARM` (defaults to `"6_nadijepa_l2"`; one-line switch for `"1a_baseline_l2"`, `"1b_varclip_l2"`, `"1b_varclip_l3"`, `"6_nadijepa_l3"`, and ablations `"2_no_adaln_l2"` through `"5_every_step_replan_l2"` — Arm 5 automatically reuses Arm 6's trained checkpoint directory and writes to a separate `planning_eval_everystep_*` folder).
-   - Start with `SMOKE_TEST = True` to run the **3-minute pre-flight smoke gate** (`1` epoch, `100` train batches, `10` val batches, `2` eval tasks) before launching a multi-hour run.
-   - Flip `SMOKE_TEST = False` for the full 9-epoch `Hanifanrn/pusht-5k` run (`CLIP_START_STRIDE = 5` applied consistently across Arm 1a and Arms 1b/6, `EVAL_NUM_TASKS = 20`, toggleable to `50`).
-   - Optionally set `UPLOAD_TO_HF = True` and `HF_CKPT_REPO = "Hanifanrn/nadijepa-ckpts"` to push final weights, `normalizer.pt`, `config.yaml`, `metrics.yaml`, `planning_compute.json`, and `probe_xray.json` to a private Hugging Face repo.
-4. **What the notebook enforces automatically:**
+3. **Notebook Flow (Separated Smoke Gate, Actual Training, Per-Cell Timing & Final Zip):**
+   - **Cell 1 (Start Timer & Config):** Records `NOTEBOOK_T0` / UTC start timestamp, defines `cell_timer()` / `CELL_TIMINGS`, and selects `ARM` (defaults to `"6_nadijepa_l2"`; one-line switch for `"1a_baseline_l2"`, `"1b_varclip_l2"`, `"1b_varclip_l3"`, `"6_nadijepa_l3"`, and ablations `"2_no_adaln_l2"` through `"5_every_step_replan_l2"` — Arm 5 automatically reuses Arm 6's trained checkpoint directory and writes to a separate `planning_eval_everystep_*` folder).
+   - **Cells 2–5:** Clone repo & idempotent `uv` setup, pre-flight `pytest` gate, download `Hanifanrn/pusht-5k` + `goal_offset_75_val.pt`, and define shared `run_training()` / `run_eval_and_xray()` helpers.
+   - **Cell 6 (Smoke Test Run):** Separated 1-epoch smoke gate (`100` train batches, `2` eval tasks, `8` probe episodes) into an isolated `*_smoke` directory (`RUN_SMOKE_TEST = True` by default; set `False` or skip Cell 6 to jump directly to Cell 7).
+   - **Cell 7 (Actual Full Training):** Full 9-epoch `Hanifanrn/pusht-5k` run (`CLIP_START_STRIDE = 5` applied consistently across Arm 1a and Arms 1b/6, `GLOBAL_BATCH_SIZE = 128`).
+   - **Cell 8 (Full Eval & X-Ray):** Sharded 2-GPU Push-T planning eval (`EVAL_NUM_TASKS = 20`, toggleable to `50`) + Offline Latent X-Ray (`probe_latents.py`).
+   - **Cell 9 (Final Zip, Optional HF Upload & Timing Summary):** Packages the lean artifact `.zip` (including `logs/train*.log` and `logs/eval*.log`, excluding `*_epoch_*_object.ckpt`, `last.ckpt`, and `lightning_resume/*`), optionally uploads to `HF_CKPT_REPO`, and prints notebook start/end timestamps plus every cell's wall-clock duration.
+4. **What the notebook & training loop enforce automatically:**
+   - **`16-mixed` AMP gradient clipping parity:** `GradClipModule` in `h_jepa/main_hjepa.py` defers `clip_gradients()` into `on_before_optimizer_step()` whenever `GradScaler` is active so gradients are clipped *after* `scaler.unscale_()` rather than while scaled by `65536x`.
    - **Idempotent `uv` setup:** Guards `.venv` creation with `if not os.path.exists(VENV_PY):`.
    - **Pre-flight `pytest` gate:** Runs `uv run pytest tests/ -v` *before* downloading 9.1 GiB of `Hanifanrn/pusht-5k`.
-   - **Dataset integrity:** Downloads `pusht_expert_train.h5`, `pusht_expert_val.h5`, and `SHA256SUMS` to `/tmp/hjepa_data`, verifies SHA-256, ensures `block_ori` exists (auto-running `scripts/data/add_pusht_block_ori.py` if missing), fetches `goal_offset_75_val.pt`, and symlinks `/tmp/hjepa_data/ckpts -> /kaggle/working/ckpts`.
+   - **Dataset integrity:** Downloads `pusht_expert_train.h5`, `pusht_expert_val.h5`, and `SHA256SUMS` to `/tmp/hjepa_data`, verifies SHA-256, ensures `block_ori` exists (auto-running `scripts/data/add_pusht_block_ori.py` if missing), fetches `eval_trajs/pusht/goal_offset_75_val.pt` into `h_jepa/assets`, and symlinks `/tmp/hjepa_data/ckpts -> /kaggle/working/ckpts`.
    - **Container-safe `T4 x2` DDP:** Sets `NCCL_P2P_DISABLE=1`, `NCCL_SHM_DISABLE=1`, `NCCL_IB_DISABLE=1`, `TORCH_NCCL_ASYNC_ERROR_HANDLING=1`, `PYTHONFAULTHANDLER=1`, `+trainer.strategy=ddp`, `+ddp_timeout_sec=600`, `loader.prefetch_factor=2`, and explicitly unsets `PYTORCH_CUDA_ALLOC_CONF` (avoiding PyTorch 2.x + NCCL `expandable_segments` deadlocks).
-   - **Pipe-safe execution:** Redirects training and sharded eval output to log files (`train.log`, `eval_shard{0,1}.log`) with `+trainer.enable_progress_bar=false`, polling `summary.json` (30s) and `chunks/tasks_*.json` (10s) to prevent Jupyter 64 KB pipe deadlocks.
-   - **Lean artifact zipping:** Excludes `*_epoch_*_object.ckpt`, `*/checkpoints/last.ckpt`, and `*/lightning_resume/*`.
+   - **Pipe-safe execution:** Redirects training and sharded eval output to log files (`train.log`, `eval_shard{0,1}.log`) with `+trainer.enable_progress_bar=false`, polling `summary.json` `step`/`epoch` (30s) and `chunks/tasks_*.json` (10s) to prevent Jupyter 64 KB pipe deadlocks.
+   - **Lean artifact zipping:** Dedicated final cell excludes `*_epoch_*_object.ckpt`, `*/checkpoints/last.ckpt`, and `*/lightning_resume/*`.
 
 > **Dataset Transparency:** Always report `Hanifanrn/pusht-5k` runs explicitly as 5k-episode subset prototypes. Run final publication 3-seed sweeps on the full 18,487-episode Push-T dataset (`quentinll/lewm-pusht` + `jepa-world-models/h-jepa`).
 
