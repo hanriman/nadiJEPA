@@ -39,6 +39,11 @@ Use the turnkey notebook **[`notebooks/kaggle_pusht5k_nadijepa.ipynb`](../notebo
    - **Pipe-safe execution:** Redirects training and sharded eval output to log files (`train.log`, `eval_shard{0,1}.log`) with `+trainer.enable_progress_bar=false`, polling `summary.json` `step`/`epoch` (30s) and `chunks/tasks_*.json` (10s) to prevent Jupyter 64 KB pipe deadlocks.
    - **Lean artifact zipping:** Dedicated final cell excludes `*_epoch_*_object.ckpt`, `*/checkpoints/last.ckpt`, and `*/lightning_resume/*`.
 
+> **Recommended 3-Arm Kaggle Order:**
+> 1. Run `ARM = "6_nadijepa_l2"` end-to-end (`Cell 6` smoke gate → `Cell 7` 9-epoch train → `Cell 8` sharded eval + X-Ray → `Cell 9` `.zip`).
+> 2. Switch to `ARM = "5_every_step_replan_l2"` with `RUN_SMOKE_TEST = False` and `SKIP_TRAINING = True` (automatically reuses Arm 6's trained checkpoint for zero-training eval/compute comparison).
+> 3. Run `ARM = "1b_varclip_l2"` as the fixed-stride variable-clip control (`9` epochs). Download each Cell 9 `.zip` archive (or set `HF_CKPT_REPO`) before the 12-hour session expires.
+
 > **Dataset Transparency:** Always report `Hanifanrn/pusht-5k` runs explicitly as 5k-episode subset prototypes. Run final publication 3-seed sweeps on the full 18,487-episode Push-T dataset (`quentinll/lewm-pusht` + `jepa-world-models/h-jepa`).
 
 ---
