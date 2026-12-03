@@ -8,6 +8,13 @@
 > * **Backward Compatibility:** All new modules must be gated by config flags so unmodified baseline H-JEPA ($L = 1, 2, 3$) and fixed-stride variable-clip controls remain runnable from the exact same codebase.
 > * **Multi-Runtime Portability:** All code must remain runtime-agnostic across **Google Colab (`L4` / `A100` full runs)**, **Kaggle (`T4 x2` fast test runs)**, and **standard Linux / SLURM clusters**—auto-adapting precision, Mamba-2 backend (`mamba-ssm` CUDA vs. pure-PyTorch chunked fallback), device count, and ViT activation checkpointing while keeping `GLOBAL_BATCH_SIZE = 128` invariant.
 
+> **Post-Implementation Audit & Hardening Amendments (Active in Repo):**
+> 1. **Per-timestep masked DDP `SIGReg`:** Uses per-timestep `(B, T, D)` Epps–Pulley evaluation across synchronized `T_max` with a single coalesced `no_grad` `all_reduce` and a `B_global`-capped tail bin (matching baseline `(T, B, D)` scale instead of flattened row averaging).
+> 2. **Masked `BatchNorm1d` & ring-buffer purity:** `ProjectedPredictor.forward()` filters tokens by `valid_mask` before `BatchNorm1d`, and Arm 1b's `_update_latent_action_queue()` filters strictly to valid unpadded transitions.
+> 3. **RoPE, warmup & `16-mixed` AMP clipping parity:** `use_rope: true` is enabled across Arm 1b (`pusht_hjepa_varclip_l{2,3}.yaml`) and NadiJEPA (`pusht_nadijepa_l{2,3}.yaml`), `optimizer.warmup_ratio: 0.01` is set on Arm 1b, and `GradClipModule` defers gradient clipping into `on_before_optimizer_step()` whenever `GradScaler` is active so clipping runs after `scaler.unscale_(optimizer)`.
+> 4. **Event-space planner & CUDA GD Mamba-2 parity:** Soft-arrival logits normalize `d_tau / D`, boundary EMA updates use exact executed-action `z_hat_actual`, Arm 5 (`every_step_replan`) preserves identical boundary state via `plan_elapsed` / `plan_a_exec_buf`, `NadiHierarchicalSolver` supports `FusionEncoder`, and `Mamba2Block.step()` auto-dispatches to `_mamba2_step_differentiable` when `torch.is_grad_enabled()` under Ampere+ CUDA GD planning.
+> 5. **Kaggle notebook workflow:** [`notebooks/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle_pusht5k_nadijepa.ipynb) separates the isolated smoke-test run (`Cell 6`) from full 9-epoch training (`Cell 7`), pulls `eval_trajs/pusht/goal_offset_75_val.pt` into `h_jepa/assets`, tracks start/end & per-cell wall-clock timing, and packages a lean `.zip` artifact archive (`Cell 9`).
+
 ---
 
 ## 1. Executive Overview & Architectural Thesis

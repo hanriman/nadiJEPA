@@ -94,7 +94,22 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 - **Level 2 WM (`level2_wm`):** `1.5e-5` (`E^(2), A^(2), F^(2), D^(2)`)
 - **Level 3+ WM (`level{l}_wm`):** `1.0e-5`
 - **Scheduler:** 1% linear warmup + cosine decay stepped per **optimizer step** (`interval="step"` whenever `optimizer.warmup_ratio` is set).
+- **`16-mixed` AMP Gradient Clipping:** `GradClipModule` defers `clip_gradients()` to `on_before_optimizer_step()` when `GradScaler` is active so both global and `grad_clip_per_level` clipping operate on unscaled gradients after `scaler.unscale_(optimizer)`.
+- **Fresh Checkpoints for `use_rope: true`:** Arm 1b (`pusht_hjepa_varclip_l{2,3}.yaml`) and NadiJEPA (`pusht_nadijepa_l{2,3}.yaml`) configs enable `use_rope: true` (`ARPredictor` without learned `pos_embedding`); always train fresh checkpoints rather than loading legacy non-RoPE checkpoints.
 
 ### Controlling Epoch Runtime via `clip_start_stride`
 - **Publication runs (Colab `A100` / SLURM):** Keep `data.dataset.clip_start_stride=1` (exact dense sliding window parity with H-JEPA).
 - **Fast Kaggle `T4 x2` prototyping (`Hanifanrn/pusht-5k`):** Pass `data.dataset.clip_start_stride=5` so all 9 epochs at $T_1 = 32$ fit comfortably inside a single 12-hour Kaggle session while retaining 100% of episodes (0% rejection).
+
+---
+
+## 5. Recommended Phased Validation Roadmap
+
+1. **Stage 1 — Kaggle Smoke Gate (`RUN_SMOKE_TEST=True`):** Run Cell 6 of [`notebooks/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle_pusht5k_nadijepa.ipynb) on `6_nadijepa_l2` (`100` train batches, `2` eval tasks, `8` probe episodes) and verify health gates: finite monotonic loss decay without NaN aborts, stable non-collapsing `erank_min`, finite non-degenerate `nadijepa_boundaries` firing near target rate `0.5`, and clean `train.log` / `eval*.log`.
+2. **Stage 2 — Core 3-Arm `pusht-5k` Prototype Comparison (Kaggle `T4 x2`, `CLIP_START_STRIDE=5`, `MAX_EPOCHS=9`):**
+   - Run `6_nadijepa_l2` (smoke → full train → sharded eval → X-Ray → zip).
+   - Run `5_every_step_replan_l2` in eval-only mode (`SKIP_TRAINING=True` reusing Arm 6's trained checkpoint—zero extra training cost) to quantify event-triggered wakeup FLOP/call savings.
+   - Run `1b_varclip_l2` as the mandatory fixed-stride variable-clip control isolating dynamic chunking from 0% episode rejection.
+   - Optionally follow with `L=3` comparison (`6_nadijepa_l3` vs. `1b_varclip_l3`).
+3. **Stage 3 — Quantitative & X-Ray Audit:** Compare `metrics.yaml` (`success_rate`, final push-T error), `planning_compute.json` (`total_tflops`, `predictor_calls`, `hit_max_iters_fraction`, `highest_replan_level`), and `probe_xray_*.json` (`ridge_probes`, `open_loop_rollout`, `goal_monotonicity`, `gd_landscape_audit`, `nadijepa_boundaries.contact_alignment`)—see [EVAL_AND_PROBING.md](EVAL_AND_PROBING.md).
+4. **Stage 4 — Full Publication Sweeps (Colab `A100` / SLURM):** Move to `bf16-mixed`, `clip_start_stride=1`, the full 18,487-episode Push-T dataset (`quentinll/lewm-pusht` + `jepa-world-models/h-jepa`), 3 seeds (`42, 43, 44`), all ablation arms (1a–6), and multi-benchmark sweeps on FourRoom Distractors and OGBench Cube.
