@@ -1,3 +1,4 @@
+import gc
 import os
 
 os.environ['MUJOCO_GL'] = 'egl'
@@ -96,6 +97,13 @@ class GradClipModule(spt.Module):
             pending[id(raw_opt)] = (gradient_clip_val, gradient_clip_algorithm)
             return
         self._apply_grad_clip(optimizer, gradient_clip_val, gradient_clip_algorithm)
+
+    def on_train_batch_start(self, batch, batch_idx):
+        ret = super().on_train_batch_start(batch, batch_idx)
+        # Reclaim cyclic _CheckpointFrame / autograd graph garbage before peak forward allocations.
+        if torch.cuda.is_available() and torch.cuda.memory_allocated() > 2 * (1024**3):
+            gc.collect()
+        return ret
 
     def on_before_optimizer_step(self, optimizer):
         super().on_before_optimizer_step(optimizer)
