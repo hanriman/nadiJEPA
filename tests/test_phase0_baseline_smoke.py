@@ -227,3 +227,41 @@ def test_grad_clip_module_real_lightning_mixed_precision_manual_opt(tmp_path: Pa
     assert len(norms) == 2
     assert norms[0] == ("before_clip", pytest.approx(8.0, rel=1e-4))
     assert norms[1] == ("after_clip", pytest.approx(1.0, rel=1e-4))
+
+
+def test_compute_effective_rank_nonfinite_returns_nan_without_crashing():
+    from loss import compute_effective_rank
+
+    x_nan = torch.randn(8, 16)
+    x_nan[3, 4] = float("nan")
+    out_nan = compute_effective_rank(x_nan)
+    assert torch.isnan(out_nan)
+
+    x_inf = torch.randn(8, 16)
+    x_inf[0, 0] = float("inf")
+    out_inf = compute_effective_rank(x_inf)
+    assert torch.isnan(out_inf)
+
+
+def test_check_finite_step_losses_counts_per_step_not_per_level():
+    from hjepa_utils import _check_finite_step_losses
+
+    mod = torch.nn.Linear(2, 2)
+    cfg = OmegaConf.create({"trainer": {"precision": "16-mixed"}})
+    finite = torch.tensor(1.0)
+    nan = torch.tensor(float("nan"))
+
+    # Even with multiple non-finite levels on one step, streak increments by 1 per step.
+    for expected_streak in range(1, 5):
+        assert _check_finite_step_losses(mod, [(1, finite), (2, nan), (3, nan)], "fit", cfg) is False
+        assert mod._nonfinite_fit_streak == expected_streak
+
+    # A clean step resets the streak.
+    assert _check_finite_step_losses(mod, [(1, finite), (2, finite), (3, finite)], "fit", cfg) is True
+    assert mod._nonfinite_fit_streak == 0
+
+    # 5 consecutive non-finite fit steps under 16-mixed must raise ValueError.
+    for _ in range(4):
+        assert _check_finite_step_losses(mod, [(1, finite), (2, nan)], "fit", cfg) is False
+    with pytest.raises(ValueError, match="5 consecutive 16-mixed fit steps"):
+        _check_finite_step_losses(mod, [(1, finite), (2, nan)], "fit", cfg)

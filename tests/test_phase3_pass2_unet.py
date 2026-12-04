@@ -461,3 +461,52 @@ def test_nadijepa_convergence_smoke(num_levels: int):
     for lvl in range(2, num_levels + 1):
         rate = float(out[f"boundary_rate_level{lvl}"].item())
         assert 0.0 < rate < 1.0, f"Collapsed boundary rate at level {lvl}: {rate}"
+
+
+def _ddp_ratio_uneven_worker(rank: int, world_size: int, init_file: str, out_file: str):
+    from models.dynamic_chunking import compression_ratio_loss
+
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        if rank == 0:
+            # Degenerate T == 1 rank must still participate in all_reduce without deadlocking.
+            p = torch.ones((2, 1), dtype=torch.float32, requires_grad=True)
+            b = torch.ones((2, 1), dtype=torch.bool)
+            vm = torch.ones((2, 1), dtype=torch.bool)
+        else:
+            p = torch.full((2, 5), 0.25, dtype=torch.float32, requires_grad=True)
+            b = torch.tensor(
+                [[True, True, False, False, True], [True, False, True, False, False]],
+                dtype=torch.bool,
+            )
+            vm = torch.ones((2, 5), dtype=torch.bool)
+
+        loss, emp_rate = compression_ratio_loss(p, b, valid_mask=vm, target_ratio=2.0)
+        loss.backward()
+        torch.save(
+            {"loss": float(loss.item()), "emp_rate": float(emp_rate.item())},
+            f"{out_file}.rank{rank}",
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_compression_ratio_loss_uneven_rank_t1_no_deadlock(tmp_path: Path):
+    init_file = str(tmp_path / "ratio_ddp_init")
+    out_file = str(tmp_path / "ratio_ddp_out")
+    mp.spawn(_ddp_ratio_uneven_worker, args=(2, init_file, out_file), nprocs=2, join=True)
+    r0 = torch.load(f"{out_file}.rank0", map_location="cpu", weights_only=False)
+    r1 = torch.load(f"{out_file}.rank1", map_location="cpu", weights_only=False)
+    # Rank 1 has 8 transition positions with 3 boundaries -> global F_l = 3 / 8 = 0.375
+    assert r0["emp_rate"] == pytest.approx(0.375)
+    assert r1["emp_rate"] == pytest.approx(0.375)
+    assert r0["loss"] == pytest.approx(0.0)
+    assert math.isfinite(r1["loss"]) and r1["loss"] > 0.0

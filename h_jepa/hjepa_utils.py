@@ -51,21 +51,37 @@ def _is_fp16_mixed_fit(module, stage: str, cfg) -> bool:
     return str(precision) in ("16-mixed", "16", "16-true")
 
 
-def _check_finite_level_loss(module, level_loss: torch.Tensor, level: int, stage: str, cfg) -> None:
-    is_finite = bool(torch.isfinite(level_loss).all().item())
-    if is_finite:
+def _check_finite_step_losses(
+    module,
+    level_losses: list[tuple[int, torch.Tensor]],
+    stage: str,
+    cfg,
+) -> bool:
+    nonfinite_levels = [
+        lvl for lvl, loss in level_losses if not bool(torch.isfinite(loss).all().item())
+    ]
+    if not nonfinite_levels:
         if stage == "fit":
             module._nonfinite_fit_streak = 0
-        return
+        return True
     if _is_fp16_mixed_fit(module, stage, cfg):
         streak = int(getattr(module, "_nonfinite_fit_streak", 0)) + 1
         module._nonfinite_fit_streak = streak
         if streak >= 5:
             raise ValueError(
-                f"Non-finite loss encountered at level {level} for {streak} consecutive 16-mixed fit steps!"
+                f"Non-finite loss encountered at level(s) {nonfinite_levels} "
+                f"for {streak} consecutive 16-mixed fit steps!"
             )
-        return
-    raise ValueError(f"NaN/Inf loss encountered at level {level} (stage={stage})!")
+        return False
+    raise ValueError(
+        f"NaN/Inf loss encountered at level(s) {nonfinite_levels} (stage={stage})!"
+    )
+
+
+def _check_finite_level_loss(
+    module, level_loss: torch.Tensor, level: int, stage: str, cfg
+) -> bool:
+    return _check_finite_step_losses(module, [(level, level_loss)], stage, cfg)
 
 
 def _loss_components(loss_cfg):
@@ -128,6 +144,8 @@ def _nadijepa_forward(self, batch, stage, cfg):
 
     total_loss = None
     ddp_zero_touch = None
+    level_losses: list[tuple[int, torch.Tensor]] = []
+    erank_targets: list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
 
     for level in range(1, int(cfg.num_levels) + 1):
         level_suffix = f"_level{level}"
@@ -222,16 +240,15 @@ def _nadijepa_forward(self, batch, stage, cfg):
 
             level_loss = aux_loss if level_loss is None else level_loss + aux_loss
 
-        if _should_compute_erank(self, stage):
-            output[f"erank{level_suffix}"] = compute_effective_rank(
-                emb, mask=vm, center=False
+        erank_targets.append(
+            (
+                level_suffix,
+                emb,
+                vm,
+                output.get(f"h_dense_{level}"),
+                output.get(f"valid_mask_{level - 1}") if level >= 2 else None,
             )
-            if f"h_dense_{level}" in output:
-                output[f"erank_h{level_suffix}"] = compute_effective_rank(
-                    output[f"h_dense_{level}"],
-                    mask=output[f"valid_mask_{level - 1}"],
-                    center=False,
-                )
+        )
 
         sadl_cfg = level_cfg.get("sadl", None)
         if sadl_cfg and bool(sadl_cfg.get("enabled", False)):
@@ -245,8 +262,21 @@ def _nadijepa_forward(self, batch, stage, cfg):
         if level_loss is None:
             continue
         output[f"loss{level_suffix}"] = level_loss
-        _check_finite_level_loss(self, level_loss, level, stage, cfg)
+        level_losses.append((level, level_loss))
         total_loss = level_loss if total_loss is None else total_loss + level_loss
+
+    step_is_finite = _check_finite_step_losses(self, level_losses, stage, cfg)
+    if step_is_finite and _should_compute_erank(self, stage):
+        for level_suffix, emb_t, vm_t, h_dense_t, vm_prev_t in erank_targets:
+            output[f"erank{level_suffix}"] = compute_effective_rank(
+                emb_t, mask=vm_t, center=False
+            )
+            if h_dense_t is not None:
+                output[f"erank_h{level_suffix}"] = compute_effective_rank(
+                    h_dense_t,
+                    mask=vm_prev_t,
+                    center=False,
+                )
 
     if ddp_zero_touch is not None:
         total_loss = total_loss + ddp_zero_touch
@@ -254,7 +284,7 @@ def _nadijepa_forward(self, batch, stage, cfg):
     eranks = [
         output[f"erank_level{lvl}"]
         for lvl in range(1, int(cfg.num_levels) + 1)
-        if f"erank_level{lvl}" in output
+        if f"erank_level{lvl}" in output and bool(torch.isfinite(output[f"erank_level{lvl}"]).all().item())
     ]
     if eranks:
         output["erank_min"] = torch.stack(eranks).min()
@@ -287,6 +317,8 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     output = self.model.encode_hierarchical(batch)
 
     total_loss = None
+    level_losses: list[tuple[int, torch.Tensor]] = []
+    erank_targets: list[tuple[str, torch.Tensor, torch.Tensor | None]] = []
     for level in range(1, int(cfg.num_levels) + 1):
         level_suffix = f"_level{level}"
         level_cfg = cfg[f"level{level}"]
@@ -372,8 +404,7 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                 output[f"{component}_loss{level_suffix}"] = component_loss
                 level_loss = component_loss if level_loss is None else level_loss + component_loss
 
-            if _should_compute_erank(self, stage):
-                output[f"erank{level_suffix}"] = compute_effective_rank(emb, mask=vm, center=False)
+            erank_targets.append((level_suffix, emb, vm))
 
             sadl_cfg = level_cfg.get("sadl", None)
             if sadl_cfg and bool(sadl_cfg.get("enabled", False)):
@@ -387,7 +418,7 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             if level_loss is None:
                 continue
             output[f"loss{level_suffix}"] = level_loss
-            _check_finite_level_loss(self, level_loss, level, stage, cfg)
+            level_losses.append((level, level_loss))
             total_loss = level_loss if total_loss is None else total_loss + level_loss
             continue
 
@@ -486,8 +517,7 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
             output[f"idm_loss{level_suffix}"] = idm_loss
             level_loss = level_loss + idm_coeff * idm_loss
 
-        if _should_compute_erank(self, stage):
-            output[f"erank{level_suffix}"] = compute_effective_rank(emb, center=False)
+        erank_targets.append((level_suffix, emb, None))
 
         sadl_cfg = level_cfg.get("sadl", None)
         if sadl_cfg and bool(sadl_cfg.get("enabled", False)):
@@ -499,13 +529,22 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         if level_loss is None:
             continue
         output[f"loss{level_suffix}"] = level_loss
-        _check_finite_level_loss(self, level_loss, level, stage, cfg)
+        level_losses.append((level, level_loss))
         total_loss = level_loss if total_loss is None else total_loss + level_loss
+
+    step_is_finite = _check_finite_step_losses(self, level_losses, stage, cfg)
+    if step_is_finite and _should_compute_erank(self, stage):
+        for level_suffix, emb_t, vm_t in erank_targets:
+            output[f"erank{level_suffix}"] = (
+                compute_effective_rank(emb_t, mask=vm_t, center=False)
+                if vm_t is not None
+                else compute_effective_rank(emb_t, center=False)
+            )
 
     eranks = [
         output[f"erank_level{lvl}"]
         for lvl in range(1, int(cfg.num_levels) + 1)
-        if f"erank_level{lvl}" in output
+        if f"erank_level{lvl}" in output and bool(torch.isfinite(output[f"erank_level{lvl}"]).all().item())
     ]
     if eranks:
         output["erank_min"] = torch.stack(eranks).min()
