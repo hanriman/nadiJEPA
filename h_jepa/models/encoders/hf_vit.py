@@ -12,6 +12,9 @@ VIT_SIZE_CONFIGS = {
 }
 
 
+DEFAULT_VIT_ENCODE_CHUNK_SIZE = 128
+
+
 def _resolve_grad_checkpointing(grad_checkpointing: bool | str) -> bool:
     if isinstance(grad_checkpointing, bool):
         return grad_checkpointing
@@ -29,6 +32,35 @@ def _resolve_grad_checkpointing(grad_checkpointing: bool | str) -> bool:
     raise ValueError(
         f"Unsupported grad_checkpointing={grad_checkpointing!r}; expected auto, true, or false."
     )
+
+
+def resolve_vit_encode_chunk_size(
+    encode_chunk_size: int | bool | str | None,
+    grad_checkpointing: bool | str,
+) -> tuple[int | None, bool | str]:
+    """Resolve outer chunk-checkpointing size and avoid nested ViT layer checkpointing."""
+    gc_enabled = _resolve_grad_checkpointing(grad_checkpointing)
+    if encode_chunk_size is None or isinstance(encode_chunk_size, bool):
+        if encode_chunk_size is True:
+            mode = "auto"
+        else:
+            return None, grad_checkpointing
+    else:
+        mode = str(encode_chunk_size).lower()
+
+    if mode in ("none", "false", "0", "off"):
+        return None, grad_checkpointing
+    if mode == "auto":
+        if gc_enabled:
+            return DEFAULT_VIT_ENCODE_CHUNK_SIZE, False
+        return None, False
+
+    chunk_size = int(encode_chunk_size)
+    if chunk_size <= 0:
+        return None, grad_checkpointing
+    if str(grad_checkpointing).lower() == "auto":
+        return chunk_size, False
+    return chunk_size, grad_checkpointing
 
 
 def create_hf_vit(

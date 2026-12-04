@@ -265,3 +265,89 @@ def test_check_finite_step_losses_counts_per_step_not_per_level():
         assert _check_finite_step_losses(mod, [(1, finite), (2, nan)], "fit", cfg) is False
     with pytest.raises(ValueError, match="5 consecutive 16-mixed fit steps"):
         _check_finite_step_losses(mod, [(1, finite), (2, nan)], "fit", cfg)
+
+
+def test_projected_encoder_chunked_checkpoint_matches_monolithic_grad_and_bn():
+    import copy
+    from models.encoders.hf_vit import create_hf_vit
+    from models.jepa import ProjectedEncoder
+    from models.module import build_projector
+
+    torch.manual_seed(7)
+    vit_ref = create_hf_vit(size="tiny", patch_size=8, image_size=32, grad_checkpointing=False)
+    proj_ref = build_projector({"type": "mlp"}, input_dim=192, output_dim=64)
+    enc_ref = ProjectedEncoder(vit_ref, proj_ref, encode_chunk_size=None)
+    enc_chk = copy.deepcopy(enc_ref)
+    enc_chk.encode_chunk_size = 3
+    enc_ref.train()
+    enc_chk.train()
+
+    B, T = 3, 4
+    pixels = torch.randn(B, T, 3, 32, 32)
+    vm = torch.tensor(
+        [
+            [True, True, True, False],
+            [True, True, False, False],
+            [True, True, True, False],
+        ],
+        dtype=torch.bool,
+    )  # n_valid = 8 > chunk_size=3 -> 3 chunks (3, 3, 2)
+    w = torch.randn(B * T, 64)
+
+    out_ref = enc_ref.encode_info({"pixels": pixels}, key="pixels", valid_mask=vm)["embed"]
+    out_chk = enc_chk.encode_info({"pixels": pixels}, key="pixels", valid_mask=vm)["embed"]
+    assert torch.allclose(out_ref, out_chk, atol=1e-5, rtol=1e-5)
+
+    for m_ref, m_chk in zip(enc_ref.projector.modules(), enc_chk.projector.modules()):
+        if isinstance(m_ref, torch.nn.modules.batchnorm._BatchNorm):
+            assert torch.allclose(m_ref.running_mean, m_chk.running_mean, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(m_ref.running_var, m_chk.running_var, atol=1e-5, rtol=1e-5)
+
+    (out_ref * w).sum().backward()
+    (out_chk * w).sum().backward()
+
+    for (n, p_ref), (_, p_chk) in zip(enc_ref.named_parameters(), enc_chk.named_parameters()):
+        if p_ref.requires_grad:
+            assert p_chk.grad is not None, f"Missing grad on chunked parameter {n}"
+            assert torch.allclose(p_ref.grad, p_chk.grad, atol=1e-5, rtol=1e-5), (
+                f"Grad mismatch on {n}: max diff {(p_ref.grad - p_chk.grad).abs().max().item()}"
+            )
+
+
+def test_fit_output_detaches_non_loss_tensors_and_drops_pixels():
+    from tests.test_phase3_pass2_unet import _make_nadijepa_cfg
+
+    torch.manual_seed(11)
+    # 1) Baseline H-JEPA
+    cfg_base = _make_pusht_l2_smoke_cfg()
+    m_base, l_base = create_world_model(cfg_base)
+    mod_base = _DummyTrainerModule(m_base, l_base)
+    batch_base = {
+        "pixels_level1": torch.randn(4, 7, 3, 32, 32),
+        "action_level1": torch.randn(4, 7, 10),
+    }
+    out_base = hjepa_forward(mod_base, batch_base, "fit", cfg_base, normalize_batch=lambda b: None)
+    assert "pixels_level1" not in out_base
+    assert out_base["loss"].requires_grad is True
+    assert out_base["embed_1"].requires_grad is False
+    assert out_base["embed_2"].requires_grad is False
+    out_base["loss"].backward()
+    assert all(p.grad is not None for p in m_base.parameters() if p.requires_grad)
+
+    # 2) NadiJEPA (dynamic_chunking=True)
+    cfg_nadi = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    m_nadi, l_nadi = create_world_model(cfg_nadi)
+    mod_nadi = _DummyTrainerModule(m_nadi, l_nadi)
+    batch_nadi = {
+        "pixels_level1": torch.randn(4, 12, 3, 32, 32),
+        "action_level1": torch.randn(4, 12, 10),
+        "valid_mask_level1": torch.ones(4, 12, dtype=torch.bool),
+    }
+    out_nadi = hjepa_forward(mod_nadi, batch_nadi, "fit", cfg_nadi, normalize_batch=lambda b: None)
+    assert "pixels_level1" not in out_nadi
+    assert out_nadi["loss"].requires_grad is True
+    assert out_nadi["embed_1"].requires_grad is False
+    assert out_nadi["pred_1"].requires_grad is False
+    assert out_nadi["h_dense_2"].requires_grad is False
+    out_nadi["loss"].backward()
+    assert all(p.grad is not None for p in m_nadi.parameters() if p.requires_grad)

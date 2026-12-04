@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from einops import rearrange
 from torch import nn
 
@@ -46,15 +47,47 @@ def _split_encoder_output(
 class ProjectedEncoder(nn.Module):
     """Encoder followed by its projection head."""
 
-    def __init__(self, encoder, projector=None):
+    def __init__(self, encoder, projector=None, encode_chunk_size: int | None = None):
         super().__init__()
         self.encoder = encoder
         self.projector = projector or nn.Identity()
+        self.encode_chunk_size = (
+            None if encode_chunk_size is None or int(encode_chunk_size) <= 0 else int(encode_chunk_size)
+        )
+
+    def _encode_backbone(self, x, *, allow_cls_token: bool = True):
+        output = _run_encoder(self.encoder, x)
+        return _split_encoder_output(output, allow_cls_token=allow_cls_token)
 
     def forward(self, x, *, allow_cls_token: bool = True):
-        output = _run_encoder(self.encoder, x)
-        hidden = _split_encoder_output(output, allow_cls_token=allow_cls_token)
+        hidden = self._encode_backbone(x, allow_cls_token=allow_cls_token)
         return self.projector(hidden)
+
+    def _encode_backbone_chunked(
+        self,
+        raw_flat: torch.Tensor,
+        valid_indices: torch.Tensor | None,
+        *,
+        allow_cls_token: bool,
+        chunk_size: int,
+    ) -> torch.Tensor:
+        n_valid = raw_flat.size(0) if valid_indices is None else int(valid_indices.numel())
+        use_ckpt = bool(self.training and torch.is_grad_enabled())
+        chunks = []
+        for start in range(0, n_valid, chunk_size):
+            end = min(start + chunk_size, n_valid)
+            idx_c = None if valid_indices is None else valid_indices[start:end]
+
+            def _run_chunk(rf, ic, s=start, e=end):
+                x_c = rf[s:e].float() if ic is None else rf.index_select(0, ic).float()
+                return self._encode_backbone(x_c, allow_cls_token=allow_cls_token)
+
+            if use_ckpt:
+                h_c = grad_checkpoint(_run_chunk, raw_flat, idx_c, use_reentrant=False)
+            else:
+                h_c = _run_chunk(raw_flat, idx_c)
+            chunks.append(h_c)
+        return torch.cat(chunks, dim=0)
 
     def encode_info(
         self,
@@ -65,21 +98,51 @@ class ProjectedEncoder(nn.Module):
         valid_mask: torch.Tensor | None = None,
     ):
         raw = info[key]
+        chunk_size = getattr(self, "encode_chunk_size", None)
+        can_chunk = chunk_size is not None and int(chunk_size) > 0 and raw.ndim >= 5
+
         if valid_mask is None:
+            if can_chunk and raw.size(0) * raw.size(1) > int(chunk_size):
+                raw_flat = raw.reshape(-1, *raw.shape[2:])
+                hidden = self._encode_backbone_chunked(
+                    raw_flat, None, allow_cls_token=allow_cls_token, chunk_size=int(chunk_size)
+                )
+                return {"embed": self.projector(hidden)}
             x = rearrange(raw.float(), "b t ... -> (b t) ...")
             return {"embed": self(x, allow_cls_token=allow_cls_token)}
+
         vm = valid_mask.to(device=raw.device, dtype=torch.bool)
         if bool(vm.all().item()):
+            if can_chunk and raw.size(0) * raw.size(1) > int(chunk_size):
+                raw_flat = raw.reshape(-1, *raw.shape[2:])
+                hidden = self._encode_backbone_chunked(
+                    raw_flat, None, allow_cls_token=allow_cls_token, chunk_size=int(chunk_size)
+                )
+                return {"embed": self.projector(hidden)}
             x = rearrange(raw.float(), "b t ... -> (b t) ...")
             return {"embed": self(x, allow_cls_token=allow_cls_token)}
+
         B, T = vm.shape
-        x_valid = raw[vm].float()
-        if x_valid.size(0) == 0:
+        valid_indices = vm.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+        n_valid = int(valid_indices.numel())
+        if n_valid == 0:
             # Degenerate all-padded sequence: run a single dummy frame with 0 weight to get dim
             sample = self(raw[:1, :1].reshape(1, *raw.shape[2:]).float(), allow_cls_token=allow_cls_token)
             out = sample.new_zeros((B, T, *sample.shape[1:])) + sample.sum() * 0.0
             return {"embed": out.reshape(B * T, *sample.shape[1:])}
-        emb_valid = self(x_valid, allow_cls_token=allow_cls_token)
+
+        if can_chunk and n_valid > int(chunk_size):
+            raw_flat = raw.reshape(-1, *raw.shape[2:])
+            hidden_valid = self._encode_backbone_chunked(
+                raw_flat,
+                valid_indices,
+                allow_cls_token=allow_cls_token,
+                chunk_size=int(chunk_size),
+            )
+            emb_valid = self.projector(hidden_valid)
+        else:
+            x_valid = raw[vm].float()
+            emb_valid = self(x_valid, allow_cls_token=allow_cls_token)
         full = emb_valid.new_zeros((B, T, *emb_valid.shape[1:]))
         full[vm] = emb_valid
         return {"embed": full.reshape(B * T, *emb_valid.shape[1:])}

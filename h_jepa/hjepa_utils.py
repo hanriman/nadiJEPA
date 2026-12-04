@@ -304,7 +304,35 @@ def _nadijepa_forward(self, batch, stage, cfg):
         and v.ndim == 0
     }
     self.log_dict(metrics_dict, on_step=True, sync_dist=(stage != "fit"))
+    return _finalize_fit_output(output, stage)
+
+
+def _finalize_fit_output(output: dict, stage: str) -> dict:
+    """Release raw pixel tensors and intermediate autograd graphs from fit outputs."""
+    if stage != "fit":
+        return output
+    for key in list(output.keys()):
+        if key == "pixels" or key.startswith("pixels_"):
+            output.pop(key, None)
+            continue
+        val = output[key]
+        if key != "loss" and torch.is_tensor(val):
+            output[key] = val.detach()
     return output
+
+
+def _resolve_encoder_chunking(enc_cfg: dict) -> tuple[dict, int | None]:
+    cfg = dict(enc_cfg)
+    raw_chunk = cfg.pop("encode_chunk_size", "auto")
+    if str(cfg.get("type", "")).lower() != "vit":
+        return cfg, None
+    from models.encoders.hf_vit import resolve_vit_encode_chunk_size
+
+    chunk_size, resolved_gc = resolve_vit_encode_chunk_size(
+        raw_chunk, cfg.get("grad_checkpointing", False)
+    )
+    cfg["grad_checkpointing"] = resolved_gc
+    return cfg, chunk_size
 
 
 def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
@@ -558,7 +586,7 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
     }
     self.log_dict(metrics_dict, on_step=True, sync_dist=(stage != "fit"))
 
-    return output
+    return _finalize_fit_output(output, stage)
 
 
 def create_world_model(cfg):
@@ -591,8 +619,9 @@ def create_world_model(cfg):
             pixel_spec = encoder_cfg.pop("pixel_encoder")
             proprio_spec = encoder_cfg.pop("proprio_encoder")
 
+            pixel_enc_cfg, pixel_chunk_size = _resolve_encoder_chunking(pixel_spec["encoder"])
             pixel_base_encoder, hidden_dim = build_encoder(
-                dict(pixel_spec["encoder"]),
+                pixel_enc_cfg,
                 default_patch_size=cfg.patch_size,
                 default_image_size=cfg.img_size,
             )
@@ -604,6 +633,7 @@ def create_world_model(cfg):
                     input_dim=hidden_dim,
                     output_dim=pixel_output_dim,
                 ),
+                encode_chunk_size=pixel_chunk_size,
             )
 
             proprio_encoder_cfg = dict(proprio_spec["encoder"])
@@ -641,8 +671,9 @@ def create_world_model(cfg):
                 proprio_key="proprio" if level == 1 else "proprio_input",
             )
         else:
+            resolved_encoder_cfg, encode_chunk_size = _resolve_encoder_chunking(encoder_cfg)
             base_encoder, hidden_dim = build_encoder(
-                encoder_cfg,
+                resolved_encoder_cfg,
                 default_patch_size=cfg.patch_size,
                 default_image_size=cfg.img_size,
             )
@@ -654,6 +685,7 @@ def create_world_model(cfg):
                     input_dim=hidden_dim,
                     output_dim=embed_dim,
                 ),
+                encode_chunk_size=encode_chunk_size,
             )
         embed_dims[level] = embed_dim
 

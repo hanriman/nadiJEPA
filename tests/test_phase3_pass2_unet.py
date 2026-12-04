@@ -510,3 +510,91 @@ def test_ddp_compression_ratio_loss_uneven_rank_t1_no_deadlock(tmp_path: Path):
     assert r1["emp_rate"] == pytest.approx(0.375)
     assert r0["loss"] == pytest.approx(0.0)
     assert math.isfinite(r1["loss"]) and r1["loss"] > 0.0
+
+
+def _ddp_chunked_vit_uneven_worker(rank: int, world_size: int, init_file: str, out_file: str):
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        torch.manual_seed(99)
+        cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+        cfg.level1.encoder.encode_chunk_size = 4
+        world_model, losses = create_world_model(cfg)
+        assert world_model.get_level(1).encoder.encode_chunk_size == 4
+
+        class _ForwardProxy(torch.nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, batch):
+                return self.inner.forward_dynamic_chunking(batch)
+
+        proxy = DDP(_ForwardProxy(world_model), find_unused_parameters=False)
+        B, T = 2, 8
+        torch.manual_seed(1000 + rank)
+        vm = torch.zeros(B, T, dtype=torch.bool)
+        if rank == 0:
+            # 5 valid frames -> 2 chunks (4, 1)
+            vm[0, :3] = True
+            vm[1, :2] = True
+        else:
+            # 14 valid frames -> 4 chunks (4, 4, 4, 2)
+            vm[0, :7] = True
+            vm[1, :7] = True
+
+        batch = {
+            "pixels_level1": torch.randn(B, T, 3, 32, 32),
+            "action_level1": torch.randn(B, T, 10),
+            "valid_mask_level1": vm,
+        }
+        out = proxy(batch)
+        loss = (
+            out["dechunk_loss_level2"]
+            + out["ratio_loss_level2"]
+            + out["dur_loss_level2"]
+            + out["pred_1"].square().mean()
+            + out["pred_2"].square().mean()
+            + losses["sigreg_level1"](out["embed_1"], mask=out["valid_mask_1"])
+            + losses["sigreg_level2"](out["embed_2"], mask=out["valid_mask_2"])
+        )
+        for p in world_model.parameters():
+            if p.requires_grad:
+                loss = loss + p.sum() * 0.0
+        loss.backward()
+
+        missing_or_nan = [
+            name
+            for name, p in world_model.named_parameters()
+            if p.requires_grad and (p.grad is None or not bool(torch.isfinite(p.grad).all().item()))
+        ]
+        # Verify identical synchronized parameter gradient norm across ranks
+        l1_proj_grad = world_model.get_level(1).encoder.encoder.embeddings.patch_embeddings.projection.weight.grad
+        torch.save(
+            {
+                "missing_or_nan": missing_or_nan,
+                "proj_grad_norm": float(l1_proj_grad.norm().item()),
+            },
+            f"{out_file}.rank{rank}",
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_chunked_vit_uneven_chunk_counts_no_ready_twice_error(tmp_path: Path):
+    init_file = str(tmp_path / "chunk_vit_ddp_init")
+    out_file = str(tmp_path / "chunk_vit_ddp_out")
+    mp.spawn(_ddp_chunked_vit_uneven_worker, args=(2, init_file, out_file), nprocs=2, join=True)
+    r0 = torch.load(f"{out_file}.rank0", map_location="cpu", weights_only=False)
+    r1 = torch.load(f"{out_file}.rank1", map_location="cpu", weights_only=False)
+    assert r0["missing_or_nan"] == []
+    assert r1["missing_or_nan"] == []
+    assert r0["proj_grad_norm"] == pytest.approx(r1["proj_grad_norm"], rel=1e-5, abs=1e-6)
+    assert r0["proj_grad_norm"] > 0.0
