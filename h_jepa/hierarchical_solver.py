@@ -207,12 +207,22 @@ class HierarchicalSolver:
                     f'with planning_horizon={planning_horizon} expects {_expected}'
                 )
 
-            result = self.level_solvers[level].solve(
+            solver = self.level_solvers[level]
+            cost_model = solver.model
+            if hasattr(cost_model, 'reset_compute_counters'):
+                cost_model.reset_compute_counters()
+
+            result = solver.solve(
                 info_dict=level_info,
                 planning_horizon=planning_horizon,
                 steps_taken=steps_taken,
                 eval_budget=eval_budget,
             )
+            if getattr(solver, 'solve_records', None):
+                rec = solver.solve_records[-1]
+                rec['hit_max_iters'] = [int(it >= solver.n_steps) for it in rec['n_iters']]
+                rec['predictor_calls'] = int(getattr(cost_model, 'predictor_calls', 0))
+                rec['estimated_tflops'] = float(getattr(cost_model, 'estimated_flops', 0.0) / 1e12)
             upper_anchored = this_level_anchored
             skipped_goal_level = None
             subgoal_latents = result['predictions']['predicted_embed_0']
@@ -399,8 +409,33 @@ class LevelCostModel(nn.Module):
         self.model = model
         self.upper_models = upper_models
         self.level = self.model.level
+        self.predictor_calls: int = 0
+        self.estimated_flops: float = 0.0
+
+    def reset_compute_counters(self) -> None:
+        self.predictor_calls = 0
+        self.estimated_flops = 0.0
 
     def rollout(self, info_dict: dict, action_candidates: torch.Tensor) -> dict:
+        from nadi_solver import estimate_module_flops
+
+        B, S, H_cand = action_candidates.shape[:3]
+        with_grad = torch.is_grad_enabled()
+        pred_mod = getattr(self.model.predictor, "predictor", self.model.predictor)
+        HS = (
+            int(getattr(pred_mod, "max_seq_len", 32))
+            if bool(getattr(pred_mod, "use_rope", False))
+            else 1
+        )
+        self.estimated_flops += estimate_module_flops(
+            self.model.action_embed, B * S * H_cand, with_grad=with_grad
+        )
+        for t in range(H_cand):
+            ctx_len = min(t + 1, HS)
+            self.predictor_calls += 1
+            self.estimated_flops += estimate_module_flops(
+                self.model.predictor, B * S * ctx_len, with_grad=with_grad
+            )
         return self.model.rollout(info_dict, action_candidates)
 
     def get_latent_action_queue(self) -> torch.Tensor | None:
@@ -469,9 +504,12 @@ class LevelCostModel(nn.Module):
         goal_level: int,
     ) -> torch.Tensor:
         """Encode the padded predicted stream with the level above, then chain up to goal_level."""
+        from nadi_solver import estimate_module_flops
+
         # None: each upper encoder uses its own temporal_stride.
         temporal_stride = 1 if dense else None
         b, s = states.shape[:2]
+        with_grad = torch.is_grad_enabled()
         input_key = f'embed_{self.level}'
         upper_out = self.upper_models[0].encode(
             {input_key: states.flatten(0, 1)},
@@ -479,13 +517,24 @@ class LevelCostModel(nn.Module):
             chunk_temporal_inputs=True,
             temporal_stride=temporal_stride,
         )
+        self.estimated_flops += estimate_module_flops(
+            self.upper_models[0].encoder,
+            upper_out['embed_0'].size(0) * upper_out['embed_0'].size(1),
+            with_grad=with_grad,
+        )
         for upper_level in range(self.level + 2, goal_level + 1):
             input_key = f'embed_{upper_level - 1}'
-            upper_out = self.upper_models[upper_level - self.level - 1].encode(
+            upper_m = self.upper_models[upper_level - self.level - 1]
+            upper_out = upper_m.encode(
                 {input_key: upper_out['embed_0']},
                 key=input_key,
                 chunk_temporal_inputs=True,
                 temporal_stride=temporal_stride,
+            )
+            self.estimated_flops += estimate_module_flops(
+                upper_m.encoder,
+                upper_out['embed_0'].size(0) * upper_out['embed_0'].size(1),
+                with_grad=with_grad,
             )
         return upper_out["embed_0"].unflatten(0, (b, s))
 
@@ -498,8 +547,11 @@ class LevelCostModel(nn.Module):
         dense: bool,
     ) -> torch.Tensor:
         """Pool the candidate actions into the upper level's macro-actions."""
+        from nadi_solver import estimate_module_flops
+
         upper_model = self.upper_models[0]
         b, s = states.shape[:2]
+        with_grad = torch.is_grad_enabled()
         # Embed, front-pad like the states, and pad the end to the state length so the
         # upper model chunks states and actions with the same windows.
         action_emb = self.model.action_embed(action_candidates)
@@ -513,6 +565,11 @@ class LevelCostModel(nn.Module):
             window_size=upper_model.temporal_window_size,
         )
         pooled = upper_model.action_encoder(chunked["action"], chunked["action_mask"])
+        self.estimated_flops += estimate_module_flops(
+            upper_model.action_encoder,
+            chunked["action"].size(0) * chunked["action"].size(1) * chunked["action"].size(2),
+            with_grad=with_grad,
+        )
 
         # The final pooled action points beyond the final encoded upper state.
         return pooled.unflatten(0, (b, s))[..., :-1, :]

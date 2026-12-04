@@ -169,7 +169,10 @@ def test_hydra_train_configs_compose_cleanly(config_name: str):
         assert cfg.level1.encoder.use_mask_token is False
 
 
-@pytest.mark.parametrize("config_name", ["pusht_l2", "pusht_nadijepa_l2", "pusht_nadijepa_l3"])
+@pytest.mark.parametrize(
+    "config_name",
+    ["pusht_l2", "pusht_varclip_l2", "pusht_varclip_l3", "pusht_nadijepa_l2", "pusht_nadijepa_l3"],
+)
 def test_hydra_eval_configs_compose_cleanly(config_name: str):
     from planning_eval import load_eval_config
 
@@ -186,6 +189,10 @@ def test_hydra_eval_configs_compose_cleanly(config_name: str):
         if "nadijepa" in config_name:
             assert "nadi_plan" in loaded
             assert int(loaded.hierarchical_plan_config.receding_horizon) == 1
+        if "varclip" in config_name:
+            assert int(loaded.hierarchical_plan_config.receding_horizon) == 1
+        if config_name == "pusht_varclip_l3":
+            assert float(loaded.hierarchical_plan_config.level2.action_cost_weight) == pytest.approx(0.2)
 
 
 def test_arm1b_and_nadijepa_train_configs_aligned():
@@ -205,6 +212,31 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
             assert float(cfg.optimizer.warmup_ratio) == pytest.approx(0.01)
             assert cfg.level1.predictor.use_rope is True
             assert cfg.level2.predictor.use_rope is True
+            assert float(cfg.level2.lr) == pytest.approx(1.5e-5)
+
+
+def test_jepa_rollout_uses_full_context_when_rope_enabled():
+    from tests.test_phase0_baseline_smoke import _make_pusht_l2_smoke_cfg
+
+    torch.manual_seed(0)
+    cfg = _make_pusht_l2_smoke_cfg()
+    cfg.level1.predictor.use_rope = True
+    cfg.level1.predictor.max_seq_len = 32
+    model, _ = create_world_model(cfg)
+    for block in model.get_level(1).predictor.predictor.transformer.layers:
+        torch.nn.init.normal_(block.adaLN_modulation[-1].weight, std=0.1)
+    model.eval()
+    jepa1 = model.get_level(1)
+
+    B, S, H = 1, 1, 5
+    z0 = torch.randn(B, S, 1, 64)
+    pix = torch.randn(B, S, 1, 3, 32, 32)
+    act = torch.randn(B, S, H, 10)
+    out_auto = jepa1.rollout({"embed_0": z0, "pixels": pix}, act)["predicted_embed_0"]
+    out_full = jepa1.rollout({"embed_0": z0, "pixels": pix}, act, history_size=32)["predicted_embed_0"]
+    out_hs1 = jepa1.rollout({"embed_0": z0, "pixels": pix}, act, history_size=1)["predicted_embed_0"]
+    assert torch.allclose(out_auto, out_full, atol=1e-6)
+    assert not torch.allclose(out_auto, out_hs1, atol=1e-5)
 
 
 def test_ridge_probe_multicol_r2_not_inflated_by_mean_offsets():

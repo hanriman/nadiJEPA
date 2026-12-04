@@ -21,12 +21,16 @@ optimizer:
   weight_decay: 0.001
   warmup_ratio: 0.01
 
+planning_eval:
+  config_name: pusht_varclip_l3
+
 level1:
   predictor:
     max_seq_len: 32
     use_rope: true
 
 level2:
+  lr: 1.5e-05
   predictor:
     max_seq_len: 32
     use_rope: true

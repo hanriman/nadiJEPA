@@ -223,11 +223,15 @@ def _nadijepa_forward(self, batch, stage, cfg):
             level_loss = aux_loss if level_loss is None else level_loss + aux_loss
 
         if _should_compute_erank(self, stage):
-            erank_src = output.get(f"h_dense_{level}", emb)
-            erank_mask = output[f"valid_mask_{level - 1}"] if f"h_dense_{level}" in output else vm
             output[f"erank{level_suffix}"] = compute_effective_rank(
-                erank_src, mask=erank_mask, center=False
+                emb, mask=vm, center=False
             )
+            if f"h_dense_{level}" in output:
+                output[f"erank_h{level_suffix}"] = compute_effective_rank(
+                    output[f"h_dense_{level}"],
+                    mask=output[f"valid_mask_{level - 1}"],
+                    center=False,
+                )
 
         sadl_cfg = level_cfg.get("sadl", None)
         if sadl_cfg and bool(sadl_cfg.get("enabled", False)):
