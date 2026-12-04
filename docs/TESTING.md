@@ -17,23 +17,23 @@ uv run pytest tests/test_phase5_probe_and_notebook.py -v
 
 ---
 
-## Test Matrix (60 Tests)
+## Test Matrix (66 Tests)
 
 | Phase | Test File | What It Verifies |
 | :---: | :--- | :--- |
 | **0** | `tests/test_phase0_sigreg_ddp.py` | 2-rank `gloo` DDP `SIGReg`: zero `c10d::allreduce_` warnings, `< 1e-5` exact global-batch forward & gradient parity (equal batches, uneven masked ranks, and mismatched dynamic chunk lengths $T=3$ vs. $T=6$), `DDP(find_unused_parameters=False)`, `n_min` guard. |
 | **0** | `tests/test_phase0_dataset_and_predictor.py` | Fork-safe multi-worker `HDF5Dataset`, per-frame indexed reads matching reference `[::frameskip]`, extended `ARPredictor` (`max_seq_len=32`, explicit boolean causal+padding masks with `is_causal=False`, optional `use_rope`), zero unused ViT `mask_token`. |
 | **0** | `tests/test_phase0_mamba2_parity.py` | Parallel SSD vs. single-step cached `Mamba2Stack` parity (`< 1e-4` in `float32`, single & multi-chunk), strict causality, differentiable cache cloning/expansion, differentiable single-step helper parity under autograd, exact `mamba_ssm.Mamba2` state-dict keys (plus `pytorch` vs. `cuda` parity when Ampere+ CUDA is available). |
-| **0** | `tests/test_phase0_baseline_smoke.py` | Unmodified H-JEPA $L=2$ smoke train with `erank_min` logging, zero unused parameters, and `GradClipModule` deferred `16-mixed` AMP `GradScaler` unscaled gradient clipping (both unit tests and real `pl.Trainer` + `spt.Module` + `MixedPrecision` integration). |
+| **0** | `tests/test_phase0_baseline_smoke.py` | Unmodified H-JEPA $L=2$ smoke train with `erank_min` logging, zero unused parameters, `GradClipModule` deferred `16-mixed` AMP `GradScaler` unscaled gradient clipping (both unit tests and real `pl.Trainer` + `spt.Module` + `MixedPrecision` integration), non-finite `compute_effective_rank` & per-step `_check_finite_step_losses` guards, `ProjectedEncoder` chunk-checkpointed ViT gradient/`BatchNorm1d` exact parity, and `_finalize_fit_output` detachment/`pixels*` cleanup. |
 | **1** | `tests/test_phase1_varclip_loader.py` | 0% Push-T episode rejection at $L=2,3$ (vs. 45% dropped by fixed window), `clip_start_stride`, zero NaN losses/grads when 80% of batch is shorter than Level-3 span, `< 1e-5` masked MSE & per-timestep `SIGReg` forward/gradient equivalence to baseline `(T, B, D)` at $T=32$, `ProjectedPredictor` `BatchNorm1d` padding invariance, and Arm 1b L3 ring-buffer purity on short clips. |
 | **2** | `tests/test_phase2_pass1_chunking.py` | Strict Pass-1 causality, `CausalSegmentActionPooler` segment isolation & `< 1e-6` prefix equivalence with identically zero cross-segment gradients, unbounded spans ($\Delta t = 1\dots 25$), degenerate $K_\ell=1$ batch, online encoder/router step parity (`< 1e-4`), and fixed-shape ring buffer strict checkpoint reload. |
-| **3** | `tests/test_phase3_pass2_unet.py` | Pass-2 causality ($L=2, 3$), stop-gradient audit ($\mathcal{L}_{\text{dechunk}}/\mathcal{L}_{\text{ratio}}$ non-zero into router/enc/dec and identically zero into $E^{(1\dots\ell)}$), single-frame vs. batched goal consistency (`< 1e-6`), stage-specific LR groups, 2-rank `gloo` DDP on normal + $K_\ell=1$ batches, and $L=2, 3$ convergence smoke tests. |
+| **3** | `tests/test_phase3_pass2_unet.py` | Pass-2 causality ($L=2, 3$), stop-gradient audit ($\mathcal{L}_{\text{dechunk}}/\mathcal{L}_{\text{ratio}}$ non-zero into router/enc/dec and identically zero into $E^{(1\dots\ell)}$), single-frame vs. batched goal consistency (`< 1e-6`), stage-specific LR groups, 2-rank `gloo` DDP on normal + $K_\ell=1$ batches, uneven-rank $T=1$ DDP `compression_ratio_loss` sync, uneven-chunk-count 2-rank DDP chunked ViT parity, and $L=2, 3$ convergence smoke tests. |
 | **4** | `tests/test_phase4_planner.py` | End-to-end `step_online_cascade` & prefix parity ($L=2, 3$: `< 1e-4` for Mamba-2/router/dechunker, `< 1e-6` for mid-chunk prefix macro-actions), smooth LogSumExp soft-arrival gradients & locked $a_{\text{exec}}$ (strictly positive $\partial\mathcal{C}/\partial d_\tau > 0$ at $d=192$), $L=3$ cascading async wakeup & multi-step Arm 5 recurrent-state/`tau_plan` preservation, end-of-episode level-skip & `horizon_one_goal_cost_space='upper'` persistence, `n_envs=1` guard + `NadiLevelCostModel` batch slicing, and unified `solve_records` compute telemetry across both `NadiHierarchicalSolver` and `HierarchicalSolver`. |
-| **5** | `tests/test_phase5_probe_and_notebook.py` | End-to-end `scripts/probe_latents.py` on synthetic Push-T HDF5 + checkpoint, multi-column `RidgeCV` `R²` non-inflation check, Kaggle notebook `nbformat` v4 + AST checks, `load_eval_config()` Hydra `defaults:` resolution (`pusht_l2`, `pusht_varclip_l2/l3`, `pusht_nadijepa_l2/l3`), Arm 1b/NadiJEPA config parity, and `JEPA.rollout` RoPE context check. |
+| **5** | `tests/test_phase5_probe_and_notebook.py` | End-to-end `scripts/probe_latents.py` on synthetic Push-T HDF5 + checkpoint, multi-column `RidgeCV` `R²` non-inflation check, Kaggle notebook `nbformat` v4 + AST + `TCPStore`/VRAM diagnostic guardrails, `load_eval_config()` Hydra `defaults:` resolution (`pusht_l2`, `pusht_varclip_l2/l3`, `pusht_nadijepa_l2/l3`), Arm 1b/NadiJEPA config parity, and `JEPA.rollout` RoPE context check. |
 
 ---
 
 ## CPU vs. GPU Notes
 
-- All 59 core tests run on CPU in ~25 seconds (using `gloo` DDP and the pure-PyTorch Mamba-2 backend).
+- All 65 core tests run on CPU in ~38 seconds (using `gloo` DDP and the pure-PyTorch Mamba-2 backend).
 - `test_mamba2_cuda_vs_pytorch_parity_if_available` automatically runs on Ampere+ CUDA GPUs with `mamba-ssm` installed and skips cleanly on CPU / Turing T4.
