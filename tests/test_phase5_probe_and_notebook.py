@@ -133,6 +133,8 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert "UPLOAD_TO_HF" in full_source
     assert "probe_latents.py" in full_source
     assert "lightning_resume/" in full_source
+    assert "TCPStore.cpp" in full_source
+    assert "memory.used,memory.total" in full_source
 
     # Separated smoke test vs. actual training cells, per-cell + notebook timing, and final zip cell
     assert "NOTEBOOK_T0" in code_cells[0].source

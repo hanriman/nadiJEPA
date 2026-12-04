@@ -268,10 +268,17 @@ def compute_effective_rank(
             x = x.reshape(-1, x.size(-1))
         if x.size(0) < 2:
             return x.new_tensor(0.0)
+        if not bool(torch.isfinite(x).all().item()):
+            return x.new_tensor(float("nan"))
         if center:
             x = x - x.mean(dim=0, keepdim=True)
         # Use Gram/covariance or direct SVD; svdvals is fast for D <= 384.
-        s = torch.linalg.svdvals(x)
+        try:
+            s = torch.linalg.svdvals(x)
+        except RuntimeError:
+            return x.new_tensor(float("nan"))
+        if not bool(torch.isfinite(s).all().item()):
+            return x.new_tensor(float("nan"))
         p = s / s.sum().clamp_min(eps)
         entropy = -(p * p.clamp_min(eps).log()).sum()
         return entropy.exp()

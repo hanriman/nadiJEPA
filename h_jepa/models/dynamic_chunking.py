@@ -486,31 +486,35 @@ def compression_ratio_loss(
         loss: scalar float32 tensor
         emp_rate: scalar float32 empirical boundary rate F_l (detached)
     """
+    N = float(target_ratio)
+    if N <= 1.0:
+        raise ValueError(f"target_ratio N must be > 1.0, got {target_ratio}")
     B, T = p.shape
     device_type = p.device.type if p.device.type in ("cuda", "cpu") else "cpu"
+    is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
     with torch.amp.autocast(device_type=device_type, enabled=False):
         if T <= 1:
-            return p.float().sum() * 0.0, p.new_tensor(0.0, dtype=torch.float32)
-        vm = (
-            torch.ones(B, T - 1, device=p.device, dtype=torch.float32)
-            if valid_mask is None
-            else valid_mask[:, 1:].to(device=p.device, dtype=torch.float32)
-        )
-        denom = vm.sum()
-        if float(denom.item()) <= 0.0:
-            return p.float().sum() * 0.0, p.new_tensor(0.0, dtype=torch.float32)
-        F_sum = (vm * b[:, 1:].float()).sum()
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            vm = None
+            denom = p.new_tensor(0.0, dtype=torch.float32)
+            F_sum = p.new_tensor(0.0, dtype=torch.float32)
+        else:
+            vm = (
+                torch.ones(B, T - 1, device=p.device, dtype=torch.float32)
+                if valid_mask is None
+                else valid_mask[:, 1:].to(device=p.device, dtype=torch.float32)
+            )
+            denom = vm.sum()
+            F_sum = (vm * b[:, 1:].float()).sum()
+        if is_dist:
             with torch.no_grad():
                 stats = torch.stack([F_sum.detach(), denom.detach()])
                 torch.distributed.all_reduce(stats)
                 F_l = stats[0] / stats[1].clamp_min(1.0)
         else:
-            F_l = F_sum / denom
+            F_l = F_sum / denom.clamp_min(1.0)
+        if T <= 1 or float(denom.item()) <= 0.0:
+            return p.float().sum() * 0.0, F_l.detach()
         G_l = (vm * p[:, 1:].float()).sum() / denom
-        N = float(target_ratio)
-        if N <= 1.0:
-            raise ValueError(f"target_ratio N must be > 1.0, got {target_ratio}")
         loss = (N / (N - 1.0)) * ((N - 1.0) * F_l * G_l + (1.0 - F_l) * (1.0 - G_l))
         return loss, F_l.detach()
 
