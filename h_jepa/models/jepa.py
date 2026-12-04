@@ -127,10 +127,37 @@ class FusionEncoder(nn.Module):
             allow_cls_token=allow_cls_token,
             valid_mask=valid_mask,
         )["embed"]
-        embed = self.projector(torch.cat([pixel_embed, proprio_embed], dim=-1))
-        if valid_mask is not None:
-            flat_m = valid_mask.to(device=embed.device, dtype=embed.dtype).reshape(-1, 1)
-            embed = embed * flat_m
+        fused = torch.cat([pixel_embed, proprio_embed], dim=-1)
+        if valid_mask is None:
+            embed = self.projector(fused)
+        else:
+            vm_flat = valid_mask.to(device=fused.device, dtype=torch.bool).reshape(-1)
+            if bool(vm_flat.all().item()):
+                embed = self.projector(fused)
+            else:
+                n_valid = int(vm_flat.sum().item())
+                if n_valid == 0:
+                    sample = self.projector(fused[:1])
+                    embed = fused.new_zeros((fused.size(0), sample.size(-1))) + sample.sum() * 0.0
+                else:
+                    valid_fused = fused[vm_flat]
+                    if n_valid == 1 and self.training:
+                        bn_states = [
+                            (m, m.training)
+                            for m in self.projector.modules()
+                            if isinstance(m, nn.modules.batchnorm._BatchNorm)
+                        ]
+                        try:
+                            for m, _ in bn_states:
+                                m.eval()
+                            proj_valid = self.projector(valid_fused)
+                        finally:
+                            for m, was_tr in bn_states:
+                                m.train(was_tr)
+                    else:
+                        proj_valid = self.projector(valid_fused)
+                    embed = proj_valid.new_zeros((fused.size(0), proj_valid.size(-1)))
+                    embed[vm_flat] = proj_valid
         return {
             "embed": embed,
             "pixel_embed": pixel_embed,
@@ -644,7 +671,7 @@ class JEPA(nn.Module):
             pred_input = torch.cat([emb[:, :1], predicted[:, 1:T].detach()], dim=1)
         return torch.stack(passes)
 
-    def rollout(self, info, action_sequence, history_size: int = 1):
+    def rollout(self, info, action_sequence, history_size: int | None = None):
         """Rollout the model given an initial info dict and action sequence."""
 
         assert "pixels" in info, "pixels not in info_dict"
@@ -665,7 +692,14 @@ class JEPA(nn.Module):
         act = rearrange(act_0, "b s ... -> (b s) ...")
         act_future = rearrange(act_future, "b s ... -> (b s) ...")
 
-        HS = history_size
+        if history_size is None:
+            pred_mod = getattr(self.predictor, "predictor", self.predictor)
+            if bool(getattr(pred_mod, "use_rope", False)):
+                HS = int(getattr(pred_mod, "max_seq_len", 32))
+            else:
+                HS = 1
+        else:
+            HS = int(history_size)
         for t in range(n_steps):
             act_emb = self.action_embed(act)
             emb_trunc = emb[:, -HS:]  # (BS, HS, D)

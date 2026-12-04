@@ -47,6 +47,44 @@ def test_online_cache_and_prefix_parity(num_levels: int):
             {"pixels_level1": pix, "action_level1": act, "valid_mask_level1": vm}
         )
 
+        # Also test true NadiHierarchicalSolver.step_online_cascade end-to-end (with rolling z_hat_actual)
+        if num_levels == 2:
+            from nadi_solver import NadiHierarchicalSolver, NadiLevelCostModel
+            from stable_worldmodel.policy import HierarchicalPlanConfig, PlanConfig
+            from stable_worldmodel.solver.gd import GradientSolver
+
+            cm1 = NadiLevelCostModel(hjepa=model, level=1)
+            cm2 = NadiLevelCostModel(hjepa=model, level=2)
+            # Populate L2 queue so GradientSolver could configure if needed
+            model.train()
+            model.get_level(2)._update_latent_action_queue(torch.randn(8, 1, 4), durations=torch.full((8, 1), 2.0))
+            model.eval()
+            solver_e2e = NadiHierarchicalSolver(
+                hjepa=model,
+                level_solvers={
+                    1: GradientSolver(model=cm1, n_steps=1, min_its=1, batch_size=1, num_samples=1, device="cpu"),
+                    2: GradientSolver(model=cm2, n_steps=1, min_its=1, batch_size=1, num_samples=1, device="cpu"),
+                },
+                surprise_kappa=float("inf"),
+            )
+            solver_e2e._config = HierarchicalPlanConfig(
+                receding_horizon=1,
+                levels=(
+                    PlanConfig(horizon=4, receding_horizon=1, action_block=5),
+                    PlanConfig(horizon=4, receding_horizon=1, action_block=1, action_dim=4),
+                ),
+            )
+            obs0 = model.encode_pointwise_all_levels(pix[:, 0])
+            solver_e2e._init_episode_caches(obs0)
+            assert (solver_e2e.caches[2].c_cur - par["c_topdown_2_to_1"][:, 0]).abs().max().item() < 1e-4
+            a1_all = par["action_1"]
+            z1_all = par["embed_1"]
+            for t in range(1, T):
+                solver_e2e.caches[2].tau_plan = 999  # isolate router pulses
+                solver_e2e.step_online_cascade(z1_all[:, t], a1_all[:, t - 1])
+                c_diff_e2e = (solver_e2e.caches[2].c_cur - par["c_topdown_2_to_1"][:, t]).abs().max().item()
+                assert c_diff_e2e < 1e-4, f"End-to-end step_online_cascade t={t} c_diff={c_diff_e2e:.6e}"
+
         # Verify online parity at every upper level l = 2 .. num_levels
         for lvl in range(2, num_levels + 1):
             stage = model.get_dc_stage(lvl)
@@ -266,37 +304,39 @@ def test_cascading_async_wakeup_l3_and_every_step_mode():
     assert rec_l1["highest_replan_level"] == 3
 
     # Arm 5: every_step_replan=True forces all levels to replan on every tick even when b2=0
-    # WITHOUT corrupting chunk boundaries, EMA anchors, or Level 3's Mamba-2 cadence!
+    # WITHOUT corrupting chunk boundaries, EMA anchors, tau_plan, or Level 3's Mamba-2 cadence!
     solver_casc = _build_l3_test_solver(every_step_replan=False)
     solver_all = _build_l3_test_solver(every_step_replan=True)
-    # Match initial RNG states and inputs across both solvers
+    # Bias duration heads so natural tau_plan at step 0 is >= 3 without manual tau_plan override
+    for s_obj in (solver_casc, solver_all):
+        for lvl in (2, 3):
+            torch.nn.init.constant_(s_obj.hjepa.get_dc_stage(lvl).duration_head.net[-1].bias, 4.0)
     solver_casc.solve(info, steps_taken=0, eval_budget=90)
     solver_all.solve(info, steps_taken=0, eval_budget=90)
-    solver_casc.caches[2].tau_plan = 10
-    solver_casc.caches[3].tau_plan = 10
-    solver_all.caches[2].tau_plan = 10
-    solver_all.caches[3].tau_plan = 10
+    assert solver_casc.caches[2].tau_plan >= 3 and solver_casc.caches[3].tau_plan >= 3
 
-    # Sync executed L1 action embedding so step 1 observes identical transition
-    solver_all.last_l1_action_emb = solver_casc.last_l1_action_emb.clone()
-
-    out_casc = solver_casc.solve(
-        info, steps_taken=5, eval_budget=90, forced_router_pulse={2: False, 3: False}
-    )
-    out_all = solver_all.solve(
-        info, steps_taken=5, eval_budget=90, forced_router_pulse={2: False, 3: False}
-    )
-    assert out_casc["highest_replan_level"] == 1
-    assert out_all["highest_replan_level"] == 3
-    assert solver_all.replan_counts == {1: 2, 2: 2, 3: 2}
-    # Chunk boundary state and L3 Mamba-2 cache MUST remain identical between Arm 5 and Arm 6!
-    assert solver_all.caches[2].elapsed == solver_casc.caches[2].elapsed == 1
-    assert len(solver_all.caches[2].a_exec_buf) == len(solver_casc.caches[2].a_exec_buf) == 1
-    assert torch.allclose(solver_all.caches[2].u_bar_cur, solver_casc.caches[2].u_bar_cur, atol=1e-6)
-    for s_a, s_c in zip(
-        solver_all.caches[3].enc_cache.ssm_states, solver_casc.caches[3].enc_cache.ssm_states
-    ):
-        assert torch.equal(s_a, s_c)
+    for step_idx in (1, 2):
+        # Sync executed L1 action embedding so both solvers observe identical transition
+        solver_all.last_l1_action_emb = solver_casc.last_l1_action_emb.clone()
+        out_casc = solver_casc.solve(
+            info, steps_taken=step_idx * 5, eval_budget=90, forced_router_pulse={2: False, 3: False}
+        )
+        out_all = solver_all.solve(
+            info, steps_taken=step_idx * 5, eval_budget=90, forced_router_pulse={2: False, 3: False}
+        )
+        assert out_casc["highest_replan_level"] == 1
+        assert out_all["highest_replan_level"] == 3
+        assert solver_all.replan_counts == {1: step_idx + 1, 2: step_idx + 1, 3: step_idx + 1}
+        # Chunk boundary state, tau_plan, and L3 Mamba-2 cache MUST remain identical between Arm 5 and Arm 6!
+        assert solver_all.caches[2].tau_plan == solver_casc.caches[2].tau_plan
+        assert solver_all.caches[3].tau_plan == solver_casc.caches[3].tau_plan
+        assert solver_all.caches[2].elapsed == solver_casc.caches[2].elapsed
+        assert len(solver_all.caches[2].a_exec_buf) == len(solver_casc.caches[2].a_exec_buf)
+        assert torch.allclose(solver_all.caches[2].u_bar_cur, solver_casc.caches[2].u_bar_cur, atol=1e-6)
+        for s_a, s_c in zip(
+            solver_all.caches[3].enc_cache.ssm_states, solver_casc.caches[3].enc_cache.ssm_states
+        ):
+            assert torch.equal(s_a, s_c)
 
 
 def test_soft_arrival_duration_prior_responsive_at_d192():
@@ -338,7 +378,7 @@ def test_l3_tau_plan_surprise_and_multi_env_batch_slicing():
     assert solver.caches[2].tau_plan >= 1
     assert solver.caches[3].tau_plan >= 1
 
-    # Multi-env batching: n_envs=2 with GradientSolver batch_size=1 must slice upper_cache cleanly
+    # Multi-env NadiHierarchicalSolver must fail fast (asynchronous per-episode chunking)
     plan_cfg = HierarchicalPlanConfig(
         receding_horizon=1,
         levels=(
@@ -348,13 +388,31 @@ def test_l3_tau_plan_surprise_and_multi_env_batch_slicing():
         ),
     )
     action_space_2 = gym.spaces.Box(low=-1.0, high=1.0, shape=(2, 2), dtype=np.float32)
-    solver.configure(action_space=action_space_2, n_envs=2, config=plan_cfg)
+    with pytest.raises(ValueError, match="n_envs=1"):
+        solver.configure(action_space=action_space_2, n_envs=2, config=plan_cfg)
+
+    # NadiLevelCostModel + GradientSolver batch_size=1 still slices upper_cache cleanly when n_envs=2
+    l1_solver = solver.level_solvers[1]
+    l1_solver.configure(action_space=action_space_2, n_envs=2, config=plan_cfg.level1, level=1)
+    st2 = solver.hjepa.get_dc_stage(2)
+    dec_c = st2.dechunker.allocate_inference_cache(2)
     info2 = {
-        "pixels": torch.randn(2, 1, 3, 32, 32),
-        "goal": torch.randn(2, 1, 3, 32, 32),
+        "embed_0": torch.randn(2, 1, 64),
+        "goal_embed_0": torch.randn(2, 1, 64),
+        "use_soft_arrival": True,
+        "subgoal_state": torch.randn(2, 64),
+        "target_macro_action": torch.randn(2, 4),
+        "expected_dur": 2.5,
+        "elapsed": 0,
+        "action_cost_weight": 0.2,
+        "upper_u_bar": torch.randn(2, 64),
+        "upper_c_cur": torch.randn(2, 64),
+        "upper_dec_num_layers": len(dec_c.conv_states),
+        **{f"upper_dec_conv_{i}": cs for i, cs in enumerate(dec_c.conv_states)},
+        **{f"upper_dec_ssm_{i}": ss for i, ss in enumerate(dec_c.ssm_states)},
     }
-    out2 = solver.solve(info2, steps_taken=0, eval_budget=90)
-    assert out2["actions"].shape[0] == 2
+    res2 = l1_solver.solve(info_dict=info2, planning_horizon=3, steps_taken=0, eval_budget=90)
+    assert res2["actions"].shape == (2, 3, 10)
 
     # Misconfigured receding_horizon > 1 must fail fast
     bad_cfg = HierarchicalPlanConfig(
@@ -365,5 +423,128 @@ def test_l3_tau_plan_surprise_and_multi_env_batch_slicing():
             PlanConfig(horizon=4, receding_horizon=2, action_block=1, action_dim=4),
         ),
     )
+    action_space_1 = gym.spaces.Box(low=-1.0, high=1.0, shape=(1, 2), dtype=np.float32)
     with pytest.raises(ValueError, match="receding_horizon=1"):
-        solver.configure(action_space=action_space_2, n_envs=2, config=bad_cfg)
+        solver.configure(action_space=action_space_1, n_envs=1, config=bad_cfg)
+
+
+def test_soft_arrival_cost_strictly_monotonic_positive_grad_at_d192():
+    """LogSumExp soft-arrival cost must have strictly positive dC/d(d_tau) > 0 at EVERY tau (no sign inversion)."""
+    from nadi_solver import compute_soft_arrival_cost
+
+    torch.manual_seed(4)
+    B, S, H, D = 1, 2, 5, 192
+    subgoal = torch.zeros(B, D)
+    # Set tau=0 far from subgoal (d_0 ~ 400 >> mean + D*tau_temp) and tau=1..4 near subgoal (d ~ 20)
+    z_lifted = torch.randn(B, S, H, D) * 0.3
+    z_lifted[:, :, 0, :] = 1.5  # ||1.5||^2 * 192 = 432
+    z_lifted.requires_grad_(True)
+    pred_macro = torch.randn(B, S, H, 4, requires_grad=True)
+    target_macro = torch.zeros(B, 4)
+
+    cost, weights = compute_soft_arrival_cost(
+        z_lifted,
+        subgoal,
+        expected_dur=2.5,
+        elapsed=0,
+        sigma_dur=1.5,
+        tau_temp=0.25,
+        beta=0.2,
+        pred_macro_actions=pred_macro,
+        target_macro_action=target_macro,
+    )
+    assert (cost >= 0.0).all()
+    cost.sum().backward()
+
+    # Radial derivative along (z_tau - subgoal) must be strictly positive at EVERY tau (never inverted!)
+    radial_grad = (z_lifted.grad * z_lifted.detach()).sum(dim=-1)  # (B, S, H)
+    assert (radial_grad > 0.0).all(), f"Gradient sign inversion detected: {radial_grad}"
+    act_radial_grad = (pred_macro.grad * pred_macro.detach()).sum(dim=-1)
+    assert (act_radial_grad > 0.0).all()
+
+
+def test_end_of_episode_level_skip_and_upper_goal_space_persistence():
+    """Near episode end, sleeping L3 must level-skip and preserve horizon_one_goal_cost_space='upper'."""
+    solver = _build_l3_test_solver(every_step_replan=False)
+    upper_plan_cfg = HierarchicalPlanConfig(
+        receding_horizon=1,
+        levels=(
+            PlanConfig(horizon=4, receding_horizon=1, action_block=5, action_cost_weight=0.2),
+            PlanConfig(horizon=4, receding_horizon=1, action_block=1, action_dim=4, action_cost_weight=0.2),
+            PlanConfig(
+                horizon=4,
+                receding_horizon=1,
+                action_block=1,
+                action_dim=4,
+                horizon_one_goal_cost_space="upper",
+            ),
+        ),
+    )
+    action_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(1, 2), dtype=np.float32)
+    solver.configure(action_space=action_space, n_envs=1, config=upper_plan_cfg)
+
+    info = {
+        "pixels": torch.randn(1, 1, 3, 32, 32),
+        "goal": torch.randn(1, 1, 3, 32, 32),
+    }
+    solver.solve(info, steps_taken=0, eval_budget=90)
+    assert solver.caches[3].subgoal is not None
+
+    # Near episode end (t_rem_env=10 <= bar_real(L3)=31.25): L3 must skip even if b2=1, b3=0!
+    solver.solve(info, steps_taken=80, eval_budget=90, forced_router_pulse={2: True, 3: False})
+    assert solver.caches[3].subgoal is None
+    assert solver._skipped_goal_level == 3
+
+    # On a subsequent tick where L2 replans again while L3 is still skipped, _skipped_goal_level=3 persists!
+    solver.solve(info, steps_taken=85, eval_budget=90, forced_router_pulse={2: True, 3: False})
+    assert solver._skipped_goal_level == 3
+
+
+def test_baseline_hierarchical_solver_logs_compute_telemetry():
+    """HierarchicalSolver (Arms 1a/1b) must log identical FLOPs & hit_max_iters fields for Pareto comparison."""
+    from hierarchical_solver import HierarchicalSolver, LevelCostModel
+    from stable_worldmodel.policy import HierarchicalPlanConfig, PlanConfig
+    from stable_worldmodel.solver.gd import GradientSolver
+    from tests.test_phase0_baseline_smoke import _make_pusht_l2_smoke_cfg
+
+    torch.manual_seed(1)
+    cfg = _make_pusht_l2_smoke_cfg()
+    model, _ = create_world_model(cfg)
+    model.train()
+    model.get_level(2)._update_latent_action_queue(torch.randn(16, 1, 4))
+    model.eval()
+
+    lms = [model.get_level(1), model.get_level(2)]
+    solvers = {}
+    for lvl, lm in enumerate(lms, start=1):
+        cm = LevelCostModel(model=lm, upper_models=lms[lvl:])
+        solvers[lvl] = GradientSolver(
+            model=cm,
+            n_steps=2,
+            min_its=1,
+            batch_size=1,
+            num_samples=2,
+            early_stop_patience=0,
+            device="cpu",
+            seed=42,
+        )
+    hs = HierarchicalSolver(level_solvers=solvers, level_models=lms)
+    plan_cfg = HierarchicalPlanConfig(
+        receding_horizon=1,
+        levels=(
+            PlanConfig(horizon=2, receding_horizon=1, action_block=5),
+            PlanConfig(horizon=4, receding_horizon=1, action_block=1, action_dim=4),
+        ),
+    )
+    hs.configure(
+        action_space=gym.spaces.Box(low=-1.0, high=1.0, shape=(1, 2), dtype=np.float32),
+        n_envs=1,
+        config=plan_cfg,
+    )
+    info = {"pixels": torch.randn(1, 1, 3, 32, 32), "goal": torch.randn(1, 1, 3, 32, 32)}
+    hs.solve(info, steps_taken=0, eval_budget=20)
+    for lvl in (1, 2):
+        rec = hs.level_solvers[lvl].solve_records[-1]
+        assert "hit_max_iters" in rec
+        assert rec["predictor_calls"] > 0
+        assert rec["estimated_tflops"] > 0.0

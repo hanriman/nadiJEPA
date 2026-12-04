@@ -230,7 +230,8 @@ def load_model(cfg: DictConfig, model=None):
         else:
             model = swm.policy.AutoCostModel(cfg.policy)
 
-        model = model.to("cuda")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = model.to(device)
     elif not _is_hierarchical_solver(cfg):
         selected_model = next((m for m in model.modules() if hasattr(m, "get_cost")), None)
         if selected_model is None:

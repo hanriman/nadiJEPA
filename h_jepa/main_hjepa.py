@@ -306,7 +306,7 @@ def run(cfg):
         generator=rnd_gen,
     )
     val_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
-    val_cfg["shuffle"] = True
+    val_cfg["shuffle"] = False
     val_cfg["drop_last"] = False
     # Never keep idle val workers pinned in /dev/shm after sanity validation.
     val_cfg["persistent_workers"] = False

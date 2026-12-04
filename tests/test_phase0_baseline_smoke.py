@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from omegaconf import OmegaConf
+import pytest
 import torch
 
 from hjepa_utils import create_world_model, hjepa_forward
@@ -181,3 +183,47 @@ def test_grad_clip_module_defers_clipping_until_after_amp_unscale():
         else:
             total_norm = float(torch.sqrt(p1.grad.square().sum() + p2.grad.square().sum()).item())
             assert abs(total_norm - 1.0) < 1e-5
+
+
+def test_grad_clip_module_real_lightning_mixed_precision_manual_opt(tmp_path: Path):
+    """Verify GradClipModule actually clips unscaled gradients inside real spt.Module + MixedPrecision."""
+    import lightning as pl
+    from lightning.pytorch.plugins.precision import MixedPrecision
+    import stable_pretraining as spt
+    from main_hjepa import GradClipModule
+
+    spt.set(cache_dir=str(tmp_path / "spt"))
+    norms = []
+
+    class _ProbeGradClipModule(GradClipModule):
+        def on_before_optimizer_step(self, optimizer):
+            norms.append(("before_clip", float(self.model.weight.grad.norm().item())))
+            super().on_before_optimizer_step(optimizer)
+            norms.append(("after_clip", float(self.model.weight.grad.norm().item())))
+
+    layer = torch.nn.Linear(4, 4, bias=False)
+
+    def fwd(self, batch, stage):
+        return {"loss": self.model(batch["x"]).sum()}
+
+    mod = _ProbeGradClipModule(
+        model=layer,
+        forward=fwd,
+        optim={"opt": {"modules": "model", "optimizer": "SGD"}},
+    )
+    mp = MixedPrecision("16-mixed", "cpu", scaler=torch.amp.GradScaler("cpu", init_scale=1024.0))
+    trainer = pl.Trainer(
+        default_root_dir=str(tmp_path),
+        max_epochs=1,
+        accelerator="cpu",
+        plugins=[mp],
+        gradient_clip_val=1.0,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+    )
+    loader = torch.utils.data.DataLoader([{"x": torch.ones(4)} for _ in range(2)], batch_size=2)
+    trainer.fit(mod, loader)
+    assert len(norms) == 2
+    assert norms[0] == ("before_clip", pytest.approx(8.0, rel=1e-4))
+    assert norms[1] == ("after_clip", pytest.approx(1.0, rel=1e-4))

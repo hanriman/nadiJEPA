@@ -50,20 +50,26 @@ def _normalize_pixels(pix_uint8: np.ndarray, device: torch.device) -> torch.Tens
     return torch.from_numpy(x).to(device)
 
 
-def _normalize_action(act: np.ndarray, normalizer: dict | None) -> np.ndarray:
-    if normalizer is None or "stats" not in normalizer or "action" not in normalizer["stats"]:
-        return act.astype(np.float32)
-    st = normalizer["stats"]["action"]
+def _normalize_col(arr: np.ndarray, col: str, normalizer: dict | None) -> np.ndarray:
+    out = arr.astype(np.float32)
+    if normalizer is None or "stats" not in normalizer or col not in normalizer["stats"]:
+        return out
+    st = normalizer["stats"][col]
     mean = np.asarray(st["mean"], dtype=np.float32)
     std = np.asarray(st["std"], dtype=np.float32)
-    out = (act.astype(np.float32) - mean) / np.where(std == 0, 1.0, std)
+    out = (out - mean) / np.where(std == 0, 1.0, std)
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _normalize_action(act: np.ndarray, normalizer: dict | None) -> np.ndarray:
+    return _normalize_col(act, "action", normalizer)
 
 
 @torch.no_grad()
 def _encode_episode_features(
     model: torch.nn.Module,
     pixels_t: torch.Tensor,
+    proprio_t: torch.Tensor | None = None,
     batch_size: int = 64,
 ) -> dict[int, dict[str, torch.Tensor]]:
     """Encode a single episode's Level-1 frames across all levels returning pre_proj and post_proj."""
@@ -71,9 +77,18 @@ def _encode_episode_features(
     jepa1 = model.get_level(1)
     enc1 = jepa1.encoder
     pre1_list, post1_list = [], []
+    is_fusion1 = hasattr(enc1, "pixel_encoder") and hasattr(enc1, "proprio_encoder")
     for s in range(0, T, batch_size):
         chunk = pixels_t[s : s + batch_size]
-        if hasattr(enc1, "encoder") and hasattr(enc1, "projector"):
+        if is_fusion1:
+            if proprio_t is None:
+                raise ValueError("FusionEncoder at level 1 requires proprio_t, but proprio was missing in HDF5.")
+            p_chunk = proprio_t[s : s + batch_size]
+            pix_emb = enc1.pixel_encoder(chunk, allow_cls_token=True)
+            pro_emb = enc1.proprio_encoder(p_chunk, allow_cls_token=True)
+            hid = torch.cat([pix_emb, pro_emb], dim=-1)
+            proj = enc1.projector(hid)
+        elif hasattr(enc1, "encoder") and hasattr(enc1, "projector"):
             raw = enc1.encoder(chunk, interpolate_pos_encoding=True)
             hid = raw.last_hidden_state[:, 0] if hasattr(raw, "last_hidden_state") else raw
             proj = enc1.projector(hid)
@@ -198,17 +213,86 @@ def _compute_rollout_metrics(
             var_accum.append(z_seq.detach().cpu().numpy())
             H = min(max_horizon, T - 1)
             a_win = a_emb[:H].unsqueeze(0)  # (1, H, d)
-            c_adaln = _compute_l1_topdown_adaln_seq(model, z_seq[0], a_win)
-            cond_seq = a_win if c_adaln is None else (a_win + c_adaln)
+            use_dc_adaln = (
+                getattr(model, "dynamic_chunking", False)
+                and getattr(model, "use_topdown_adaln", False)
+                and int(getattr(model, "num_levels", 1)) >= 2
+            )
+            if use_dc_adaln:
+                from nadi_solver import _encode_upper_state
+
+                stage2 = model.get_dc_stage(2)
+                jepa2 = model.get_level(2)
+                device = a_win.device
+                dtype = a_win.dtype
+                y0 = _encode_upper_state(model, 2, z_seq[0:1])  # (1, d2)
+                enc_cache = stage2.outer_encoder.allocate_inference_cache(1, dtype=dtype)
+                dec_cache = stage2.dechunker.allocate_inference_cache(1, dtype=dtype)
+                a_zero = torch.zeros(1, stage2.outer_encoder.action_dim_prev, device=device, dtype=dtype)
+                h0, enc_cache = stage2.outer_encoder.step(y0, a_zero, enc_cache)
+                p0, _, k_prev = stage2.router.step(h0, None)
+                u_bar = stage2.dechunker.step_ema_anchor(None, y0, y0, p0)
+                c_cur, dec_cache = stage2.dechunker.step_dechunk(u_bar, a_zero, dec_cache)
+                a_exec_buf: list[torch.Tensor] = []
+                z_hist = [y0]
+                h_hist = [h0]
+                cond_hist: list[torch.Tensor] = []
+                max_ctx2 = int(
+                    getattr(getattr(jepa2.predictor, "predictor", jepa2.predictor), "max_seq_len", 32)
+                )
+            else:
+                stage2 = jepa2 = enc_cache = dec_cache = k_prev = u_bar = c_cur = None
+                a_exec_buf = []
+                z_hist = []
+                h_hist = []
+                cond_hist = []
+                max_ctx2 = 32
+
             cur = z_seq[:1].unsqueeze(0)  # (1, 1, d)
+            cond_list: list[torch.Tensor] = []
             for h in range(1, H + 1):
+                if use_dc_adaln:
+                    cond_step = a_win[:, h - 1 : h] + stage2.zero_proj_adaln(c_cur.unsqueeze(1))
+                else:
+                    cond_step = a_win[:, h - 1 : h]
+                cond_list.append(cond_step)
+                cond_cat = torch.cat(cond_list, dim=1)
                 ctx = min(cur.size(1), max_ctx)
                 x_in = cur[:, -ctx:]
-                c_in = cond_seq[:, max(0, h - ctx) : h]
+                c_in = cond_cat[:, -ctx:]
                 pred_next = jepa1.predict(x_in, c_in)[:, -1:]  # (1, 1, d)
                 cur = torch.cat([cur, pred_next], dim=1)
                 mse_h = float(F.mse_loss(pred_next[0, 0], z_seq[h]).item())
                 per_h_sq[h].append(mse_h)
+
+                if use_dc_adaln and h < H:
+                    # Step online Level-2 router & EMA along predicted rollout (mirrors closed-loop execution)
+                    a_step = a_win[:, h - 1]
+                    y_next = _encode_upper_state(model, 2, pred_next[0])
+                    h_next, enc_cache = stage2.outer_encoder.step(y_next, a_step, enc_cache)
+                    p_next, b_next, k_prev = stage2.router.step(h_next, k_prev)
+                    a_exec_buf.append(a_step)
+                    if bool(b_next.any().item()):
+                        a_done_raw = jepa2.action_encoder.forward_prefix(
+                            torch.stack(a_exec_buf, dim=1)
+                        )[:, -1]
+                        a_done_emb = jepa2.action_embed(a_done_raw)
+                        cond_hist.append(a_done_emb)
+                        x_h2 = torch.stack(z_hist[-max_ctx2:], dim=1)
+                        c_h2 = torch.stack(cond_hist[-max_ctx2:], dim=1)
+                        if (
+                            bool(getattr(model, "use_chunk_context_residual", False))
+                            and len(z_hist) <= max_ctx2
+                            and h_hist
+                        ):
+                            x_h2 = x_h2.clone()
+                            x_h2[:, 0:1] = x_h2[:, 0:1] + stage2.zero_proj_in(h_hist[0].unsqueeze(1))
+                        z_hat2 = jepa2.predict(x_h2, c_h2)[:, -1]
+                        u_bar = stage2.dechunker.step_ema_anchor(u_bar, y_next, z_hat2, p_next)
+                        z_hist.append(y_next)
+                        h_hist.append(h_next)
+                        a_exec_buf = []
+                    c_cur, dec_cache = stage2.dechunker.step_dechunk(u_bar, a_step, dec_cache)
 
     if not var_accum:
         return {"horizons": {}, "mean_nmse": float("nan")}
@@ -373,6 +457,7 @@ def _nadijepa_boundary_diagnostics(
     ep_pixels: list[torch.Tensor],
     ep_actions_raw: list[torch.Tensor],
     ep_states: list[np.ndarray],
+    ep_proprios: list[torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Compute empirical boundary rate F_l, chunk duration histograms, and Push-T contact alignment."""
     if not getattr(model, "dynamic_chunking", False):
@@ -383,25 +468,36 @@ def _nadijepa_boundary_diagnostics(
     contact_hits, contact_total = 0, 0
     bg_hits, bg_total = 0, 0
 
-    for pix, act, st in zip(ep_pixels, ep_actions_raw, ep_states):
+    all_rope = all(
+        bool(getattr(getattr(model.get_level(lvl).predictor, "predictor", None), "use_rope", False))
+        for lvl in range(1, model.num_levels + 1)
+    )
+    max_pos = min(
+        int(getattr(getattr(model.get_level(lvl).predictor, "predictor", None), "max_seq_len", 32))
+        for lvl in range(1, model.num_levels + 1)
+    )
+
+    for idx_ep, (pix, act, st) in enumerate(zip(ep_pixels, ep_actions_raw, ep_states)):
         T = pix.size(0)
         if T < 4:
             continue
-        # Evaluate full episode in non-overlapping 32-frame windows (respecting max_seq_len=32)
-        win_size = 32
+        pro = ep_proprios[idx_ep] if ep_proprios is not None and idx_ep < len(ep_proprios) else None
+        # When RoPE is enabled on all levels, evaluate full episodes without artificial window resets.
+        win_size = T if all_rope else max_pos
         for w_start in range(0, T, win_size):
             w_end = min(T, w_start + win_size)
             T_use = w_end - w_start
             if T_use < 4:
                 continue
             vm = torch.ones(1, T_use, device=pix.device, dtype=torch.bool)
-            out = model.forward_dynamic_chunking(
-                {
-                    "pixels_level1": pix[w_start:w_end].unsqueeze(0),
-                    "action_level1": act[w_start:w_end].unsqueeze(0),
-                    "valid_mask_level1": vm,
-                }
-            )
+            batch_in = {
+                "pixels_level1": pix[w_start:w_end].unsqueeze(0),
+                "action_level1": act[w_start:w_end].unsqueeze(0),
+                "valid_mask_level1": vm,
+            }
+            if pro is not None:
+                batch_in["proprio_level1"] = pro[w_start:w_end].unsqueeze(0)
+            out = model.forward_dynamic_chunking(batch_in)
             for lvl in range(2, model.num_levels + 1):
                 per_level_rates[lvl].append(float(out[f"boundary_rate_level{lvl}"].item()))
                 dt = out[f"chunk_dt_{lvl}"][0]
@@ -475,6 +571,7 @@ def run_probe_latents(
 
     # Preload non-pixel columns once for speed
     ep_pixels: list[torch.Tensor] = []
+    ep_proprios: list[torch.Tensor] = []
     ep_actions_raw: list[torch.Tensor] = []
     ep_actions_emb: list[torch.Tensor] = []
     ep_states: list[np.ndarray] = []
@@ -482,10 +579,12 @@ def run_probe_latents(
     ep_feats: list[dict[int, dict[str, torch.Tensor]]] = []
 
     jepa1 = model.get_level(1)
+    needs_proprio = hasattr(jepa1.encoder, "pixel_encoder") and hasattr(jepa1.encoder, "proprio_encoder")
     with h5py.File(h5_path, "r") as f:
         ep_lens = f["ep_len"][:]
         ep_offs = f["ep_offset"][:]
         actions_all = f["action"][:]
+        proprio_all = f["proprio"][:] if "proprio" in f else None
         state_all = f["state"][:] if "state" in f else (f["xy"][:] if "xy" in f else None)
         block_ori_all = f["block_ori"][:] if "block_ori" in f else None
         pixels_dset = f["pixels"]
@@ -502,11 +601,20 @@ def run_probe_latents(
                 [pixels_dset[off + k * frameskip] for k in range(n_l1)], axis=0
             )
             pix_t = _normalize_pixels(pix_np, dev)
+            pro_t = None
+            if proprio_all is not None:
+                pro_np = _normalize_col(
+                    proprio_all[off : off + n_l1 * frameskip : frameskip], "proprio", normalizer
+                )
+                pro_t = torch.from_numpy(pro_np).to(dev)
+                ep_proprios.append(pro_t)
+            elif needs_proprio:
+                raise ValueError(f"Checkpoint uses FusionEncoder, but 'proprio' column missing in {h5_path}.")
             act_slice = _normalize_action(actions_all[off : off + n_l1 * frameskip], normalizer)
             act_blocks = torch.from_numpy(act_slice.reshape(n_l1, -1)).to(dev)
             with torch.no_grad():
                 a_emb = jepa1.action_embed(act_blocks.unsqueeze(0))[0].detach()
-            feats = _encode_episode_features(model, pix_t)
+            feats = _encode_episode_features(model, pix_t, proprio_t=pro_t)
 
             ep_pixels.append(pix_t)
             ep_actions_raw.append(act_blocks)
@@ -566,7 +674,13 @@ def run_probe_latents(
     )
 
     # 5. NadiJEPA event & boundary diagnostics
-    boundaries = _nadijepa_boundary_diagnostics(model, ep_pixels, ep_actions_raw, ep_states)
+    boundaries = _nadijepa_boundary_diagnostics(
+        model,
+        ep_pixels,
+        ep_actions_raw,
+        ep_states,
+        ep_proprios=ep_proprios if ep_proprios else None,
+    )
 
     report = {
         "checkpoint": str(ckpt_path),

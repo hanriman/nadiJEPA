@@ -499,7 +499,14 @@ def compression_ratio_loss(
         denom = vm.sum()
         if float(denom.item()) <= 0.0:
             return p.float().sum() * 0.0, p.new_tensor(0.0, dtype=torch.float32)
-        F_l = (vm * b[:, 1:].float()).sum() / denom
+        F_sum = (vm * b[:, 1:].float()).sum()
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            with torch.no_grad():
+                stats = torch.stack([F_sum.detach(), denom.detach()])
+                torch.distributed.all_reduce(stats)
+                F_l = stats[0] / stats[1].clamp_min(1.0)
+        else:
+            F_l = F_sum / denom
         G_l = (vm * p[:, 1:].float()).sum() / denom
         N = float(target_ratio)
         if N <= 1.0:
