@@ -76,7 +76,10 @@ def test_zero_percent_pusht_episode_rejection_at_l2_l3(tmp_path: Path):
         clip_start_stride=1,
         **level_cfg,
     )
-    var_eps = {ep for ep, _ in ds_var.clip_indices}
+    assert isinstance(ds_var.clip_indices, np.ndarray)
+    assert ds_var.clip_indices.dtype == np.int32
+    assert ds_var.clip_indices.ndim == 2 and ds_var.clip_indices.shape[1] == 2
+    var_eps = {int(ep) for ep, _ in ds_var.clip_indices}
     assert len(var_eps) == len(ep_lengths)
 
     # Strided starts also retain 100% of episodes while shrinking epoch size cleanly

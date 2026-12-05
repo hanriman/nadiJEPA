@@ -16,20 +16,19 @@ NadiJEPA is 100% runtime-agnostic: the exact same codebase and checkpoint format
 
 ## 2. Running on Kaggle `T4 x2` with `Hanifanrn/pusht-5k`
 
-Use the turnkey notebook **[`notebooks/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle_pusht5k_nadijepa.ipynb)**:
+Use the turnkey notebook **[`notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb)**:
 
-1. **Create / import notebook on Kaggle:** Upload `notebooks/kaggle_pusht5k_nadijepa.ipynb`.
+1. **Create / import notebook on Kaggle:** Upload `notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`.
 2. **Notebook Settings:**
    - **Accelerator:** `GPU T4 x2`
-   - **Internet:** `On`
-   - **Secrets:** Add `HF_TOKEN` under *Add-ons → Secrets* (loaded at runtime via `kaggle_secrets.UserSecretsClient`; never hardcoded).
+   - **Internet:** `On` (no tokens or secrets required; public downloads proceed anonymously)
 3. **Notebook Flow (Separated Smoke Gate, Actual Training, Per-Cell Timing & Final Zip):**
    - **Cell 1 (Start Timer & Config):** Records `NOTEBOOK_T0` / UTC start timestamp, defines `cell_timer()` / `CELL_TIMINGS`, and selects `ARM` (defaults to `"6_nadijepa_l2"`; one-line switch for `"1a_baseline_l2"`, `"1b_varclip_l2"`, `"1b_varclip_l3"`, `"6_nadijepa_l3"`, and ablations `"2_no_adaln_l2"` through `"5_every_step_replan_l2"` — Arm 5 automatically reuses Arm 6's trained checkpoint directory and writes to a separate `planning_eval_everystep_*` folder).
    - **Cells 2–5:** Clone repo & idempotent `uv` setup, pre-flight `pytest` gate, download `Hanifanrn/pusht-5k` + `goal_offset_75_val.pt`, and define shared `run_training()` / `run_eval_and_xray()` helpers.
    - **Cell 6 (Smoke Test Run):** Separated 1-epoch smoke gate (`100` train batches, `2` eval tasks, `8` probe episodes) into an isolated `*_smoke` directory (`RUN_SMOKE_TEST = True` by default; set `False` or skip Cell 6 to jump directly to Cell 7).
    - **Cell 7 (Actual Full Training):** Full 9-epoch `Hanifanrn/pusht-5k` run (`CLIP_START_STRIDE = 5` applied consistently across Arm 1a and Arms 1b/6, `GLOBAL_BATCH_SIZE = 128`).
    - **Cell 8 (Full Eval & X-Ray):** Sharded 2-GPU Push-T planning eval (`EVAL_NUM_TASKS = 20`, toggleable to `50`) + Offline Latent X-Ray (`probe_latents.py`).
-   - **Cell 9 (Final Zip, Optional HF Upload & Timing Summary):** Packages the lean artifact `.zip` (including `logs/train*.log` and `logs/eval*.log`, excluding `*_epoch_*_object.ckpt`, `last.ckpt`, and `lightning_resume/*`), optionally uploads to `HF_CKPT_REPO`, and prints notebook start/end timestamps plus every cell's wall-clock duration.
+   - **Cell 9 (Final Zip & Timing Summary):** Packages the lean artifact `.zip` (including `logs/train*.log` and `logs/eval*.log`, excluding `*_epoch_*_object.ckpt`, `last.ckpt`, and `lightning_resume/*`) and prints notebook start/end timestamps plus every cell's wall-clock duration.
 4. **What the notebook & training loop enforce automatically:**
    - **`16-mixed` AMP gradient clipping parity:** `GradClipModule` in `h_jepa/main_hjepa.py` defers `clip_gradients()` into `on_before_optimizer_step()` whenever `GradScaler` is active so gradients are clipped *after* `scaler.unscale_()` rather than while scaled by `65536x`.
    - **Idempotent `uv` setup:** Guards `.venv` creation with `if not os.path.exists(VENV_PY):`.
@@ -43,19 +42,27 @@ Use the turnkey notebook **[`notebooks/kaggle_pusht5k_nadijepa.ipynb`](../notebo
 > **Recommended 3-Arm Kaggle Order:**
 > 1. Run `ARM = "6_nadijepa_l2"` end-to-end (`Cell 6` smoke gate → `Cell 7` 9-epoch train → `Cell 8` sharded eval + X-Ray → `Cell 9` `.zip`).
 > 2. Switch to `ARM = "5_every_step_replan_l2"` with `RUN_SMOKE_TEST = False` and `SKIP_TRAINING = True` (automatically reuses Arm 6's trained checkpoint for zero-training eval/compute comparison).
-> 3. Run `ARM = "1b_varclip_l2"` as the fixed-stride variable-clip control (`9` epochs). Download each Cell 9 `.zip` archive (or set `HF_CKPT_REPO`) before the 12-hour session expires.
+> 3. Run `ARM = "1b_varclip_l2"` as the fixed-stride variable-clip control (`9` epochs). Download each Cell 9 `.zip` archive before the 12-hour session expires.
 
 > **Dataset Transparency:** Always report `Hanifanrn/pusht-5k` runs explicitly as 5k-episode subset prototypes. Run final publication 3-seed sweeps on the full 18,487-episode Push-T dataset (`quentinll/lewm-pusht` + `jepa-world-models/h-jepa`).
 
 ---
 
-## 3. Running Full Sweeps on Google Colab (`L4` / `A100`)
+## 3. Running on Google Colab (`T4` / `L4` / `A100`)
+
+Use the turnkey Colab notebook **[`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb)** (no tokens or secrets required):
+
+- Mounts Google Drive in Cell 1 and stores all persistent checkpoints, eval metrics, Latent X-Ray reports, logs, and lean `.zip` archives under `/content/drive/MyDrive/Document/research/nadiJEPA` (`ckpts/` and `artifacts/`), while keeping `.h5` datasets on fast local Colab SSD (`/content/hjepa_data`).
+- Defaults to `DATASET_MODE = "pusht_full"` (the original 18,487-episode `quentinll/lewm-pusht` + `jepa-world-models/h-jepa` dataset, `CLIP_START_STRIDE = 1`, `EVAL_NUM_TASKS = 50`) for apples-to-apples comparison against the H-JEPA paper; switch `DATASET_MODE = "pusht5k"` (`CLIP_START_STRIDE = 5`, `EVAL_NUM_TASKS = 20`) for fast prototyping.
+- Defaults to `USE_OFFICIAL_HJEPA_CKPT = True`: selecting `"1a_lewm"`, `"1a_baseline_l2"`, or `"1a_baseline_l3"` automatically downloads the official pretrained checkpoint + `normalizer.pt` from `jepa-world-models/h-jepa`, skips training (0 training compute), and skips downloading the training HDF5.
+
+For manual CLI runs on Colab:
 
 ```bash
 # 1. Mount Google Drive for persistent checkpoints, keep datasets on fast local SSD /content/hjepa_data
 export HJEPA_HOME=/content/hjepa_data
-mkdir -p "$HJEPA_HOME" /content/drive/MyDrive/NadiJEPA/ckpts
-ln -sfn /content/drive/MyDrive/NadiJEPA/ckpts "$HJEPA_HOME/ckpts"
+mkdir -p "$HJEPA_HOME" /content/drive/MyDrive/Document/research/nadiJEPA/ckpts
+ln -sfn /content/drive/MyDrive/Document/research/nadiJEPA/ckpts "$HJEPA_HOME/ckpts"
 
 # 2. Clone & install with uv (optionally install mamba-ssm wheel for Ampere+ CUDA acceleration)
 git clone https://github.com/hanriman/nadiJEPA.git && cd nadiJEPA

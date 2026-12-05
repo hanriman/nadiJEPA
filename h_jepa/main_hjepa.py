@@ -253,13 +253,14 @@ def _normalize_uint8_images_on_device(batch):
         view_shape[-3] = 3
         mean = value.new_tensor(IMAGENET_MEAN, dtype=torch.float32).view(*view_shape)
         std = value.new_tensor(IMAGENET_STD, dtype=torch.float32).view(*view_shape)
-        normed = value.float().div(255.0).sub(mean).div(std)
+        normed = value.float()
+        normed.div_(255.0).sub_(mean).div_(std)
         mask_key = key.replace("pixels", "valid_mask", 1)
         if mask_key in batch and torch.is_tensor(batch[mask_key]):
             vm = batch[mask_key].to(device=normed.device, dtype=normed.dtype)
             while vm.ndim < normed.ndim:
                 vm = vm.unsqueeze(-1)
-            normed = normed * vm
+            normed.mul_(vm)
         batch[key] = normed
 
 

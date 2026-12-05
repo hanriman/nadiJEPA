@@ -108,7 +108,8 @@ def test_probe_latents_end_to_end_nadijepa(tmp_path: Path):
 
 
 def test_kaggle_notebook_schema_syntax_and_guardrails():
-    nb_path = ROOT / "notebooks" / "kaggle_pusht5k_nadijepa.ipynb"
+    assert not (ROOT / "notebooks" / "kaggle_pusht5k_nadijepa.ipynb").exists()
+    nb_path = ROOT / "notebooks" / "kaggle" / "kaggle_pusht5k_nadijepa.ipynb"
     assert nb_path.is_file()
     nb = nbformat.read(nb_path, as_version=4)
     nbformat.validate(nb)
@@ -118,19 +119,19 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
 
     full_source = "\n".join(c.source for c in code_cells)
     for idx, cell in enumerate(code_cells):
-        ast.parse(cell.source, filename=f"cell_{idx}")
+        ast.parse(cell.source, filename=f"kaggle_cell_{idx}")
 
     # Mandatory operational guardrails from docs/nadiJEPA.md Section 8
     assert "Hanifanrn/pusht-5k" in full_source
     assert "https://github.com/hanriman/nadiJEPA.git" in full_source
     assert "if not os.path.exists(VENV_PY):" in full_source
     assert "uv" in full_source
-    assert "UserSecretsClient" in full_source
+    for forbidden in ("HF_TOKEN", "UserSecretsClient", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
+        assert forbidden not in full_source, f"Forbidden HF token/upload symbol found in Kaggle notebook: {forbidden}"
     assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None  # never hardcode a Hugging Face token!
     assert 'env.pop("PYTORCH_CUDA_ALLOC_CONF", None)' in full_source
     assert "GLOBAL_BATCH_SIZE = 128" in full_source
     assert "CLIP_START_STRIDE = 5" in full_source
-    assert "UPLOAD_TO_HF" in full_source
     assert "probe_latents.py" in full_source
     assert "lightning_resume/" in full_source
     assert "TCPStore.cpp" in full_source
@@ -147,6 +148,69 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert "zipfile.ZipFile" in code_cells[-1].source
     assert "CELL_TIMINGS" in code_cells[-1].source
     assert "NOTEBOOK_END_UTC" in code_cells[-1].source
+
+
+def test_colab_notebook_schema_syntax_and_guardrails():
+    nb_path = ROOT / "notebooks" / "colab" / "colab_pusht_nadijepa.ipynb"
+    assert nb_path.is_file()
+    nb = nbformat.read(nb_path, as_version=4)
+    nbformat.validate(nb)
+
+    code_cells = [c for c in nb.cells if c.cell_type == "code"]
+    assert len(code_cells) >= 10
+
+    full_source = "\n".join(c.source for c in code_cells)
+    for idx, cell in enumerate(code_cells):
+        ast.parse(cell.source, filename=f"colab_cell_{idx}")
+
+    # Cell 1 exact user startup, GPU check, and Google Drive mount
+    c1 = code_cells[0].source
+    for expected in (
+        "NOTEBOOK_START_TIME",
+        "NOTEBOOK_START_STR",
+        "FRACTION_TRAIN_TIMES",
+        "torch.cuda.get_device_name(0)",
+        "from google.colab import drive",
+        "drive.mount('/content/drive', force_remount=False)",
+    ):
+        assert expected in c1, f"Missing expected startup check in Colab Cell 1: {expected}"
+
+    # Google Drive project output directory (nadiJEPA, never foveaJEPA)
+    assert "Document" in full_source and "research" in full_source and "nadiJEPA" in full_source
+    assert "foveaJEPA" not in full_source
+
+    # Strictly zero HF token or HF Hub upload logic
+    for forbidden in ("HF_TOKEN", "UserSecretsClient", "userdata", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
+        assert forbidden not in full_source, f"Forbidden HF token/upload symbol found in Colab notebook: {forbidden}"
+    assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None
+
+    # Operational guardrails
+    assert "jepa-world-models/h-jepa" in full_source
+    assert "Hanifanrn/pusht-5k" in full_source
+    assert "https://github.com/hanriman/nadiJEPA.git" in full_source
+    assert "if not os.path.exists(VENV_PY):" in full_source
+    assert 'env.pop("PYTORCH_CUDA_ALLOC_CONF", None)' in full_source
+    assert "GLOBAL_BATCH_SIZE = 128" in full_source
+    assert 'DATASET_MODE = "pusht_full"' in full_source
+    assert "USE_OFFICIAL_HJEPA_CKPT = True" in full_source
+    assert "CLIP_START_STRIDE = 1" in full_source
+    assert "EVAL_NUM_TASKS = 50" in full_source
+    assert '"1a_lewm"' in full_source and '"1a_baseline_l3"' in full_source
+    assert "unzstd" in full_source and '"--rm"' in full_source
+    assert "probe_latents.py" in full_source
+    assert "lightning_resume/" in full_source
+    assert "TCPStore.cpp" in full_source
+    assert "memory.used,memory.total" in full_source
+    assert "_host_ram_gib" in full_source and "_host_mem_status" in full_source
+    assert "loader.pin_memory=" in full_source
+
+    smoke_cells = [c for c in code_cells if "smoke=True" in c.source]
+    train_cells = [c for c in code_cells if "smoke=False" in c.source]
+    assert len(smoke_cells) == 1 and len(train_cells) == 1
+    assert smoke_cells[0] is not train_cells[0]
+    assert "zipfile.ZipFile" in code_cells[-1].source
+    assert "CELL_TIMINGS" in code_cells[-1].source
+    assert "FRACTION_TRAIN_TIMES" in code_cells[-1].source
 
 
 @pytest.mark.parametrize(
@@ -255,3 +319,126 @@ def test_ridge_probe_multicol_r2_not_inflated_by_mean_offsets():
     assert res["r2"] < 0.1, f"Fake inflated R^2={res['r2']} from between-column mean offsets!"
     assert res["nmse"] > 0.9
     assert "macro_nmse" in res and res["macro_nmse"] > 0.9
+
+
+def _strip_post_upstream_attrs(model: torch.nn.Module) -> None:
+    """Mutate a model in-place to mimic an upstream pickled H-JEPA/LeWM checkpoint."""
+    from models.jepa import ProjectedEncoder
+    from models.module import Attention
+    from models.predictors.predictors import ARPredictor
+
+    for mod in model.modules():
+        if isinstance(mod, Attention) and hasattr(mod, "use_rope"):
+            delattr(mod, "use_rope")
+        if isinstance(mod, ARPredictor):
+            for attr in ("use_rope", "max_seq_len"):
+                if hasattr(mod, attr):
+                    delattr(mod, attr)
+        if isinstance(mod, ProjectedEncoder) and hasattr(mod, "encode_chunk_size"):
+            delattr(mod, "encode_chunk_size")
+
+    for attr in ("dynamic_chunking", "use_topdown_adaln", "use_chunk_context_residual", "dc_stages"):
+        if hasattr(model, attr):
+            delattr(model, attr)
+
+    jepas = list(model.jepas) if hasattr(model, "jepas") else [model]
+    for j in jepas:
+        for buf_name in ("duration_queue", "queue_len", "queue_ptr"):
+            if buf_name in j._buffers:
+                j._buffers.pop(buf_name, None)
+
+
+def test_legacy_upstream_pickled_hjepa_and_flat_jepa_compatibility(tmp_path: Path):
+    """Simulate loading upstream jepa-world-models/h-jepa *_object.ckpt files without new attrs."""
+    from omegaconf import OmegaConf
+    from hierarchical_solver import HierarchicalSolver, LevelCostModel, build_hierarchical_solver
+    from tests.test_phase0_baseline_smoke import _make_pusht_l2_smoke_cfg
+
+    torch.manual_seed(0)
+    h5_path = tmp_path / "pusht_expert_val.h5"
+    _write_pusht_val_h5(h5_path, n_eps=6, ep_len=45, img_size=32)
+
+    # 1. Legacy 2-level H-JEPA checkpoint
+    cfg = _make_pusht_l2_smoke_cfg()
+    model_l2, _ = create_world_model(cfg)
+    _strip_post_upstream_attrs(model_l2)
+    l2_ckpt = tmp_path / "pusht_hjepa_l2_object.ckpt"
+    torch.save(model_l2, l2_ckpt)
+
+    reloaded_l2 = torch.load(l2_ckpt, map_location="cpu", weights_only=False).eval()
+    j1 = reloaded_l2.get_level(1)
+    j2 = reloaded_l2.get_level(2)
+    pix = torch.randn(1, 1, 1, 3, 32, 32)
+    goal = torch.randn(1, 1, 1, 3, 32, 32)
+    act = torch.randn(1, 2, 4, 10)
+    flat_cost = j1.get_cost({"pixels": pix, "goal": goal, "action": torch.randn(1, 1, 1, 10)}, act)
+    assert flat_cost.shape == (1, 2) and torch.isfinite(flat_cost).all()
+
+    goal_l1 = j1.encode({"pixels": goal[:, 0]})["embed_0"]
+    goal_l2 = j2.encode({"state_in": goal_l1}, key="state_in")["embed_0"].unsqueeze(1)
+    cost_model = LevelCostModel(model=j1, upper_models=[j2])
+    cost = cost_model.get_cost({"pixels": pix, "goal_embed_0": goal_l2}, act)
+    assert cost.shape == (1, 2) and torch.isfinite(cost).all()
+
+    solver_cfg = OmegaConf.create(
+        {
+            "solver": {
+                "solvers": {
+                    "level1": {
+                        "_target_": "stable_worldmodel.solver.GradientSolver",
+                        "n_steps": 2,
+                        "batch_size": 1,
+                        "var_scale": 1.0,
+                        "num_samples": 4,
+                        "action_noise": 0.0,
+                        "device": "cpu",
+                        "seed": 42,
+                    },
+                    "level2": {
+                        "_target_": "stable_worldmodel.solver.GradientSolver",
+                        "n_steps": 2,
+                        "batch_size": 1,
+                        "var_scale": 1.0,
+                        "num_samples": 4,
+                        "action_noise": 0.0,
+                        "device": "cpu",
+                        "seed": 42,
+                    },
+                }
+            }
+        }
+    )
+    solver = build_hierarchical_solver(solver_cfg, reloaded_l2)
+    assert type(solver) is HierarchicalSolver
+
+    report_l2 = run_probe_latents(
+        ckpt_path=l2_ckpt,
+        h5_path=h5_path,
+        device="cpu",
+        frameskip=5,
+        max_episodes=4,
+        max_horizon=4,
+        gd_steps=2,
+    )
+    assert report_l2["dynamic_chunking"] is False
+    assert report_l2["num_levels"] == 2
+    assert "level2" in report_l2["ridge_probes"]
+
+    # 2. Legacy flat LeWM (bare JEPA) checkpoint
+    flat_jepa = model_l2.get_level(1)
+    _strip_post_upstream_attrs(flat_jepa)
+    flat_ckpt = tmp_path / "pusht_lewm_object.ckpt"
+    torch.save(flat_jepa, flat_ckpt)
+
+    report_flat = run_probe_latents(
+        ckpt_path=flat_ckpt,
+        h5_path=h5_path,
+        device="cpu",
+        frameskip=5,
+        max_episodes=4,
+        max_horizon=4,
+        gd_steps=2,
+    )
+    assert report_flat["num_levels"] == 1
+    assert report_flat["dynamic_chunking"] is False
+    assert np.isfinite(report_flat["open_loop_rollout"]["mean_nmse"])

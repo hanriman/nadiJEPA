@@ -10,7 +10,9 @@
   - [Sharded Evaluation & Offline Latent X-Ray (`scripts/probe_latents.py`)](docs/EVAL_AND_PROBING.md)
   - [Phase 0–5 Testing Suite (`uv run pytest`)](docs/TESTING.md)
   - [Full Technical Specification](docs/nadiJEPA.md)
-- **Turnkey Kaggle Notebook:** [`notebooks/kaggle_pusht5k_nadijepa.ipynb`](notebooks/kaggle_pusht5k_nadijepa.ipynb)
+- **Turnkey Notebooks:**
+  - Kaggle `T4 x2` (`Hanifanrn/pusht-5k`): [`notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`](notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb)
+  - Google Colab (`T4` / `L4` / `A100` + Drive): [`notebooks/colab/colab_pusht_nadijepa.ipynb`](notebooks/colab/colab_pusht_nadijepa.ipynb)
 
 ### Quickstart (`uv`)
 ```bash

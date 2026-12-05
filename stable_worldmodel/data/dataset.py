@@ -66,21 +66,24 @@ class HDF5Dataset:
             frameskip = int(self.level1['frameskip'])
             min_span = self.min_level1_frames * frameskip
             self.last_level['span'] = min_span
-            self.clip_indices = [
-                (ep, start)
-                for ep, length in enumerate(self.lengths)
-                if int(length) >= min_span
-                for start in range(0, int(length) - min_span + 1, self.clip_start_stride)
-            ]
+            span = min_span
         else:
-            self.clip_indices = [
-                (ep, start)
-                for ep, length in enumerate(self.lengths)
-                if length >= self.last_level['span']
-                for start in range(
-                    0, length - self.last_level['span'] + 1, self.clip_start_stride
-                )
-            ]
+            span = int(self.last_level['span'])
+
+        ep_chunks = []
+        start_chunks = []
+        for ep, length in enumerate(self.lengths):
+            length_i = int(length)
+            if length_i >= span:
+                starts = np.arange(0, length_i - span + 1, self.clip_start_stride, dtype=np.int32)
+                ep_chunks.append(np.full(starts.shape, ep, dtype=np.int32))
+                start_chunks.append(starts)
+        if ep_chunks:
+            self.clip_indices = np.column_stack(
+                [np.concatenate(ep_chunks), np.concatenate(start_chunks)]
+            )
+        else:
+            self.clip_indices = np.empty((0, 2), dtype=np.int32)
 
         self.transform = None
 
@@ -196,7 +199,8 @@ class HDF5Dataset:
         return len(self.clip_indices)
 
     def __getitem__(self, idx: int) -> dict:
-        ep_idx, start = self.clip_indices[idx]
+        item = self.clip_indices[idx]
+        ep_idx, start = int(item[0]), int(item[1])
         return self._load_slice_with_levels(ep_idx, start)
 
     def load_chunk(
@@ -217,8 +221,9 @@ class HDF5Dataset:
         if self.h5_file is None or self._h5_pid != pid:
             if self.h5_file is not None and self._h5_pid == pid:
                 self._close()
+            rdcc_mb = max(1, int(os.environ.get("HJEPA_HDF5_RDCC_MB", "32")))
             self.h5_file = h5py.File(
-                self.h5_path, 'r', swmr=True, rdcc_nbytes=256 * 1024 * 1024
+                self.h5_path, 'r', swmr=True, rdcc_nbytes=rdcc_mb * 1024 * 1024
             )
             self._h5_pid = pid
 

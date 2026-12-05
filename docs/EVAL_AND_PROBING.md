@@ -73,7 +73,7 @@ uv run python scripts/probe_latents.py \
   --out "$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/probe_xray.json"
 ```
 
-*(Note: [`notebooks/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle_pusht5k_nadijepa.ipynb) automatically writes tagged filenames `probe_xray_{eval_tag}n{num_eval}.json`, e.g. `probe_xray_n20.json` and `probe_xray_everystep_n20.json`.)*
+*(Note: [`notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb) and [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) automatically write tagged filenames `probe_xray_{eval_tag}n{num_eval}.json`, e.g. `probe_xray_n20.json` and `probe_xray_everystep_n20.json`.)*
 
 ### Report Schema (`probe_xray.json`)
 1. **`ridge_probes`:** Episode-disjoint closed-form `RidgeCV` (per-column variance `R²`, `NMSE`, `macro_nmse`, optimal `alpha`) on `pre_proj` and `post_proj` features across all levels for `agent_xy`, `block_xy`, `block_ori`, `agent_vel`, and `state`.
