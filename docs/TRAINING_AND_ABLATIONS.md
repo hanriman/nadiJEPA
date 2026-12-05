@@ -105,7 +105,7 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 
 ## 5. Recommended Phased Validation Roadmap
 
-1. **Stage 1 — Kaggle/Colab Smoke Gate (`RUN_SMOKE_TEST=True`):** Run the smoke cell of [`notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb) (Cell 6) or [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) (Cell 7) on `6_nadijepa_l2` (`100` train batches, `2` eval tasks, `8` probe episodes) and verify health gates: finite monotonic loss decay without NaN aborts, stable non-collapsing `erank_min`, finite non-degenerate `nadijepa_boundaries` firing near target rate `0.5`, and clean `train.log` / `eval*.log`.
+1. **Stage 1 — Kaggle/Colab Smoke Gate (`RUN_SMOKE_TEST=True`):** Run the smoke cell of [`notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb) (Cell 6) or [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) (Cell 8) on `6_nadijepa_l2` (`100` train batches, `2` eval tasks, `8` probe episodes) and verify health gates: finite monotonic loss decay without NaN aborts, stable non-collapsing `erank_min`, finite non-degenerate `nadijepa_boundaries` firing near target rate `0.5`, and clean `train.log` / `eval*.log`.
 2. **Stage 2 — Core 3-Arm `pusht-5k` Prototype Comparison (Kaggle `T4 x2`, `CLIP_START_STRIDE=5`, `MAX_EPOCHS=9`):**
    - Run `6_nadijepa_l2` (smoke → full train → sharded eval → X-Ray → zip).
    - Run `5_every_step_replan_l2` in eval-only mode (`SKIP_TRAINING=True` reusing Arm 6's trained checkpoint—zero extra training cost) to quantify event-triggered wakeup FLOP/call savings.

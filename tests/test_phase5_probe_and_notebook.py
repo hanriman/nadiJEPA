@@ -157,7 +157,7 @@ def test_colab_notebook_schema_syntax_and_guardrails():
     nbformat.validate(nb)
 
     code_cells = [c for c in nb.cells if c.cell_type == "code"]
-    assert len(code_cells) >= 10
+    assert len(code_cells) >= 11
 
     full_source = "\n".join(c.source for c in code_cells)
     for idx, cell in enumerate(code_cells):
@@ -174,6 +174,21 @@ def test_colab_notebook_schema_syntax_and_guardrails():
         "drive.mount('/content/drive', force_remount=False)",
     ):
         assert expected in c1, f"Missing expected startup check in Colab Cell 1: {expected}"
+
+    # Cell 2 dedicated user configuration cell (pure assignments + comments, no helper defs)
+    c2 = code_cells[1].source
+    assert "def " not in c2
+    for expected in (
+        'ARM = "6_nadijepa_l2"',
+        'DATASET_MODE = "pusht_full"',
+        "USE_OFFICIAL_HJEPA_CKPT = True",
+        "CLIP_START_STRIDE = 1",
+        "EVAL_NUM_TASKS = 50",
+        'DRIVE_OUTPUT_SUBDIR = "Document/research/nadiJEPA"',
+        'PRECISION = "auto"',
+        'NUM_WORKERS = "auto"',
+    ):
+        assert expected in c2, f"Missing expected config knob in Colab Cell 2: {expected}"
 
     # Google Drive project output directory (nadiJEPA, never foveaJEPA)
     assert "Document" in full_source and "research" in full_source and "nadiJEPA" in full_source
