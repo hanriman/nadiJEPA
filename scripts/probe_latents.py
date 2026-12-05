@@ -43,6 +43,24 @@ def _resolve_device(device_arg: str) -> torch.device:
     return torch.device(device_arg)
 
 
+def _get_num_levels(model: torch.nn.Module) -> int:
+    return int(getattr(model, "num_levels", 1))
+
+
+def _get_level(model: torch.nn.Module, level: int) -> torch.nn.Module:
+    return model.get_level(level) if hasattr(model, "get_level") else model
+
+
+def _predictor_max_ctx(jepa: torch.nn.Module, default: int = 3) -> int:
+    pred_mod = getattr(jepa.predictor, "predictor", jepa.predictor)
+    if hasattr(pred_mod, "max_seq_len"):
+        return int(pred_mod.max_seq_len)
+    pos_emb = getattr(pred_mod, "pos_embedding", None)
+    if pos_emb is not None:
+        return int(pos_emb.size(1))
+    return int(default)
+
+
 def _normalize_pixels(pix_uint8: np.ndarray, device: torch.device) -> torch.Tensor:
     # (T, H, W, 3) uint8 -> (T, 3, H, W) ImageNet-normalized float32
     x = np.transpose(pix_uint8, (0, 3, 1, 2)).astype(np.float32) / 255.0
@@ -74,7 +92,7 @@ def _encode_episode_features(
 ) -> dict[int, dict[str, torch.Tensor]]:
     """Encode a single episode's Level-1 frames across all levels returning pre_proj and post_proj."""
     T = pixels_t.size(0)
-    jepa1 = model.get_level(1)
+    jepa1 = _get_level(model, 1)
     enc1 = jepa1.encoder
     pre1_list, post1_list = [], []
     is_fusion1 = hasattr(enc1, "pixel_encoder") and hasattr(enc1, "proprio_encoder")
@@ -104,8 +122,9 @@ def _encode_episode_features(
             "post_proj": torch.cat(post1_list, dim=0),
         }
     }
-    for lvl in range(2, model.num_levels + 1):
-        jepa_l = model.get_level(lvl)
+    num_levels = _get_num_levels(model)
+    for lvl in range(2, num_levels + 1):
+        jepa_l = _get_level(model, lvl)
         enc_l = jepa_l.encoder
         z_in = feats[lvl - 1]["post_proj"]
         if hasattr(enc_l, "encoder") and hasattr(enc_l, "projector"):
@@ -200,8 +219,8 @@ def _compute_rollout_metrics(
     max_horizon: int = 20,
 ) -> dict[str, Any]:
     """Multi-step open-loop Level-1 rollout MSE & NMSE for h = 1..max_horizon."""
-    jepa1 = model.get_level(1)
-    max_ctx = int(getattr(getattr(jepa1.predictor, "predictor", jepa1.predictor), "max_seq_len", 3))
+    jepa1 = _get_level(model, 1)
+    max_ctx = _predictor_max_ctx(jepa1, default=3)
     per_h_sq: dict[int, list[float]] = {h: [] for h in range(1, max_horizon + 1)}
     var_accum: list[np.ndarray] = []
 
@@ -222,7 +241,7 @@ def _compute_rollout_metrics(
                 from nadi_solver import _encode_upper_state
 
                 stage2 = model.get_dc_stage(2)
-                jepa2 = model.get_level(2)
+                jepa2 = _get_level(model, 2)
                 device = a_win.device
                 dtype = a_win.dtype
                 y0 = _encode_upper_state(model, 2, z_seq[0:1])  # (1, d2)
@@ -237,9 +256,7 @@ def _compute_rollout_metrics(
                 z_hist = [y0]
                 h_hist = [h0]
                 cond_hist: list[torch.Tensor] = []
-                max_ctx2 = int(
-                    getattr(getattr(jepa2.predictor, "predictor", jepa2.predictor), "max_seq_len", 32)
-                )
+                max_ctx2 = _predictor_max_ctx(jepa2, default=32)
             else:
                 stage2 = jepa2 = enc_cache = dec_cache = k_prev = u_bar = c_cur = None
                 a_exec_buf = []
@@ -372,8 +389,8 @@ def _gd_landscape_audit(
     planning_compute_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compare true-action cost_gt vs AdamW GD_final, initial ||dC/da||, and cosine similarity."""
-    jepa1 = model.get_level(1)
-    max_ctx = int(getattr(getattr(jepa1.predictor, "predictor", jepa1.predictor), "max_seq_len", 3))
+    jepa1 = _get_level(model, 1)
+    max_ctx = _predictor_max_ctx(jepa1, default=3)
     cost_gt_list, gd_final_list, init_grad_norms, cos_sims = [], [], [], []
 
     def _rollout_cost(z0: torch.Tensor, goal: torch.Tensor, act_seq: torch.Tensor) -> torch.Tensor:
@@ -463,18 +480,19 @@ def _nadijepa_boundary_diagnostics(
     if not getattr(model, "dynamic_chunking", False):
         return {"enabled": False}
 
-    per_level_rates: dict[int, list[float]] = {l: [] for l in range(2, model.num_levels + 1)}
-    per_level_dts: dict[int, list[int]] = {l: [] for l in range(2, model.num_levels + 1)}
+    num_levels = _get_num_levels(model)
+    per_level_rates: dict[int, list[float]] = {l: [] for l in range(2, num_levels + 1)}
+    per_level_dts: dict[int, list[int]] = {l: [] for l in range(2, num_levels + 1)}
     contact_hits, contact_total = 0, 0
     bg_hits, bg_total = 0, 0
 
     all_rope = all(
-        bool(getattr(getattr(model.get_level(lvl).predictor, "predictor", None), "use_rope", False))
-        for lvl in range(1, model.num_levels + 1)
+        bool(getattr(getattr(_get_level(model, lvl).predictor, "predictor", None), "use_rope", False))
+        for lvl in range(1, num_levels + 1)
     )
     max_pos = min(
-        int(getattr(getattr(model.get_level(lvl).predictor, "predictor", None), "max_seq_len", 32))
-        for lvl in range(1, model.num_levels + 1)
+        _predictor_max_ctx(_get_level(model, lvl), default=32)
+        for lvl in range(1, num_levels + 1)
     )
 
     for idx_ep, (pix, act, st) in enumerate(zip(ep_pixels, ep_actions_raw, ep_states)):
@@ -498,7 +516,7 @@ def _nadijepa_boundary_diagnostics(
             if pro is not None:
                 batch_in["proprio_level1"] = pro[w_start:w_end].unsqueeze(0)
             out = model.forward_dynamic_chunking(batch_in)
-            for lvl in range(2, model.num_levels + 1):
+            for lvl in range(2, num_levels + 1):
                 per_level_rates[lvl].append(float(out[f"boundary_rate_level{lvl}"].item()))
                 dt = out[f"chunk_dt_{lvl}"][0]
                 tm = out[f"trans_mask_{lvl}"][0]
@@ -522,7 +540,7 @@ def _nadijepa_boundary_diagnostics(
                     bg_total += int((~onset).sum())
 
     levels_summary = {}
-    for lvl in range(2, model.num_levels + 1):
+    for lvl in range(2, num_levels + 1):
         dts = per_level_dts[lvl]
         hist_counts: dict[str, int] = {}
         for d in dts:
@@ -578,7 +596,8 @@ def run_probe_latents(
     ep_targets: dict[str, list[np.ndarray]] = {}
     ep_feats: list[dict[int, dict[str, torch.Tensor]]] = []
 
-    jepa1 = model.get_level(1)
+    num_levels = _get_num_levels(model)
+    jepa1 = _get_level(model, 1)
     needs_proprio = hasattr(jepa1.encoder, "pixel_encoder") and hasattr(jepa1.encoder, "proprio_encoder")
     with h5py.File(h5_path, "r") as f:
         ep_lens = f["ep_len"][:]
@@ -642,7 +661,7 @@ def run_probe_latents(
     n_used = len(ep_feats)
     split = max(1, n_used // 2)
     probes: dict[str, Any] = {}
-    for lvl in range(1, model.num_levels + 1):
+    for lvl in range(1, num_levels + 1):
         probes[f"level{lvl}"] = {}
         for rep_kind in ("pre_proj", "post_proj"):
             X_tr = np.concatenate(
@@ -662,7 +681,7 @@ def run_probe_latents(
     rollout = _compute_rollout_metrics(model, ep_z1, ep_actions_emb, max_horizon=max_horizon)
 
     # 3. Latent-to-spatial goal-distance monotonicity
-    monotonicity = _compute_monotonicity(ep_feats, ep_states, model.num_levels, frameskip=frameskip)
+    monotonicity = _compute_monotonicity(ep_feats, ep_states, num_levels, frameskip=frameskip)
 
     # 4. GD planning-landscape audit
     gd_audit = _gd_landscape_audit(
@@ -686,7 +705,7 @@ def run_probe_latents(
         "checkpoint": str(ckpt_path),
         "dataset": str(h5_path),
         "device": str(dev),
-        "num_levels": int(model.num_levels),
+        "num_levels": int(num_levels),
         "dynamic_chunking": bool(getattr(model, "dynamic_chunking", False)),
         "episodes_evaluated": int(n_used),
         "ridge_probes": probes,

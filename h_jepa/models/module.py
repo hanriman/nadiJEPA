@@ -129,7 +129,7 @@ class Attention(nn.Module):
         drop = self.dropout if self.training else 0.0
         qkv = self.to_qkv(x).chunk(3, dim=-1)  # q, k, v: (B, heads, T, dim_head)
         q, k, v = (rearrange(t, "b t (h d) -> b h t d", h=self.heads) for t in qkv)
-        if self.use_rope:
+        if getattr(self, "use_rope", False):
             q, k = apply_rope_1d(q, k)
         if attn_mask is not None:
             out = F.scaled_dot_product_attention(

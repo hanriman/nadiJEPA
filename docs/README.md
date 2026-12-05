@@ -36,4 +36,6 @@ cd h_jepa
 uv run python main_hjepa.py --config-name pusht_nadijepa_l2 seed=42
 ```
 
-For zero-setup GPU experimentation on Kaggle `T4 x2` with `Hanifanrn/pusht-5k`, open [`notebooks/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle_pusht5k_nadijepa.ipynb).
+For zero-setup GPU experimentation:
+- **Kaggle `T4 x2` (`Hanifanrn/pusht-5k`):** [`notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb)
+- **Google Colab (with Google Drive output):** [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb)
