@@ -123,10 +123,10 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         ast.parse(cell.source, filename=f"kaggle_cell_{idx}")
 
     # Official FourRoom Distractors dataset & operational guardrails
-    assert "jepa-world-models/h-jepa" in full_source
-    assert "fourroom_tp35_d1.h5" in full_source
+    assert "scripts/data/download_dataset.py" in full_source
+    assert "dl_script" not in full_source
+    assert '"fourroom_full"' in full_source
     assert "fourroom_tp35_d1_val.h5" in full_source
-    assert "fourroom_tp35_cross2_goal75_n50_d1.pt" in full_source
     assert "fourroom_nadijepa_l2" in full_source
     assert "USE_OFFICIAL_HJEPA_CKPT = True" in full_source
     assert "MAX_EPOCHS = 7" in full_source
@@ -146,14 +146,17 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert "TCPStore.cpp" in full_source
     assert "memory.used,memory.total" in full_source
 
-    # Separated smoke test vs. actual training cells, per-cell + notebook timing, and final zip cell
+    # Separated pre-run test gate vs. full training cells, per-cell + notebook timing, and final zip cell
     assert "NOTEBOOK_T0" in code_cells[0].source
     assert "cell_timer" in code_cells[0].source
     assert "CELL_TIMINGS" in code_cells[0].source
-    smoke_cells = [c for c in code_cells if "smoke=True" in c.source]
-    train_cells = [c for c in code_cells if "smoke=False" in c.source]
-    assert len(smoke_cells) == 1 and len(train_cells) == 1
-    assert smoke_cells[0] is not train_cells[0]
+    assert "LIMIT_TRAIN_BATCHES = None" in code_cells[0].source
+    assert "LIMIT_VAL_BATCHES = None" in code_cells[0].source
+    assert "RUN_SMOKE_TEST" not in code_cells[0].source
+    test_cells = [c for c in code_cells if "TEST_MODEL_NAME" in c.source and "run_training(" in c.source]
+    train_cells = [c for c in code_cells if "MODEL_NAME," in c.source and "TEST_MODEL_NAME" not in c.source and "run_training(" in c.source]
+    assert len(test_cells) == 1 and len(train_cells) == 1
+    assert test_cells[0] is not train_cells[0]
     assert "zipfile.ZipFile" in code_cells[-1].source
     assert "CELL_TIMINGS" in code_cells[-1].source
     assert "NOTEBOOK_END_UTC" in code_cells[-1].source
@@ -190,15 +193,18 @@ def test_colab_notebook_schema_syntax_and_guardrails():
     for expected in (
         'ARM = "6_nadijepa_l2"',
         'DATASET_MODE = "pusht_full"',
-        'SMOKE_DATASET_MODE = "pusht5k"',
         "USE_OFFICIAL_HJEPA_CKPT = True",
         "CLIP_START_STRIDE = 1",
+        "LIMIT_TRAIN_BATCHES = None",
+        "LIMIT_VAL_BATCHES = None",
         "EVAL_NUM_TASKS = 50",
         'DRIVE_OUTPUT_SUBDIR = "Document/research/nadiJEPA"',
         'PRECISION = "auto"',
         'NUM_WORKERS = "auto"',
     ):
         assert expected in c2, f"Missing expected config knob in Colab Cell 2: {expected}"
+    for clutter in ("RUN_SMOKE_TEST", "SMOKE_DATASET_MODE", "SMOKE_TRAIN_BATCHES", "SMOKE_VAL_BATCHES"):
+        assert clutter not in c2, f"Unexpected smoke config clutter in Colab Cell 2: {clutter}"
 
     # Google Drive project output directory (nadiJEPA, never foveaJEPA)
     assert "Document" in full_source and "research" in full_source and "nadiJEPA" in full_source
@@ -210,21 +216,19 @@ def test_colab_notebook_schema_syntax_and_guardrails():
     assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None
 
     # Operational guardrails
+    assert "scripts/data/download_dataset.py" in full_source
+    assert "dl_script" not in full_source
     assert "jepa-world-models/h-jepa" in full_source
-    assert "Hanifanrn/pusht-5k" in full_source
     assert "https://github.com/hanriman/nadiJEPA.git" in full_source
     assert "if not os.path.exists(VENV_PY):" in full_source
     assert 'env.pop("PYTORCH_CUDA_ALLOC_CONF", None)' in full_source
     assert "GLOBAL_BATCH_SIZE = 128" in full_source
     assert 'DATASET_MODE = "pusht_full"' in full_source
-    assert 'SMOKE_DATASET_MODE = "pusht5k"' in full_source
-    assert "SMOKE_DATA_DIR" in full_source
-    assert "hjepa_data_pusht5k" in full_source
+    assert 'hjepa_data_{DATASET_MODE}' in full_source
     assert "USE_OFFICIAL_HJEPA_CKPT = True" in full_source
     assert "CLIP_START_STRIDE = 1" in full_source
     assert "EVAL_NUM_TASKS = 50" in full_source
     assert '"1a_lewm"' in full_source and '"1a_baseline_l3"' in full_source
-    assert "unzstd" in full_source and '"--rm"' in full_source
     assert "probe_latents.py" in full_source
     assert "lightning_resume/" in full_source
     assert "TCPStore.cpp" in full_source
@@ -232,10 +236,10 @@ def test_colab_notebook_schema_syntax_and_guardrails():
     assert "_host_ram_gib" in full_source and "_host_mem_status" in full_source
     assert "loader.pin_memory=" in full_source
 
-    smoke_cells = [c for c in code_cells if "smoke=True" in c.source]
-    train_cells = [c for c in code_cells if "smoke=False" in c.source]
-    assert len(smoke_cells) == 1 and len(train_cells) == 1
-    assert smoke_cells[0] is not train_cells[0]
+    test_cells = [c for c in code_cells if "TEST_MODEL_NAME" in c.source and "run_training(" in c.source]
+    train_cells = [c for c in code_cells if "MODEL_NAME," in c.source and "TEST_MODEL_NAME" not in c.source and "run_training(" in c.source]
+    assert len(test_cells) == 1 and len(train_cells) == 1
+    assert test_cells[0] is not train_cells[0]
     assert "zipfile.ZipFile" in code_cells[-1].source
     assert "CELL_TIMINGS" in code_cells[-1].source
     assert "FRACTION_TRAIN_TIMES" in code_cells[-1].source
@@ -554,3 +558,79 @@ def test_probe_latents_fourroom_distractors_teleport_immunity(tmp_path: Path):
     tp = report["nadijepa_boundaries"]["distractor_teleport_immunity"]
     assert tp["teleport_frames"] > 0
     assert tp["non_teleport_frames"] > 0
+
+
+def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Path):
+    """Verify scripts/data/download_dataset.py across fourroom, pusht5k, pusht_full, official ckpt, and SHA-256."""
+    import hashlib
+    from scripts.data.download_dataset import download_dataset_assets, verify_sha256sums
+
+    script_src = (ROOT / "scripts" / "data" / "download_dataset.py").read_text()
+    for forbidden in ("HF_TOKEN", "UserSecretsClient", "HfApi"):
+        assert forbidden not in script_src
+    assert re.search(r"hf_[A-Za-z0-9]{20,}", script_src) is None
+    assert "unzstd" in script_src and '"--rm"' in script_src
+
+    calls: list[tuple[str, str, str]] = []
+
+    def _fake_download(*, repo_id: str, repo_type: str, filename: str, local_dir: str):
+        calls.append((repo_id, repo_type, filename))
+        dst = Path(local_dir) / filename
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if filename == "SHA256SUMS":
+            lines = []
+            for p in sorted(Path(local_dir).glob("*.h5")):
+                digest = hashlib.sha256(p.read_bytes()).hexdigest()
+                lines.append(f"{digest}  {p.name}")
+            dst.write_text("\n".join(lines) + "\n")
+        elif filename.endswith(".h5") and "pusht" in filename:
+            with h5py.File(dst, "w") as f:
+                st = np.zeros((10, 7), dtype=np.float32)
+                st[:, 4] = np.linspace(-1.0, 1.0, 10, dtype=np.float32)
+                f.create_dataset("state", data=st)
+        else:
+            dst.write_bytes(b"stub-bytes")
+        return str(dst)
+
+    # 1. FourRoom full + official ckpt + skip_train_h5
+    fr_data = tmp_path / "fr_data"
+    fr_assets = tmp_path / "fr_assets"
+    fr_ckpts = tmp_path / "fr_ckpts"
+    download_dataset_assets(
+        env="fourroom",
+        dataset_mode="fourroom_full",
+        data_dir=fr_data,
+        assets_dir=fr_assets,
+        ckpt_store=fr_ckpts,
+        official_ckpt="fourroom_hjepa_l2",
+        seed=42,
+        skip_train_h5=True,
+        downloader=_fake_download,
+    )
+    assert ("jepa-world-models/h-jepa", "model", "fourroom/fourroom_hjepa_l2/seed42/fourroom_hjepa_l2_object.ckpt") in calls
+    assert ("jepa-world-models/h-jepa", "model", "fourroom/fourroom_hjepa_l2/seed42/normalizer.pt") in calls
+    assert ("jepa-world-models/h-jepa", "dataset", "fourroom_tp35_d1_val.h5") in calls
+    assert ("jepa-world-models/h-jepa", "dataset", "fourroom_tp35_d1.h5") not in calls
+    assert ("jepa-world-models/h-jepa", "dataset", "eval_trajs/fourroom/fourroom_tp35_cross2_goal75_n50_d1.pt") in calls
+
+    # Corrupt checksum must raise ValueError
+    (fr_data / "fourroom_tp35_d1_val.h5").write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_sha256sums(fr_data)
+
+    # 2. Push-T pusht5k auto-adds block_ori
+    calls.clear()
+    pt_data = tmp_path / "pt5k_data"
+    pt_assets = tmp_path / "pt_assets"
+    download_dataset_assets(
+        env="pusht",
+        dataset_mode="pusht5k",
+        data_dir=pt_data,
+        assets_dir=pt_assets,
+        downloader=_fake_download,
+    )
+    assert ("Hanifanrn/pusht-5k", "dataset", "pusht_expert_train.h5") in calls
+    assert ("Hanifanrn/pusht-5k", "dataset", "pusht_expert_val.h5") in calls
+    assert ("jepa-world-models/h-jepa", "dataset", "eval_trajs/pusht/goal_offset_75_val.pt") in calls
+    with h5py.File(pt_data / "pusht_expert_train.h5", "r") as f:
+        assert "block_ori" in f and f["block_ori"].shape == (10, 2)

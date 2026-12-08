@@ -18,7 +18,7 @@ uv run pytest tests/test_routing_and_ratio_upgrades.py -v
 
 ---
 
-## Test Matrix (83 Tests)
+## Test Matrix (84 Tests)
 
 | Phase | Test File | What It Verifies |
 | :---: | :--- | :--- |
@@ -37,5 +37,5 @@ uv run pytest tests/test_routing_and_ratio_upgrades.py -v
 
 ## CPU vs. GPU Notes
 
-- All 82 core tests run on CPU in ~65 seconds (using `gloo` DDP and the pure-PyTorch Mamba-2 backend).
+- All 83 core tests run on CPU in ~65 seconds (using `gloo` DDP and the pure-PyTorch Mamba-2 backend).
 - `test_mamba2_cuda_vs_pytorch_parity_if_available` automatically runs on Ampere+ CUDA GPUs with `mamba-ssm` installed and skips cleanly on CPU / Turing T4.

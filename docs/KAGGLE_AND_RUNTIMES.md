@@ -27,8 +27,8 @@ Use the turnkey notebook **[`notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb`](.
 4. **Notebook Flow (Separated Smoke Gate, Actual Training, Per-Cell Timing & Final Zip):**
    - **Cell 1 (Start Timer & Config):** Records `NOTEBOOK_T0` / UTC start timestamp, defines `cell_timer()` / `CELL_TIMINGS`, and selects `ARM` (defaults to `"6_nadijepa_l2"`; one-line switch for official Arm 1a `"1a_lewm"`, `"1a_baseline_l2"`, `"1a_baseline_l3"` with `USE_OFFICIAL_HJEPA_CKPT = True`, mandatory controls `"1b_varclip_l2"`, `"1b_varclip_l3"`, `"6_nadijepa_l3"`, and ablations `"2_no_adaln_l2"` through `"5_every_step_replan_l2"` — Arm 5 automatically reuses Arm 6's trained checkpoint directory and writes to a separate `planning_eval_everystep_*` folder).
    - **Cells 2–5:** Clone repo & idempotent `uv` setup, pre-flight `pytest` gate, download official FourRoom HDF5 + 50-task eval trajectories from `jepa-world-models/h-jepa`, and define shared `run_training()` / `run_eval_and_xray()` helpers.
-   - **Cell 6 (Smoke Test Run):** Separated 1-epoch smoke gate (`100` train batches, `2` eval tasks, `8` probe episodes) into an isolated `*_smoke` directory (`RUN_SMOKE_TEST = True` by default; set `False` or skip Cell 6 to jump directly to Cell 7).
-   - **Cell 7 (Actual Full Training):** Full 7-epoch FourRoom Distractors run (`CLIP_START_STRIDE = 5` applied consistently across Arm 1a and Arms 1b/6 to fit cleanly in one 12h Kaggle `T4 x2` session, `GLOBAL_BATCH_SIZE = 128`; set `CLIP_START_STRIDE = 1` for dense paper-parity sliding windows).
+   - **Cell 6 (Pre-Run Test Gate):** Self-contained 1-epoch sanity check (`100` train batches, `10` val batches, `2` eval tasks, `8` probe episodes) in an isolated `*_test` directory before full training (skip Cell 6 manually to jump straight to Cell 7; automatically skipped when `SKIP_TRAINING = True`).
+   - **Cell 7 (Full Training):** Full 7-epoch FourRoom Distractors run over 100% of batches per epoch (or capped via `LIMIT_TRAIN_BATCHES` / `LIMIT_VAL_BATCHES`; `CLIP_START_STRIDE = 5` applied consistently across Arm 1a and Arms 1b/6 to fit cleanly in one 12h Kaggle `T4 x2` session, `GLOBAL_BATCH_SIZE = 128`; set `CLIP_START_STRIDE = 1` for dense paper-parity sliding windows).
    - **Cell 8 (Full Eval & X-Ray):** Sharded 2-GPU FourRoom planning eval (`EVAL_NUM_TASKS = 50`, toggleable to `20`) + Offline Latent X-Ray (`probe_latents.py` with FourRoom `xy`/`distractor0_xy`/`min_distractor_dist` probes and distractor-teleport boundary immunity).
    - **Cell 9 (Final Zip & Timing Summary):** Packages the lean artifact `.zip` (including `logs/train*.log` and `logs/eval*.log`, excluding `*_epoch_*_object.ckpt`, `last.ckpt`, and `lightning_resume/*`) and prints notebook start/end timestamps plus every cell's wall-clock duration.
 5. **What the notebook & training loop enforce automatically:**
@@ -43,7 +43,7 @@ Use the turnkey notebook **[`notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb`](.
 
 > **Recommended 3-Arm Kaggle Order (FourRoom Distractors):**
 > 1. Run `ARM = "6_nadijepa_l2"` end-to-end (`Cell 6` smoke gate → `Cell 7` 7-epoch train → `Cell 8` 50-task sharded eval + X-Ray → `Cell 9` `.zip`).
-> 2. Switch to `ARM = "5_every_step_replan_l2"` with `RUN_SMOKE_TEST = False` and `SKIP_TRAINING = True` (automatically reuses Arm 6's trained checkpoint for zero-training eval/compute comparison).
+> 2. Switch to `ARM = "5_every_step_replan_l2"` with `SKIP_TRAINING = True` (automatically reuses Arm 6's trained checkpoint for zero-training eval/compute comparison and skips Cell 6).
 > 3. Run `ARM = "1b_varclip_l2"` as the fixed-stride variable-clip control (`7` epochs), and evaluate `ARM = "1a_baseline_l2"` with `USE_OFFICIAL_HJEPA_CKPT = True` (0 training compute). Download each Cell 9 `.zip` archive before the 12-hour session expires.
 
 ---
@@ -52,9 +52,9 @@ Use the turnkey notebook **[`notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb`](.
 
 Use the turnkey Colab notebook **[`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb)** (no tokens or secrets required):
 
-- Mounts Google Drive in Cell 1 and stores all persistent checkpoints, eval metrics, Latent X-Ray reports, logs, and lean `.zip` archives under `/content/drive/MyDrive/Document/research/nadiJEPA` (`ckpts/` and `artifacts/`), while keeping `.h5` datasets on fast local Colab SSD (`/content/hjepa_data`).
-- Defaults to `DATASET_MODE = "pusht_full"` (the original 18,487-episode `quentinll/lewm-pusht` + `jepa-world-models/h-jepa` dataset, `CLIP_START_STRIDE = 1`, `EVAL_NUM_TASKS = 50`) for full training and apples-to-apples comparison against the H-JEPA paper.
-- Defaults to `SMOKE_DATASET_MODE = "pusht5k"` so the Cell 8 smoke gate (`RUN_SMOKE_TEST = True`) can run quickly on `Hanifanrn/pusht-5k` in an isolated SSD directory (`/content/hjepa_data_pusht5k`) without colliding with `pusht_full` (and if `SKIP_TRAINING = True`, skips downloading `pusht_full` entirely!). Set `SMOKE_DATASET_MODE = "match"` to reuse `DATASET_MODE` for both smoke and full training with zero extra download, or set `DATASET_MODE = "pusht5k"` to run both smoke and full training on `pusht-5k`.
+- Mounts Google Drive in Cell 1 and stores all persistent checkpoints, eval metrics, Latent X-Ray reports, logs, and lean `.zip` archives under `/content/drive/MyDrive/Document/research/nadiJEPA` (`ckpts/` and `artifacts/`), while keeping `.h5` datasets on fast local Colab SSD (`/content/hjepa_data_{DATASET_MODE}`).
+- Single clean `DATASET_MODE` selector: defaults to `"pusht_full"` (original 18,487-episode `quentinll/lewm-pusht` + `jepa-world-models/h-jepa`, `CLIP_START_STRIDE = 1`, `EVAL_NUM_TASKS = 50`) for full training; switch to `"pusht5k"` (`Hanifanrn/pusht-5k`) for a fast 5,000-episode test/prototype run (stored in a separate SSD folder so switching modes never collides).
+- Full training runs 100% of batches per epoch by default (`LIMIT_TRAIN_BATCHES = None`, `LIMIT_VAL_BATCHES = None`), preceded by a self-contained **Cell 8 Pre-Run Test Gate** (`1` epoch, `100` train batches, `10` val batches, `2` eval tasks) that you can run before Cell 9 or skip directly.
 - Defaults to `USE_OFFICIAL_HJEPA_CKPT = True`: selecting `"1a_lewm"`, `"1a_baseline_l2"`, or `"1a_baseline_l3"` automatically downloads the official pretrained checkpoint + `normalizer.pt` from `jepa-world-models/h-jepa`, skips training (0 training compute), and skips downloading the training HDF5.
 
 For manual CLI runs on Colab:

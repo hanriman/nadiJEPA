@@ -34,7 +34,7 @@ uv run pytest tests/ -v
 
 ### Turnkey Cloud Notebooks
 - **Kaggle `T4 x2` (Official FourRoom Distractors):** [`notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb`](notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb)
-- **Google Colab (`T4` / `L4` / `A100` + Drive, Official Push-T + `pusht5k` smoke option):** [`notebooks/colab/colab_pusht_nadijepa.ipynb`](notebooks/colab/colab_pusht_nadijepa.ipynb)
+- **Google Colab (`T4` / `L4` / `A100` + Drive, Official Push-T or `pusht5k`):** [`notebooks/colab/colab_pusht_nadijepa.ipynb`](notebooks/colab/colab_pusht_nadijepa.ipynb)
 
 ---
 
