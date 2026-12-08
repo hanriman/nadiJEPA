@@ -42,8 +42,8 @@ def _write_varlen_h5(path: Path, ep_lengths: list[int], img_size: int = 16) -> N
 
 def test_zero_percent_pusht_episode_rejection_at_l2_l3(tmp_path: Path):
     # Push-T L=3 fixed span requires (4-1)*2*2 + 1 = 13 L1 frames = 65 raw steps.
-    # Construct 20 episodes where 45% (9/20) are 25..60 steps long (< 65).
-    ep_lengths = [25, 30, 35, 40, 45, 50, 55, 60, 62] + [80, 90, 100, 120, 150, 180, 200, 95, 110, 130, 175]
+    # Construct 20 episodes where 45% (9/20) are 20..62 steps long (< 65), including exact min_span=20 at ep=1.
+    ep_lengths = [25, 20, 35, 40, 45, 50, 55, 60, 62] + [80, 90, 100, 120, 150, 180, 200, 95, 110, 130, 175]
     _write_varlen_h5(tmp_path / "pusht_mix.h5", ep_lengths)
 
     level_cfg = {
@@ -94,8 +94,12 @@ def test_zero_percent_pusht_episode_rejection_at_l2_l3(tmp_path: Path):
         clip_start_stride=5,
         **level_cfg,
     )
-    assert len({ep for ep, _ in ds_strided.clip_indices}) == len(ep_lengths)
+    assert len({int(ep) for ep, _ in ds_strided.clip_indices}) == len(ep_lengths)
     assert len(ds_strided) < len(ds_var)
+    # Phase rotation (ep % clip_start_stride) covers all 5 sub-frameskip phases while preserving exact-span ep=1
+    assert {int(start) % 5 for _, start in ds_strided.clip_indices} == {0, 1, 2, 3, 4}
+    ep1_starts = [int(start) for ep, start in ds_strided.clip_indices if int(ep) == 1]
+    assert ep1_starts == [0]
 
     # Check right-aligned padding & boolean valid_mask on a short episode (ep 0, len=25 -> 5 L1 frames)
     sample = ds_var[0]

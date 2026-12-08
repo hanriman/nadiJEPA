@@ -334,6 +334,20 @@ def test_fit_output_detaches_non_loss_tensors_and_drops_pixels():
     out_base["loss"].backward()
     assert all(p.grad is not None for p in m_base.parameters() if p.requires_grad)
 
+    with torch.no_grad():
+        val_base = hjepa_forward(
+            mod_base,
+            {
+                "pixels_level1": torch.randn(4, 7, 3, 32, 32),
+                "action_level1": torch.randn(4, 7, 10),
+            },
+            "validate",
+            cfg_base,
+            normalize_batch=lambda b: None,
+        )
+    assert "pixels_level1" not in val_base
+    assert all(not v.requires_grad for v in val_base.values() if torch.is_tensor(v))
+
     # 2) NadiJEPA (dynamic_chunking=True)
     cfg_nadi = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
     m_nadi, l_nadi = create_world_model(cfg_nadi)
@@ -351,3 +365,18 @@ def test_fit_output_detaches_non_loss_tensors_and_drops_pixels():
     assert out_nadi["h_dense_2"].requires_grad is False
     out_nadi["loss"].backward()
     assert all(p.grad is not None for p in m_nadi.parameters() if p.requires_grad)
+
+    with torch.no_grad():
+        val_nadi = hjepa_forward(
+            mod_nadi,
+            {
+                "pixels_level1": torch.randn(4, 12, 3, 32, 32),
+                "action_level1": torch.randn(4, 12, 10),
+                "valid_mask_level1": torch.ones(4, 12, dtype=torch.bool),
+            },
+            "validate",
+            cfg_nadi,
+            normalize_batch=lambda b: None,
+        )
+    assert "pixels_level1" not in val_nadi
+    assert all(not v.requires_grad for v in val_nadi.values() if torch.is_tensor(v))

@@ -455,7 +455,9 @@ class ExperimentRunner:
         self.train_step_limit = parse_step_limit(train_steps_per_epoch, "TRAIN_STEPS_PER_EPOCH")
         self.val_step_limit = parse_step_limit(val_steps_per_epoch, "VAL_STEPS_PER_EPOCH")
         self.clip_start_stride = int(
-            (1 if platform == "colab" else 5) if clip_start_stride is None else clip_start_stride
+            (5 if self.spec.is_varclip_or_nadi else 1)
+            if clip_start_stride is None
+            else clip_start_stride
         )
         self.global_batch_size = int(global_batch_size)
         self.eval_num_tasks = int(eval_num_tasks)

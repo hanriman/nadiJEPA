@@ -90,7 +90,7 @@ def _colab_config_source(spec: ArmSpec) -> str:
                 f"MAX_EPOCHS = {spec.default_epochs}                 # Used only when TRAIN_FROM_SCRATCH = True",
                 'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
                 'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
-                "CLIP_START_STRIDE = 1          # 1 (paper parity) | 5 (5x fewer clips/epoch)",
+                "CLIP_START_STRIDE = 1          # 1 (exact original H-JEPA T1=7 paper setting)",
                 "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (keep 128 for SIGReg parity)",
             ]
         )
@@ -102,7 +102,7 @@ def _colab_config_source(spec: ArmSpec) -> str:
                 f"MAX_EPOCHS = {spec.default_epochs}                 # {spec.default_epochs} (Push-T standard) | 1 (quick test)",
                 'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
                 'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
-                "CLIP_START_STRIDE = 1          # 1 (paper parity) | 5 (5x fewer clips/epoch)",
+                "CLIP_START_STRIDE = 5          # 5 (compute-matched to H-JEPA T1=7 & 5x faster) | 1 (dense)",
                 "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (keep 128 for SIGReg parity)",
                 "SKIP_TRAINING = False          # True to skip training and evaluate an existing checkpoint on Drive",
             ]
@@ -383,7 +383,7 @@ def _kaggle_config_source(spec: ArmSpec) -> str:
                 f"MAX_EPOCHS = {spec.default_epochs}                 # Used only when TRAIN_FROM_SCRATCH = True",
                 'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
                 'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
-                "CLIP_START_STRIDE = 5          # 5 fits inside one 12h Kaggle T4 x2 session (set 1 for dense sliding windows)",
+                "CLIP_START_STRIDE = 1          # 1 (exact original H-JEPA T1=7 paper setting)",
                 "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (64/GPU x 2 T4s = 128)",
             ]
         )
@@ -395,7 +395,7 @@ def _kaggle_config_source(spec: ArmSpec) -> str:
                 f"MAX_EPOCHS = {spec.default_epochs}                 # {spec.default_epochs} (FourRoom standard) | 1 (quick test)",
                 'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
                 'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
-                "CLIP_START_STRIDE = 5          # 5 fits 7 epochs inside one 12h Kaggle T4 x2 session (set 1 for dense sliding windows)",
+                "CLIP_START_STRIDE = 5          # 5 (compute-matched to H-JEPA T1=7 & fits one 12h Kaggle T4 x2 session) | 1 (dense)",
                 "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (64/GPU x 2 T4s = 128)",
                 "SKIP_TRAINING = False          # True for eval-only (optionally with RESUME_FROM_KAGGLE_INPUT)",
             ]

@@ -34,7 +34,7 @@ uv run pytest tests/ -v
 
 ### Turnkey Per-Arm Cloud Notebooks (Numbered `01`–`12` in Run Order)
 - **Kaggle `T4 x2` — Official FourRoom Distractors (`01`–`12`):** [`notebooks/kaggle/fourroom/`](notebooks/kaggle/fourroom/) (start top-to-bottom: [`01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/kaggle/fourroom/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/kaggle/fourroom/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/kaggle/fourroom/04_baseline_l2.ipynb))
-- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (`01`–`12`):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (start top-to-bottom: [`01_nadijepa_l2.ipynb`](notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/colab/pusht/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/colab/pusht/04_baseline_l2.ipynb))
+- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (`01`–`12`):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (lean core matrix: [`01_nadijepa_l2.ipynb`](notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/colab/pusht/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/colab/pusht/04_baseline_l2.ipynb); defaults to compute-fair `CLIP_START_STRIDE = 5` on `T1 = 32` arms)
 
 ---
 

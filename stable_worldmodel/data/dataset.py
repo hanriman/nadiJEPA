@@ -75,7 +75,10 @@ class HDF5Dataset:
         for ep, length in enumerate(self.lengths):
             length_i = int(length)
             if length_i >= span:
-                starts = np.arange(0, length_i - span + 1, self.clip_start_stride, dtype=np.int32)
+                max_start = length_i - span
+                phase = (ep % self.clip_start_stride) if self.clip_start_stride > 1 else 0
+                start0 = phase if phase <= max_start else 0
+                starts = np.arange(start0, max_start + 1, self.clip_start_stride, dtype=np.int32)
                 ep_chunks.append(np.full(starts.shape, ep, dtype=np.int32))
                 start_chunks.append(starts)
         if ep_chunks:

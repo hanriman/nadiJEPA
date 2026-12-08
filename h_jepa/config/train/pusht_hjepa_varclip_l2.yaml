@@ -10,7 +10,7 @@ data:
     variable_length: true
     max_level1_frames: 32
     min_level1_frames: 4
-    clip_start_stride: 1
+    clip_start_stride: 5
 
 trainer:
   precision: auto

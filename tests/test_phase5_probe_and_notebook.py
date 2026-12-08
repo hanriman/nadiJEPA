@@ -176,6 +176,9 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
             assert "GLOBAL_BATCH_SIZE = 128" in code_cells[0].source
         if spec.arm_kind == "official_1a":
             assert "TRAIN_FROM_SCRATCH = False" in code_cells[0].source
+            assert "CLIP_START_STRIDE = 1" in code_cells[0].source
+        elif spec.arm_kind == "trainable":
+            assert "CLIP_START_STRIDE = 5" in code_cells[0].source
 
 
 def test_colab_notebook_schema_syntax_and_guardrails():
@@ -251,6 +254,9 @@ def test_colab_notebook_schema_syntax_and_guardrails():
             assert 'NUM_WORKERS = "auto"' in c2
         if spec.arm_kind == "official_1a":
             assert "TRAIN_FROM_SCRATCH = False" in c2
+            assert "CLIP_START_STRIDE = 1" in c2
+        elif spec.arm_kind == "trainable":
+            assert "CLIP_START_STRIDE = 5" in c2
         if spec.is_nadi:
             assert "THRESHOLD_MULTIPLIER = 1.0" in c2
 
@@ -435,6 +441,7 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
             assert cfg.level1.predictor.use_rope is True
             assert cfg.level2.predictor.use_rope is True
             assert float(cfg.level2.lr) == pytest.approx(1.5e-5)
+            assert int(cfg.data.dataset.clip_start_stride) == 5
             if "nadijepa" in name:
                 assert float(cfg.nadijepa.ratio_weight) == pytest.approx(0.02)
                 assert cfg.nadijepa.calibrate_thresholds is True

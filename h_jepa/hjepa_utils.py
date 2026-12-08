@@ -330,15 +330,15 @@ def _nadijepa_forward(self, batch, stage, cfg):
 
 
 def _finalize_fit_output(output: dict, stage: str) -> dict:
-    """Release raw pixel tensors and intermediate autograd graphs from fit outputs."""
-    if stage != "fit":
+    """Release raw pixel tensors and intermediate autograd graphs from train/val outputs."""
+    if stage not in ("fit", "validate"):
         return output
     for key in list(output.keys()):
         if key == "pixels" or key.startswith("pixels_"):
             output.pop(key, None)
             continue
         val = output[key]
-        if key != "loss" and torch.is_tensor(val):
+        if (stage == "validate" or key != "loss") and torch.is_tensor(val):
             output[key] = val.detach()
     return output
 
