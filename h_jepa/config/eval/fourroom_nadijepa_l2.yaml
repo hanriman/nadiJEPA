@@ -1,0 +1,29 @@
+# FourRoom Distractors: NadiJEPA 2-level event-space hierarchical planning.
+defaults:
+- fourroom_l2
+- _self_
+
+nadi_plan:
+  h_cap: 12
+  sigma_dur: 1.5
+  tau_temp: 0.25
+  surprise_kappa: 3.0
+  every_step_replan: false
+  threshold_multiplier: 1.0
+  eval_calibration_dataset: null
+  eval_calibration_clips: 256
+
+hierarchical_plan_config:
+  receding_horizon: 1
+  level1:
+    horizon: 4
+    pre_decay_horizon: 4
+    action_block: 5
+    cost_last_n: 2
+    action_cost_weight: 0.0
+  level2:
+    horizon: 12
+    action_block: 1
+    action_dim: 4
+    cost_last_n: 1
+    horizon_one_goal_cost_space: upper

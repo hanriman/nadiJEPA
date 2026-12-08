@@ -491,8 +491,13 @@ def _ddp_ratio_uneven_worker(rank: int, world_size: int, init_file: str, out_fil
 
         loss, emp_rate = compression_ratio_loss(p, b, valid_mask=vm, target_ratio=2.0)
         loss.backward()
+        grad_norm = float(p.grad.norm().item()) if p.grad is not None else 0.0
         torch.save(
-            {"loss": float(loss.item()), "emp_rate": float(emp_rate.item())},
+            {
+                "loss": float(loss.item()),
+                "emp_rate": float(emp_rate.item()),
+                "grad_norm": grad_norm,
+            },
             f"{out_file}.rank{rank}",
         )
     finally:
@@ -508,8 +513,12 @@ def test_ddp_compression_ratio_loss_uneven_rank_t1_no_deadlock(tmp_path: Path):
     # Rank 1 has 8 transition positions with 3 boundaries -> global F_l = 3 / 8 = 0.375
     assert r0["emp_rate"] == pytest.approx(0.375)
     assert r1["emp_rate"] == pytest.approx(0.375)
-    assert r0["loss"] == pytest.approx(0.0)
+    # Upgrade 2 global count sync: both ranks compute the identical global scalar loss,
+    # while Rank 0 (T == 1) contributes zero local gradient.
+    assert r0["loss"] == pytest.approx(r1["loss"], rel=1e-5, abs=1e-6)
     assert math.isfinite(r1["loss"]) and r1["loss"] > 0.0
+    assert r0["grad_norm"] == pytest.approx(0.0)
+    assert r1["grad_norm"] > 0.0
 
 
 def _ddp_chunked_vit_uneven_worker(rank: int, world_size: int, init_file: str, out_file: str):

@@ -144,13 +144,19 @@ def _ridge_probe(
     y_val: np.ndarray,
 ) -> dict[str, float]:
     """Episode-disjoint closed-form RidgeCV returning variance-weighted R^2, NMSE, and macro NMSE."""
-    if X_train.shape[0] < 4 or X_val.shape[0] < 4:
+    y_tr_2d = y_train if y_train.ndim == 2 else y_train[:, None]
+    y_va_2d = y_val if y_val.ndim == 2 else y_val[:, None]
+    tr_ok = np.isfinite(X_train).all(axis=1) & np.isfinite(y_tr_2d).all(axis=1)
+    va_ok = np.isfinite(X_val).all(axis=1) & np.isfinite(y_va_2d).all(axis=1)
+    X_tr, y_tr = X_train[tr_ok], y_train[tr_ok]
+    X_va, y_va = X_val[va_ok], y_val[va_ok]
+    if X_tr.shape[0] < 4 or X_va.shape[0] < 4:
         return {"r2": float("nan"), "nmse": float("nan"), "macro_nmse": float("nan")}
     alphas = np.logspace(-3, 4, 15)
     reg = RidgeCV(alphas=alphas)
-    reg.fit(X_train, y_train)
-    pred = reg.predict(X_val)
-    y_v = y_val if y_val.ndim == 2 else y_val[:, None]
+    reg.fit(X_tr, y_tr)
+    pred = reg.predict(X_va)
+    y_v = y_va if y_va.ndim == 2 else y_va[:, None]
     p_v = pred if pred.ndim == 2 else pred[:, None]
     col_mse = np.mean((p_v - y_v) ** 2, axis=0)
     col_var = np.var(y_v, axis=0)
@@ -475,8 +481,9 @@ def _nadijepa_boundary_diagnostics(
     ep_actions_raw: list[torch.Tensor],
     ep_states: list[np.ndarray],
     ep_proprios: list[torch.Tensor] | None = None,
+    ep_distractors: list[np.ndarray] | None = None,
 ) -> dict[str, Any]:
-    """Compute empirical boundary rate F_l, chunk duration histograms, and Push-T contact alignment."""
+    """Compute empirical boundary rate F_l, chunk duration histograms, Push-T contact alignment, and FourRoom distractor teleport immunity."""
     if not getattr(model, "dynamic_chunking", False):
         return {"enabled": False}
 
@@ -485,6 +492,8 @@ def _nadijepa_boundary_diagnostics(
     per_level_dts: dict[int, list[int]] = {l: [] for l in range(2, num_levels + 1)}
     contact_hits, contact_total = 0, 0
     bg_hits, bg_total = 0, 0
+    tp_hits, tp_total = 0, 0
+    nontp_hits, nontp_total = 0, 0
 
     all_rope = all(
         bool(getattr(getattr(_get_level(model, lvl).predictor, "predictor", None), "use_rope", False))
@@ -500,6 +509,7 @@ def _nadijepa_boundary_diagnostics(
         if T < 4:
             continue
         pro = ep_proprios[idx_ep] if ep_proprios is not None and idx_ep < len(ep_proprios) else None
+        dist_xy = ep_distractors[idx_ep] if ep_distractors is not None and idx_ep < len(ep_distractors) else None
         # When RoPE is enabled on all levels, evaluate full episodes without artificial window resets.
         win_size = T if all_rope else max_pos
         for w_start in range(0, T, win_size):
@@ -523,12 +533,13 @@ def _nadijepa_boundary_diagnostics(
                 valid_dts = dt[tm].detach().cpu().tolist()
                 per_level_dts[lvl].extend(int(x) for x in valid_dts)
 
+            b2 = out["router_b_2"][0, 1:T_use].detach().cpu().numpy().astype(bool)
+
             # Contact/block-motion onset alignment on Push-T (state[:, 2:4] is block_xy when dim >= 4)
             if st.shape[-1] >= 4 and T_use >= 4:
                 block_xy = st[w_start:w_end, 2:4]
                 disp = np.linalg.norm(np.diff(block_xy, axis=0), axis=-1)  # (T_use - 1,)
                 moving = disp > 1e-3
-                b2 = out["router_b_2"][0, 1:T_use].detach().cpu().numpy().astype(bool)
                 onset = np.zeros_like(moving)
                 onset[0] = moving[0]
                 onset[1:] = moving[1:] != moving[:-1]
@@ -539,13 +550,31 @@ def _nadijepa_boundary_diagnostics(
                     bg_hits += int(b2[~onset].sum())
                     bg_total += int((~onset).sum())
 
+            # Distractor-teleport immunity on FourRoom Distractors (distractor0_xy jumps > 25 px)
+            if dist_xy is not None and dist_xy.shape[-1] >= 2 and T_use >= 4:
+                d_win = dist_xy[w_start:w_end, :2]
+                pair_valid = np.isfinite(d_win[:-1]).all(axis=-1) & np.isfinite(d_win[1:]).all(axis=-1)
+                d_disp = np.linalg.norm(np.diff(np.nan_to_num(d_win, nan=0.0), axis=0), axis=-1)
+                tp = pair_valid & (d_disp > 25.0)
+                non_tp = pair_valid & (~tp)
+                if tp.any():
+                    tp_hits += int(b2[tp].sum())
+                    tp_total += int(tp.sum())
+                if non_tp.any():
+                    nontp_hits += int(b2[non_tp].sum())
+                    nontp_total += int(non_tp.sum())
+
     levels_summary = {}
     for lvl in range(2, num_levels + 1):
         dts = per_level_dts[lvl]
         hist_counts: dict[str, int] = {}
         for d in dts:
             hist_counts[str(d)] = hist_counts.get(str(d), 0) + 1
+        stage = model.get_dc_stage(lvl)
+        tau_buf = getattr(stage.router, "tau", None)
+        tau_val = float(tau_buf.item()) if torch.is_tensor(tau_buf) else 0.5
         levels_summary[f"level{lvl}"] = {
+            "tau": tau_val,
             "mean_boundary_rate": float(np.mean(per_level_rates[lvl])) if per_level_rates[lvl] else float("nan"),
             "mean_chunk_dt": float(np.mean(dts)) if dts else float("nan"),
             "std_chunk_dt": float(np.std(dts)) if dts else float("nan"),
@@ -554,7 +583,7 @@ def _nadijepa_boundary_diagnostics(
             "dt_histogram": dict(sorted(hist_counts.items(), key=lambda kv: int(kv[0]))),
         }
 
-    return {
+    result: dict[str, Any] = {
         "enabled": True,
         "levels": levels_summary,
         "contact_alignment": {
@@ -564,6 +593,14 @@ def _nadijepa_boundary_diagnostics(
             "background_frames": int(bg_total),
         },
     }
+    if tp_total > 0 or nontp_total > 0:
+        result["distractor_teleport_immunity"] = {
+            "teleport_boundary_rate": float(tp_hits / tp_total) if tp_total > 0 else float("nan"),
+            "non_teleport_boundary_rate": float(nontp_hits / nontp_total) if nontp_total > 0 else float("nan"),
+            "teleport_frames": int(tp_total),
+            "non_teleport_frames": int(nontp_total),
+        }
+    return result
 
 
 def run_probe_latents(
@@ -593,6 +630,7 @@ def run_probe_latents(
     ep_actions_raw: list[torch.Tensor] = []
     ep_actions_emb: list[torch.Tensor] = []
     ep_states: list[np.ndarray] = []
+    ep_distractors: list[np.ndarray] = []
     ep_targets: dict[str, list[np.ndarray]] = {}
     ep_feats: list[dict[int, dict[str, torch.Tensor]]] = []
 
@@ -605,6 +643,9 @@ def run_probe_latents(
         actions_all = f["action"][:]
         proprio_all = f["proprio"][:] if "proprio" in f else None
         state_all = f["state"][:] if "state" in f else (f["xy"][:] if "xy" in f else None)
+        xy_all = f["xy"][:] if "xy" in f else None
+        distractor0_xy_all = f["distractor0_xy"][:] if "distractor0_xy" in f else None
+        min_distractor_dist_all = f["min_distractor_dist"][:] if "min_distractor_dist" in f else None
         block_ori_all = f["block_ori"][:] if "block_ori" in f else None
         pixels_dset = f["pixels"]
 
@@ -650,6 +691,21 @@ def run_probe_latents(
                     ep_targets.setdefault("agent_vel", []).append(st_l1[:, 5:7])
             else:
                 ep_states.append(np.zeros((n_l1, 2), dtype=np.float32))
+
+            if xy_all is not None:
+                xy_l1 = xy_all[off : off + n_l1 * frameskip : frameskip].astype(np.float32)
+                ep_targets.setdefault("xy", []).append(xy_l1)
+
+            if distractor0_xy_all is not None:
+                d0_l1 = distractor0_xy_all[off : off + n_l1 * frameskip : frameskip].astype(np.float32)
+                ep_distractors.append(d0_l1)
+                ep_targets.setdefault("distractor0_xy", []).append(d0_l1)
+
+            if min_distractor_dist_all is not None:
+                md_l1 = min_distractor_dist_all[off : off + n_l1 * frameskip : frameskip].astype(np.float32)
+                if md_l1.ndim == 1:
+                    md_l1 = md_l1[:, None]
+                ep_targets.setdefault("min_distractor_dist", []).append(md_l1)
 
             if block_ori_all is not None:
                 bo_l1 = block_ori_all[off : off + n_l1 * frameskip : frameskip].astype(np.float32)
@@ -699,6 +755,7 @@ def run_probe_latents(
         ep_actions_raw,
         ep_states,
         ep_proprios=ep_proprios if ep_proprios else None,
+        ep_distractors=ep_distractors if ep_distractors else None,
     )
 
     report = {

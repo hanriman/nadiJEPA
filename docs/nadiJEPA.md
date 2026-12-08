@@ -8,18 +8,19 @@
 > * **Backward Compatibility:** All new modules must be gated by config flags so unmodified baseline H-JEPA ($L = 1, 2, 3$) and fixed-stride variable-clip controls remain runnable from the exact same codebase.
 > * **Multi-Runtime Portability:** All code must remain runtime-agnostic across **Google Colab (`L4` / `A100` full runs)**, **Kaggle (`T4 x2` fast test runs)**, and **standard Linux / SLURM clusters**—auto-adapting precision, Mamba-2 backend (`mamba-ssm` CUDA vs. pure-PyTorch chunked fallback), device count, and ViT activation checkpointing while keeping `GLOBAL_BATCH_SIZE = 128` invariant.
 
-> **Post-Implementation Audit & Hardening Amendments (Active in Repo):**
+> **Post-Implementation Audit & Routing/Ratio-Loss Upgrade Amendments (Active in Repo):**
 > 1. **Per-timestep masked DDP `SIGReg`:** Uses per-timestep `(B, T, D)` Epps–Pulley evaluation across synchronized `T_max` with a single coalesced `no_grad` `all_reduce` and a `B_global`-capped tail bin (matching baseline `(T, B, D)` scale instead of flattened row averaging).
 > 2. **Masked `BatchNorm1d` & ring-buffer purity:** `ProjectedPredictor.forward()` filters tokens by `valid_mask` before `BatchNorm1d`, and Arm 1b's `_update_latent_action_queue()` filters strictly to valid unpadded transitions.
 > 3. **RoPE, warmup & `16-mixed` AMP clipping parity:** `use_rope: true` is enabled across Arm 1b (`pusht_hjepa_varclip_l{2,3}.yaml`) and NadiJEPA (`pusht_nadijepa_l{2,3}.yaml`), `optimizer.warmup_ratio: 0.01` is set on Arm 1b, and `GradClipModule` defers gradient clipping into `on_before_optimizer_step()` whenever `GradScaler` is active so clipping runs after `scaler.unscale_(optimizer)`.
-> 4. **Event-space planner & CUDA GD Mamba-2 parity:** Soft-arrival logits normalize `d_tau / D`, boundary EMA updates use exact executed-action `z_hat_actual`, Arm 5 (`every_step_replan`) preserves identical boundary state via `plan_elapsed` / `plan_a_exec_buf`, `NadiHierarchicalSolver` supports `FusionEncoder`, and `Mamba2Block.step()` auto-dispatches to `_mamba2_step_differentiable` when `torch.is_grad_enabled()` under Ampere+ CUDA GD planning.
-> 5. **Kaggle & Colab notebook workflows:** [`notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb) and [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) run token-free public downloads, separate the isolated smoke-test run from full 9-epoch training, pull `eval_trajs/pusht/goal_offset_75_val.pt` into `h_jepa/assets`, track start/end & per-cell wall-clock timing, and package lean `.zip` artifact archives (stored under `/content/drive/MyDrive/Document/research/nadiJEPA` on Colab).
+> 4. **Event-space planner & CUDA GD Mamba-2 parity:** Soft-arrival cost uses exact monotonic LogSumExp smooth soft-min with `gamma = D * tau_temp`, boundary EMA updates use exact executed-action `z_hat_actual` over rolling chunk history, Arm 5 (`every_step_replan`) preserves identical boundary state via `plan_elapsed` / `plan_a_exec_buf` / `chunk_opened_levels`, `NadiHierarchicalSolver` supports `FusionEncoder`, and `Mamba2Block.step()` auto-dispatches to `_mamba2_step_differentiable` when `torch.is_grad_enabled()` under Ampere+ CUDA GD planning.
+> 5. **Clamped sequential calibration, split-temperature routing, DDP global ratio sync & inference slider:** Every upper stage $\ell \ge 2$ registers a non-trainable threshold buffer `tau` calibrated sequentially outer-to-inner ($\tau_\ell \in [0.15, 0.75]$ at Step 0 and one-time `recalibrate_step: 300`, DDP-sharded with rank-0 quantile + `dist.broadcast`), splits router probabilities into sharp $\hat{p}^{\text{ratio}}$ ($T_{\text{ratio}} = 0.10$, wired strictly to $\mathcal{L}_{\text{ratio}}$ with $\alpha_{\text{ratio}} = 0.02$) and gentle $\hat{p}^{\text{smooth}}$ ($T_{\text{smooth}} = 0.25$, wired strictly to Causal EMA + STE dechunking), computes DDP-global count-synced $\mathcal{L}_{\text{ratio}}^{(\ell)}$ with exact multi-GPU gradient scaling, and supports a training-free inference threshold slider (`nadi_plan.threshold_multiplier` $r \in [0.8, 1.25]$ with explicit `nadi_plan.eval_calibration_dataset` when $r \ne 1.0$).
+> 6. **Kaggle & Colab notebook workflows:** [`notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb`](../notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb) (official full FourRoom Distractors, 4.06 GB) and [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) (official full Push-T with `SMOKE_DATASET_MODE="pusht5k"` option for fast smoke testing) run token-free public downloads, separate the isolated smoke-test run from full training, expose `THRESHOLD_MULTIPLIER` and the `4b_uncalibrated_l2` ablation arm, track per-cell wall-clock timing, and package lean `.zip` artifact archives (stored under `/content/drive/MyDrive/Document/research/nadiJEPA` on Colab).
 
 ---
 
 ## 1. Executive Overview & Architectural Thesis
 
-**NadiJEPA** extends **H-JEPA** by replacing H-JEPA's fixed temporal strides ($s_\ell = 2$ on simulated benchmarks; $s_2 = 3$ on DROID) with **H-Net's end-to-end Dynamic Chunking (DC)**—turning the hierarchical world model into a recursive, autoregressive U-Net neural event tokenizer. Rather than stepping upper levels on arbitrary clock ticks or relying on hand-crafted surprise heuristics, each level transition learns end-to-end to emit adaptive event pulses (*nadi*) at physical regime shifts (contact onset, corner turns, doorway crossings, and subgoal arrivals), compresses variable-length spans using Mamba-2 and a 1-layer Causal Segment-Masked Transformer action pooler, and feeds slow-to-fast phase context back downward through a causal Mamba-2 dechunker.
+**NadiJEPA** extends **H-JEPA** by replacing H-JEPA's fixed temporal strides ($s_\ell = 2$ on simulated benchmarks; $s_2 = 3$ on DROID) with **H-Net's end-to-end Dynamic Chunking (DC)**—upgraded with **clamped sequential threshold calibration, split-temperature routing, DDP-global count-synced compression budgets, and an inference-time threshold slider**—turning the hierarchical world model into a recursive, autoregressive U-Net neural event tokenizer. Rather than stepping upper levels on arbitrary clock ticks or relying on hand-crafted surprise heuristics, each level transition learns end-to-end to emit adaptive event pulses (*nadi*) at physical regime shifts (contact onset, corner turns, doorway crossings, and subgoal arrivals), compresses variable-length spans using Mamba-2 and a 1-layer Causal Segment-Masked Transformer action pooler, and feeds slow-to-fast phase context back downward through a causal Mamba-2 dechunker.
 
 ### Six Target Capabilities Preserved by This Design
 
@@ -36,6 +37,7 @@
 * **Fixed Level-1 base timescale:** Level 1 stays locked to H-JEPA's base LeWM cadence—**5 real environment steps per Level-1 latent step** on simulated benchmarks (5 fps on DROID). Dynamic chunking begins strictly at Level $1 \to 2$ and recurses upward for $\ell \ge 2$.
 * **Zero circular dependencies & exact train–test conditioning parity:** Because boundary routing uses pure H-Net cosine similarity rather than lower-level predictor error, Pass 1 (bottom-up chunking) and Pass 2 (top-down prediction + dechunking) execute in parallel with zero deadlock. Both training and test-time planning condition $F^{(\ell-1)}$ strictly on the *current active chunk's causal smoothed anchor* stepped forward with lower-level actions (never a future subgoal).
 * **Rectangular padded batching & native fused attention:** All training and planning tensors remain fixed-shape rectangular batches with boolean masks—requiring zero jagged `cu_seqlens` packing, zero custom `flash_attn_varlen_func` kernels, and zero Python `for`-loops inside $A^{(\ell)}$.
+* **Standard sequential predictor indexing by default:** Keep `use_timestamp_rope: false` inside $F^{(\ell \ge 2)}$ (standard sequential RoPE indices `0, 1, 2, ...`, never real-timestamp RoPE) so imagined planning rollouts never compound noisy Duration Head predictions into rotary coordinates.
 * **Unconfounded simulated objective:** On single-scene simulated benchmarks (FourRoom Distractors, Push-T, OGBench Cube, Visual AntMaze), retain H-JEPA's no-EMA, no-stop-gradient latent prediction + SIGReg core without adding unablated Inverse Dynamics Modeling (IDM).
 
 ---
@@ -126,39 +128,41 @@ PASS 1: BOTTOM-UP ENCODING & UNBOUNDED DYNAMIC CHUNKING (ℓ = 1 → L)
   a_{0:T-2} ──► [ Primitive Action Enc A^(1) ] ──► A^(1) [B, T-1, d_{a,1}]
 
   For ℓ = 2 .. L:
-    Y^(ℓ) = E^(ℓ)(Z^(ℓ-1))                                              [B, T_{ℓ-1}, d]
-    X_enc = Linear([RMSNorm(sg[Y^(ℓ)]), RMSNorm(sg[A_prev^(ℓ-1)])])     [B, T_{ℓ-1}, d]  (A_{-1} = 0)
-    H^(ℓ) = Mamba2_Enc^(ℓ)(X_enc)                                       [B, T_{ℓ-1}, d]
-    p^(ℓ) = CosineRouter(H^(ℓ))                                         [B, T_{ℓ-1}]     (p_0 = 1.0)
-    b^(ℓ) = (p^(ℓ) >= 0.5) & m^(ℓ-1);   b[:, 0] = m[:, 0]               [B, T_{ℓ-1}]
+    Y^(ℓ) = E^(ℓ)(Z^(ℓ-1))                                                [B, T_{ℓ-1}, d]
+    X_enc = Linear([RMSNorm(sg[Y^(ℓ)]), RMSNorm(sg[A_prev^(ℓ-1)])])       [B, T_{ℓ-1}, d]  (A_{-1} = 0)
+    H^(ℓ) = Mamba2_Enc^(ℓ)(X_enc)                                         [B, T_{ℓ-1}, d]
+    s_cos^(ℓ)    = CosineDissim(H^(ℓ))                                    [B, T_{ℓ-1}]     (float32)
+    p_ratio^(ℓ)  = sigmoid((s_cos^(ℓ) - τ_ℓ) / T_ratio)                   [B, T_{ℓ-1}]     (T_ratio = 0.10)
+    p_smooth^(ℓ) = sigmoid((s_cos^(ℓ) - τ_ℓ) / T_smooth)                  [B, T_{ℓ-1}]     (T_smooth = 0.25, p_0 = 1.0)
+    b^(ℓ)        = (s_cos^(ℓ) >= τ_ℓ) & m^(ℓ-1);   b[:, 0] = m[:, 0]      [B, T_{ℓ-1}]
 
-    Z^(ℓ), H_chk^(ℓ), p_chk^(ℓ), m^(ℓ), t_idx^(ℓ) = gather_and_pad(...) ──► [B, K_ℓ, d]
-    chunk_id^(ℓ), rel_pos^(ℓ) = segment_metadata(b^(ℓ), t_idx^(ℓ))      ──► [B, T_{ℓ-1}-1]
+    Z^(ℓ), H_chk^(ℓ), p_chk^(ℓ), m^(ℓ), t_idx^(ℓ) = gather_and_pad(..., p_smooth^(ℓ), ...) ──► [B, K_ℓ, d]
+    chunk_id^(ℓ), rel_pos^(ℓ) = segment_metadata(b^(ℓ), t_idx^(ℓ))        ──► [B, T_{ℓ-1}-1]
     A_pref^(ℓ) = CausalSegTransformer_Act^(ℓ)(A^(ℓ-1), chunk_id, rel_pos) ──► [B, T_{ℓ-1}-1, d_{a,ℓ}]
-    A^(ℓ) = gather_chunk_ends(A_pref^(ℓ), t_idx^(ℓ)[:, 1:] - 1)         ──► [B, K_ℓ-1, d_{a,ℓ}]
-    Δt^(ℓ) = t_idx^(ℓ)[:, 1:] - t_idx^(ℓ)[:, :-1]                       ──► [B, K_ℓ-1]
+    A^(ℓ)      = gather_chunk_ends(A_pref^(ℓ), t_idx^(ℓ)[:, 1:] - 1)      ──► [B, K_ℓ-1, d_{a,ℓ}]
+    Δt^(ℓ)     = t_idx^(ℓ)[:, 1:] - t_idx^(ℓ)[:, :-1]                     ──► [B, K_ℓ-1]
 
 PASS 2: TOP-DOWN PREDICTION, RESIDUAL DECHUNKING & SLOW-TO-FAST FEEDBACK (ℓ = L → 1)
   c_topdown^(L+1 → L) = None
   For ℓ = L down to 1:
     If K_ℓ >= 2:
       X_pred^(ℓ) = Z^(ℓ) + (m_drop · zero_proj_in^(ℓ)(H_chk^(ℓ)) if ℓ>=2 and dual_stream else 0)
-      Ẑ^(ℓ) = F^(ℓ)(X_pred^(ℓ)[:, :-1], A^(ℓ), c_topdown^(ℓ+1 → ℓ), mask=m^(ℓ)) ──► [B, K_ℓ-1, d]
+      Ẑ^(ℓ) = F^(ℓ)(X_pred^(ℓ)[:, :-1], A^(ℓ), c_topdown^(ℓ+1 → ℓ), mask=m^(ℓ))  ──► [B, K_ℓ-1, d]
       Compute L_pred^(ℓ) + λ_sig · SIGReg(Z^(ℓ), mask=m^(ℓ))
     Else:
       Ẑ^(ℓ) = empty;  L_pred^(ℓ) = 0 (+ zero-weighted dummy touch for DDP);  compute λ_sig · SIGReg(Z^(ℓ), mask=m^(ℓ))
 
     If ℓ >= 2:
-      Compute L_ratio^(ℓ)(p^(ℓ), b^(ℓ), mask=m^(ℓ-1))
+      Compute L_ratio^(ℓ)(p_ratio^(ℓ), b^(ℓ), mask=m^(ℓ-1))  [DDP global count all_reduce]
       Compute L_dur^(ℓ) = SmoothL1(log(Δt^(ℓ)), log(D^(ℓ)(sg[Z^(ℓ)[:, :-1]], A^(ℓ)))) if K_ℓ >= 2 else 0
 
       # Strictly causal chunk summary (zero future leakage)
       Ẑ_aligned = concat([Z^(ℓ)[:, :1], Ẑ^(ℓ)], dim=1)                             [B, K_ℓ, d]
       ũ^(ℓ) = sg[Z^(ℓ)] + zero_proj_pred^(ℓ)(sg[Ẑ_aligned])                        [B, K_ℓ, d]
-      ū^(ℓ) = CausalEMA_Smooth(ũ^(ℓ), p_chk^(ℓ))                                   [B, K_ℓ, d]
+      ū^(ℓ) = CausalEMA_Smooth(ũ^(ℓ), p_chk^(ℓ))                                   [B, K_ℓ, d]  (uses p_smooth)
 
       # Causal upsampling + STE confidence + residual Mamba-2 extrapolator
-      z̃^(ℓ) = STE_Scale(p^(ℓ), b^(ℓ)) * Upsample_Causal(ū^(ℓ), b^(ℓ))             [B, T_{ℓ-1}, d]
+      z̃^(ℓ) = STE_Scale(p_smooth^(ℓ), b^(ℓ)) * Upsample_Causal(ū^(ℓ), b^(ℓ))       [B, T_{ℓ-1}, d]
       c^(ℓ → ℓ-1) = z̃^(ℓ) + zero_proj_dec^(ℓ)(Mamba2_Dec^(ℓ)([z̃^(ℓ), RMSNorm(sg[A_prev^(ℓ-1)])]))
 
       Compute L_dechunk^(ℓ) = MaskedMSE(c^(ℓ → ℓ-1), sg[Y^(ℓ)], mask=m^(ℓ-1))
@@ -177,21 +181,37 @@ $$x_{\text{enc}, t}^{(\ell)} = W_{\text{in}}^{(\ell)}\!\left[\operatorname{RMSNo
 
 Pass $x_{\text{enc}}^{(\ell)}$ through a **2-layer causal Mamba-2 stack** $\mathcal{E}_{\text{hnet}}^{(\ell)}$ (model width $d$, pre-RMSNorm residual blocks + final `RMSNorm` per H-Net's norm-balance rule; backed by `mamba-ssm` CUDA on Ampere+ GPUs and a weight-compatible pure-PyTorch chunked fallback on SM 7.5 / CPU / macOS, see Section 8.2) to produce contextual chunk representations $h_t^{(\ell)} \in \mathbb{R}^d$. On padded positions ($m_t^{(\ell-1)} = 0$), zero out $x_{\text{enc}, t}^{(\ell)}$ before entering $\mathcal{E}_{\text{hnet}}^{(\ell)}$; because padding is right-aligned and Mamba-2 is strictly causal, valid prefixes are completely unaffected.
 
-#### B. Pure H-Net Cosine Router & Unbounded Vectorized Selection
+#### B. Calibrated Cosine Router, Split-Temperature Probabilities & Unbounded Selection
 
-Project $q_t = W_q^{(\ell)} h_t^{(\ell)}$ and $k_t = W_k^{(\ell)} h_t^{(\ell)}$ (initialized orthogonal or near-identity so initial cosine dissimilarity tracks representational change) and compute boundary probabilities in `float32`:
+Project $q_t = W_q^{(\ell)} h_t^{(\ell)}$ and $k_t = W_k^{(\ell)} h_t^{(\ell)}$ (initialized identity/orthogonal so initial cosine dissimilarity tracks representational change) and compute raw cosine dissimilarity in `float32`:
 
-$$p_0^{(\ell)} \equiv 1.0, \qquad p_t^{(\ell)} = \frac{1}{2}\!\left(1 - \frac{q_t^\top k_{t-1}}{\|q_t\|_2 \|k_{t-1}\|_2 + \epsilon}\right) \in [0, 1] \quad (t \ge 1)$$
+$$s_t^{\text{cos}} = \frac{1}{2}\!\left(1 - \frac{q_t^\top k_{t-1}}{\|q_t\|_2 \|k_{t-1}\|_2 + \epsilon}\right) \in [0, 1] \quad (t \ge 1)$$
 
-Discrete boundary selection runs in two vectorized operations with no hardcoded $\Delta_{\max}$ loop:
+Each upper stage $\ell \ge 2$ registers a non-trainable threshold buffer `tau` (`torch.tensor(0.5, dtype=torch.float32)`) serialized automatically in checkpoints (with legacy `_load_from_state_dict` fallback to `0.5`):
 
-$$b_t^{(\ell)} = \mathbb{I}\!\left(p_t^{(\ell)} \ge 0.5\right) \cdot m_t^{(\ell-1)}, \qquad b_0^{(\ell)} = m_0^{(\ell-1)}$$
+1. **Clamped Sequential Threshold Calibration (`calibrate_router_thresholds` & `RouterThresholdCalibrationCallback`):**
+   * When `calibrate_thresholds: true` and `use_split_temp_sigmoid: true`, run before optimizer Step 0 (and once more at `recalibrate_step: 300`, then keep $\tau_\ell$ permanently frozen; resume-safe via callback `state_dict()`):
+     1. Switch model to `eval()` under `torch.no_grad()` and draw a deterministic seeded subset of `calibration_clips: 1024` training clips (sharded across DDP ranks via `indices[rank::world_size]`).
+     2. Iterate sequentially outer-to-inner ($\ell = 2 \to L$): run Pass 1 up to stage $\ell$ using already-calibrated thresholds for $2 \dots \ell - 1$, gather all valid $s_{b, t}^{\text{cos}}$ ($t \ge 1, m_{b, t}^{(\ell-1)} = 1$) across ranks onto rank 0, compute the $(1 - 1 / N_\ell)$-quantile $\tau_\ell^{\text{raw}}$, clamp to `threshold_clamp: [0.15, 0.75]`, write $\tau_\ell = \operatorname{clip}(\tau_\ell^{\text{raw}}, 0.15, 0.75)$, and `dist.broadcast(stage.tau, src=0)` under DDP.
+     3. Restore every submodule's exact `train`/`eval` state.
+2. **Split-Temperature Threshold-Centered Probabilities (both in `float32`):**
+   * When `use_split_temp_sigmoid: true`:
+     $$\hat{p}_t^{\text{ratio}} = \sigma\!\left(\frac{s_t^{\text{cos}} - \tau_\ell}{T_{\text{ratio}}}\right) \quad (T_{\text{ratio}} = 0.10), \qquad \hat{p}_t^{\text{smooth}} = \sigma\!\left(\frac{s_t^{\text{cos}} - \tau_\ell}{T_{\text{smooth}}}\right) \quad (T_{\text{smooth}} = 0.25)$$
+     forcing $\hat{p}_0^{\text{smooth}} \equiv 1.0$.
+     * $\hat{p}_t^{\text{ratio}}$ (sharp) feeds **strictly** into $G_\ell$ of $\mathcal{L}_{\text{ratio}}^{(\ell)}$.
+     * $\hat{p}_t^{\text{smooth}}$ (gentle) feeds **strictly** into Causal EMA smoothing ($\bar{u}_k^{(\ell)}$) and STE confidence scaling ($c_t^{\text{ste}}$), keeping $\mathcal{L}_{\text{dechunk}}^{(\ell)}$ gradients well-conditioned even when $|s_t^{\text{cos}} - \tau_\ell| \approx 0.30$.
+   * When `use_split_temp_sigmoid: false` (legacy ablation fallback): set $\hat{p}_t^{\text{ratio}} = \hat{p}_t^{\text{smooth}} = s_t^{\text{cos}}$ and $\tau_\ell = 0.5$.
+3. **Unbounded Vectorized Selection:**
+
+$$b_t^{(\ell)} = \mathbb{I}\!\left(s_t^{\text{cos}} \ge \tau_\ell\right) \cdot m_t^{(\ell-1)}, \qquad b_0^{(\ell)} = m_0^{(\ell-1)}$$
+
+(Because $\sigma(0) = 0.5$, $b_t^{(\ell)} = 1 \iff \hat{p}_t^{\text{ratio}} \ge 0.5 \iff \hat{p}_t^{\text{smooth}} \ge 0.5$ on valid frames.)
 
 For each batch item $b$, let $K_b = \sum_t b_{b, t}^{(\ell)}$ and $K_\ell = \max_b K_b$. Gather boundary timestamps $0 = t_{b, 0} < t_{b, 1} < \dots < t_{b, K_b - 1}$ into rectangular padded tensors of length $K_\ell$ with boolean `chunk_mask` $m_{b, k}^{(\ell)} = \mathbb{I}(k < K_b)$:
 
 * Pointwise boundary states: $z_{b, k}^{(\ell)} = y_{b, t_{b, k}}^{(\ell)}$ (unblocked gradient path into $E^{(1 \dots \ell)}$).
 * Within-chunk compressed summaries: $h_{b, k}^{(\ell)} = h_{b, t_{b, k}}^{(\ell)}$.
-* Boundary probabilities: $p_{\text{chk},\, b, k}^{(\ell)} = p_{b, t_{b, k}}^{(\ell)}$ (retaining gradient flow into the router).
+* Smooth boundary probabilities: $p_{\text{chk},\, b, k}^{(\ell)} = \hat{p}_{b, t_{b, k}}^{\text{smooth},\, (\ell)}$ (retaining gradient flow into the router).
 * True integer spans: $\Delta t_{b, k}^{(\ell)} = t_{b, k+1} - t_{b, k} \ge 1$ (measured in level $\ell - 1$ steps; valid on transition mask $m_{b, k}^{\text{trans}} = m_{b, k}^{(\ell)} \cdot m_{b, k+1}^{(\ell)}$).
 
 If $K_\ell = 1$ (a rare degenerate batch where no clip fires a second boundary), skip $\mathcal{L}_{\text{pred}}^{(\ell)}$ and $\mathcal{L}_{\text{dur}}^{(\ell)}$ for that step (attaching a zero-weighted dummy touch under DDP) while still executing $\mathcal{L}_{\text{ratio}}^{(\ell)}$ and $\mathcal{L}_{\text{dechunk}}^{(\ell)}$ so boundaries immediately recover. Trailing frames after $t_{b, K_b - 1}$ up to $L_b - 1$ do not form a completed upper transition, but still contribute to $\mathcal{L}_{\text{dechunk}}^{(\ell)}$ and $\mathcal{L}_{\text{pred}}^{(\ell-1)}$.
@@ -239,13 +259,13 @@ $$\tilde{u}_k^{(\ell)} = \operatorname{sg}\!\left[z_k^{(\ell)}\right] + \operato
 
 Because $\hat{z}_k^{(\ell)}$ uses only chunks $< k$ and actions ending at $t_k - 1$, $\tilde{u}_k^{(\ell)}$ has zero future leakage.
 
-1. **Causal EMA Smoothing (in `float32`):** Attenuate uncertain boundaries across the compressed chunk stream:
+1. **Causal EMA Smoothing (in `float32`, using $\hat{p}^{\text{smooth}}$):** Attenuate uncertain boundaries across the compressed chunk stream:
 
-$$\bar{u}_0^{(\ell)} = \tilde{u}_0^{(\ell)}, \qquad \bar{u}_k^{(\ell)} = p_{t_k}^{(\ell)} \tilde{u}_k^{(\ell)} + \left(1 - p_{t_k}^{(\ell)}\right)\bar{u}_{k-1}^{(\ell)} \quad (k \ge 1)$$
+$$\bar{u}_0^{(\ell)} = \tilde{u}_0^{(\ell)}, \qquad \bar{u}_k^{(\ell)} = \hat{p}_{t_k}^{\text{smooth},\, (\ell)} \tilde{u}_k^{(\ell)} + \left(1 - \hat{p}_{t_k}^{\text{smooth},\, (\ell)}\right)\bar{u}_{k-1}^{(\ell)} \quad (k \ge 1)$$
 
 2. **Causal Upsampling with Straight-Through Estimator (STE):** For every lower timestep $t \in \{0, \dots, T_{\ell-1}-1\}$, let $k(t) = \left(\sum_{j=0}^{t} b_j^{(\ell)}\right) - 1$ be the active chunk index:
 
-$$c_t^{\text{ste}} = \left(p_t^{(\ell)}\right)^{b_t^{(\ell)}} \left(1 - p_t^{(\ell)}\right)^{1 - b_t^{(\ell)}}, \qquad \tilde{z}_t^{(\ell)} = \Big(c_t^{\text{ste}} + \operatorname{sg}\!\left[1 - c_t^{\text{ste}}\right]\Big) \cdot \bar{u}_{k(t)}^{(\ell)}$$
+$$c_t^{\text{ste}} = \left(\hat{p}_t^{\text{smooth},\, (\ell)}\right)^{b_t^{(\ell)}} \left(1 - \hat{p}_t^{\text{smooth},\, (\ell)}\right)^{1 - b_t^{(\ell)}}, \qquad \tilde{z}_t^{(\ell)} = \Big(c_t^{\text{ste}} + \operatorname{sg}\!\left[1 - c_t^{\text{ste}}\right]\Big) \cdot \bar{u}_{k(t)}^{(\ell)}$$
 
 3. **Residual Mamba-2 Dechunking Decoder ($\mathcal{D}_{\text{hnet}}^{(\ell)}$):** Pass $[\tilde{z}_t^{(\ell)},\; \operatorname{RMSNorm}(\operatorname{sg}[a_{t-1}^{(\ell-1)}])]$ (with **no** skip connection to uncompressed $z_t^{(\ell-1)}$) through a 1-layer (configurable to 2-layer) causal Mamba-2 decoder $\mathcal{D}_{\text{hnet}}^{(\ell)}$ (width $d$, final `RMSNorm`) with a zero-initialized output projection:
 
@@ -261,11 +281,11 @@ $$c_t^{(\ell \to \ell-1)} = \tilde{z}_t^{(\ell)} + \operatorname{zero\_proj}_{\t
 | :--- | :--- | :--- | :--- |
 | **Level 1 Base** | `Z1`, `m1` | `[128, 32, 192]`, `[128, 32]` | Pointwise ViT-Tiny $E^{(1)}$; short episodes padded & masked |
 | **Level 1 Actions** | `A1` | `[128, 31, d_a1]` | 5-step primitive action block embeddings |
-| **L1 $\to$ L2 Pass 1** | `Y2`, `H2`, `p2`, `b2` | `[128, 32, 192]`, `[128, 32, 192]`, `[128, 32]`, `[128, 32]` | Pointwise $E^{(2)}$, 2-layer Mamba-2 $\mathcal{E}_{\text{hnet}}^{(2)}$, vectorized cosine router |
+| **L1 $\to$ L2 Pass 1** | `Y2`, `H2`, `p_ratio2`, `p_smooth2`, `b2` | `[128, 32, 192]`, `[128, 32, 192]`, `[128, 32]` × 3 | Pointwise $E^{(2)}$, 2-layer Mamba-2 $\mathcal{E}_{\text{hnet}}^{(2)}$, calibrated split-temp router |
 | **L2 Gathered** | `Z2`, `H2_chk`, `m2` | `[128, K2, 192]`, `[128, K2, 192]`, `[128, K2]` | Rectangular padded ($K_2 \le 32$, avg $\approx 16$ at $N_2=2$) |
 | **L2 Seg Actions** | `seg_mask_2`, `A2_pref` | `[128, 1, 31, 31]`, `[128, 31, 4]` | Single-pass 1-layer Causal Segment-Masked Transformer $A^{(2)}$ |
 | **L2 Actions & Span** | `A2`, `dt2` | `[128, K2-1, 4]`, `[128, K2-1]` | Gathered at `t_idx[:, 1:] - 1` + integer spans $\Delta t_k^{(2)}$ |
-| **L2 $\to$ L3 Pass 1** | `Y3`, `H3`, `p3`, `b3` | `[128, K2, 192]`, `[128, K2, 192]`, `[128, K2]`, `[128, K2]` | Identical recursive DC stage over Level-2 chunks |
+| **L2 $\to$ L3 Pass 1** | `Y3`, `H3`, `p_ratio3`, `p_smooth3`, `b3` | `[128, K2, 192]`, `[128, K2, 192]`, `[128, K2]` × 3 | Identical recursive DC stage over Level-2 chunks |
 | **L3 Gathered** | `Z3`, `A3`, `dt3` | `[128, K3, 192]`, `[128, K3-1, 4]`, `[128, K3-1]` | Rectangular padded ($K_3 \le K_2$, avg $\approx 8$ at $N_3=2$) |
 | **Pass 2 (L3)** | `Z3_hat`, `u3_bar`, `c_3to2` | `[128, K3-1, 192]`, `[128, K3, 192]`, `[128, K2, 192]` | Predictor $F^{(3)}$ + EMA smooth + residual $\mathcal{D}_{\text{hnet}}^{(3)}$ |
 | **Pass 2 (L2)** | `Z2_hat`, `u2_bar`, `c_2to1` | `[128, K2-1, 192]`, `[128, K2, 192]`, `[128, 32, 192]` | Predictor $F^{(2)}$ (with `c_3to2`) + residual $\mathcal{D}_{\text{hnet}}^{(2)}$ |
@@ -293,15 +313,15 @@ $$\mathcal{L}_{\text{total}} = \sum_{\ell=1}^{L} \Big(\mathcal{L}_{\text{pred}}^
 
 * **Masked Latent Prediction ($\mathcal{L}_{\text{pred}}^{(\ell)}$):** Teacher-forced one-step MSE averaged over all valid consecutive chunk transitions ($m_{b, k}^{\text{trans}} = 1$), normalized per valid transition so clips with more chunks do not dominate.
 * **Masked SIGReg ($\text{SIGReg}(Z^{(\ell)}, m^{(\ell)})$):** Compute H-JEPA's $M = 1024$ sketched Epps–Pulley normality test in `float32` strictly over valid flattened rows $\{z_{b, k}^{(\ell)} : m_{b, k}^{(\ell)} = 1\}$ with valid-count-weighted DDP aggregation (Section 2.2). Guard with $N_{\min} = 16$ valid rows (returning `0.0` only on degenerate sparse batches).
-* **H-Net Compression Ratio Loss ($\mathcal{L}_{\text{ratio}}^{(\ell)}$, in `float32`):** Enforces target average compression ratio $N_\ell$ (default $N_\ell = 2.0$ on simulated benchmarks to match H-JEPA's average compute budget while permitting unbounded per-chunk spans) across valid tokens excluding forced $t = 0$ boundaries:
+* **DDP-Global Count-Synced Sharpened Compression Ratio Loss ($\mathcal{L}_{\text{ratio}}^{(\ell)}$, in `float32`):** Enforces target average compression ratio $N_\ell$ (default $N_\ell = 2.0$) across valid non-initial tokens ($t \ge 1$) using sharp $\hat{p}^{\text{ratio}}$ ($T_{\text{ratio}} = 0.10$). Under DDP, coalesce `[hard_local, soft_local, count_local]` in a single `no_grad` `all_reduce(SUM)` (clamping `count_global` *after* reduction so `T == 1` ranks never corrupt counts) and apply exact gradient scaling `soft_global = W * soft_local + (soft_total_det - W * soft_local.detach())` so multi-GPU forward loss and averaged gradients match single-GPU full-batch execution identically:
 
-$$F_\ell = \frac{\sum_{b, t \ge 1} m_{b, t}^{(\ell-1)} b_{b, t}^{(\ell)}}{\sum_{b, t \ge 1} m_{b, t}^{(\ell-1)}}, \qquad G_\ell = \frac{\sum_{b, t \ge 1} m_{b, t}^{(\ell-1)} p_{b, t}^{(\ell)}}{\sum_{b, t \ge 1} m_{b, t}^{(\ell-1)}}$$
+$$F_\ell = \frac{\sum_{\text{all devs}} \sum_{b, t \ge 1} m_{b, t}^{(\ell-1)} b_{b, t}^{(\ell)}}{\sum_{\text{all devs}} \sum_{b, t \ge 1} m_{b, t}^{(\ell-1)}}, \qquad G_\ell = \frac{\sum_{\text{all devs}} \sum_{b, t \ge 1} m_{b, t}^{(\ell-1)} \hat{p}_{b, t}^{\text{ratio},\, (\ell)}}{\sum_{\text{all devs}} \sum_{b, t \ge 1} m_{b, t}^{(\ell-1)}}$$
 
 $$\mathcal{L}_{\text{ratio}}^{(\ell)} = \frac{N_\ell}{N_\ell - 1}\Big((N_\ell - 1) F_\ell G_\ell + (1 - F_\ell)(1 - G_\ell)\Big)$$
 
 * **Bottleneck Dechunking Loss ($\mathcal{L}_{\text{dechunk}}^{(\ell)}$):** Masked MSE between $c_t^{(\ell \to \ell-1)}$ and $\operatorname{sg}[y_t^{(\ell)}]$ over valid tokens $m_{b, t}^{(\ell-1)} = 1$.
 * **Log-Duration Loss ($\mathcal{L}_{\text{dur}}^{(\ell)}$):** Masked Smooth-L1 loss ($\beta_{\text{huber}} = 0.2$) between $\log \hat{\Delta}_k^{(\ell)}$ and $\log \Delta t_k^{(\ell)}$ over valid transitions $m_{b, k}^{\text{trans}} = 1$.
-* **Default Loss Weights:** $\alpha_{\text{dec}} = 1.0$, $\alpha_{\text{ratio}} = 0.03$, $\alpha_{\text{dur}} = 0.05$; $\lambda_{\text{sig}}$ matches H-JEPA Table 4 ($0.18$ FourRoom; $0.09$ Push-T, Cube, AntMaze). IDM remains disabled on simulated benchmarks.
+* **Default Loss Weights:** $\alpha_{\text{dec}} = 1.0$, $\alpha_{\text{ratio}} = 0.02$, $\alpha_{\text{dur}} = 0.05$; $\lambda_{\text{sig}}$ matches H-JEPA Table 4 ($0.18$ FourRoom; $0.09$ Push-T, Cube, AntMaze). IDM remains disabled on simulated benchmarks.
 
 ### 4.2 Signal Propagation & Optimization Stability
 
@@ -320,6 +340,41 @@ Standard H-JEPA rejects episodes shorter than $(n_L - 1)\prod_{\ell=2}^{L} s_\el
 * Sample clips of up to $T_1 = 32$ Level-1 frames truncated cleanly at episode boundaries, with minimum clip length $T_{\min} = 4$ Level-1 frames (0% Push-T episode rejection at $L = 2, 3$).
 * Collate into fixed-shape rectangular tensors `frames [B, 32, C, H, W]`, `actions [B, 31, d_raw]`, and boolean `valid_mask [B, 32]` (right-aligned zero padding beyond `valid_len`).
 * Every episode trains Level 1 and Level 2 on every epoch; Level 3 trains on all batch items producing $K_b^{(3)} \ge 2$ valid chunks (at $T_1 = 32, N_2 = N_3 = 2.0$, full clips average $\sim 8$ Level-3 chunks).
+
+### 4.4 Canonical Config Schema (`nadijepa` / `nadi_plan` + `hnet_temporal` Alias)
+
+All routing, loss-weight, and inference-slider controls are exposed cleanly in the canonical Hydra blocks (`nadijepa:` in `config/train/pusht_nadijepa_l{2,3}.yaml`, `nadi_plan:` in `config/eval/pusht_nadijepa_l{2,3}.yaml`), with transparent Python fallback alias support for `hnet_temporal:` (`resolve_nadi_cfg` / `_resolve_nadi_plan_cfg`):
+
+```yaml
+# Training config (nadijepa: block)
+nadijepa:
+  mamba_backend: auto
+  target_ratio: 2.0
+  calibrate_thresholds: true          # Set false for fixed tau = 0.5 ablation
+  calibration_clips: 1024
+  threshold_clamp: [0.15, 0.75]       # Prevents untrained Step-0 ViT collapse
+  recalibrate_step: 300               # One-time post-warmup recalibration (null to disable)
+  use_split_temp_sigmoid: true        # Set false to revert to raw s_cos routing (tau = 0.5)
+  t_ratio: 0.10                       # Sharp sigmoid temp for L_ratio G_l only
+  t_smooth: 0.25                      # Gentle sigmoid temp for EMA smoother & STE
+  dechunk_weight: 1.0
+  ratio_weight: 0.02                  # Updated from 0.03
+  dur_weight: 0.05
+  hnet_lr: 1.0e-04
+  use_topdown_adaln: true
+  use_chunk_context_residual: true
+
+# Evaluation config (nadi_plan: block)
+nadi_plan:
+  h_cap: 12
+  sigma_dur: 1.5
+  tau_temp: 0.25
+  surprise_kappa: 3.0
+  every_step_replan: false
+  threshold_multiplier: 1.0           # Inference slider r in [0.8, 1.25]
+  eval_calibration_dataset: null      # Required explicitly whenever threshold_multiplier != 1.0
+  eval_calibration_clips: 256
+```
 
 ---
 
@@ -361,27 +416,29 @@ $$H_{\ell-1} = \operatorname{clip}\!\left(\lceil \hat{\Delta}_0^{(\ell)} - e \rc
 1. **Top-down causal context rollout (exact train–test parity):** Clone $\mathcal{D}_{\text{hnet}}^{(\ell)}$'s cached SSM state and step it across $\tau = 0, \dots, H_{\ell-1}-1$ using constant active anchor $\bar{u}_{\text{cur}}^{(\ell)}$ and candidate actions $a_{0:\tau-1}^{(\ell-1)}$ to produce $c_\tau^{(\ell \to \ell-1)}$.
 2. **Dynamics rollout & pointwise lifting:** Roll out $\hat{z}_{1:H_{\ell-1}}^{(\ell-1)}$ through $F^{(\ell-1)}$ conditioned on $(a_\tau^{(\ell-1)}, c_\tau^{(\ell \to \ell-1)})$ and lift every step pointwise via $E^{(\ell)}(\hat{z}_\tau^{(\ell-1)})$.
 3. **Single-pass parallel Transformer prefix macro-actions:** Concatenate detached executed prefix with candidate suffix: $a_{\text{full}} = [\operatorname{sg}[a_{\text{exec}}^{(\ell-1)}],\; a_{0:H_{\ell-1}-1}^{(\ell-1)}]$ (length $e + H_{\ell-1}$, all `chunk_id = 0`, `rel_pos = 0 .. e + H_{ℓ-1} - 1`), and run **one causal pass** of $A^{(\ell)}$. Read out positions $e + \tau - 1$ ($\tau = 1, \dots, H_{\ell-1}$) to obtain all prefix macro-actions $\tilde{a}_\tau^{(\ell)}$ in parallel.
-4. **Smooth Gaussian-prior Soft-Arrival Cost (no `argmax` discontinuity):**
+4. **Smooth Monotonic LogSumExp Soft-Arrival Cost (zero `argmax` discontinuity & zero gradient sign inversion):**
 
-$$d_\tau = \left\|E^{(\ell)}\!\left(\hat{z}_\tau^{(\ell-1)}\right) - \hat{z}_1^{(\ell),*}\right\|_2^2, \qquad \pi(\tau) = \exp\!\left(-\frac{(\tau + e - \hat{\Delta}_0^{(\ell)})^2}{2\sigma_{\text{dur}}^2}\right)$$
+$$d_\tau = \left\|E^{(\ell)}\!\left(\hat{z}_\tau^{(\ell-1)}\right) - \hat{z}_1^{(\ell),*}\right\|_2^2, \qquad \text{term}_\tau = d_\tau + \beta_{\ell-1}\left\|\tilde{a}_\tau^{(\ell)} - a_0^{(\ell),*}\right\|_2^2$$
 
-$$w_\tau = \frac{\pi(\tau)\exp(-d_\tau / \tau_{\text{temp}})}{\sum_{j=1}^{H_{\ell-1}} \pi(j)\exp(-d_j / \tau_{\text{temp}})}$$
+$$\log \tilde{\pi}(\tau) = \operatorname{log\_softmax}_\tau\!\left(-\frac{(\tau + e - \hat{\Delta}_0^{(\ell)})^2}{2\sigma_{\text{dur}}^2}\right), \qquad \gamma = D \cdot \tau_{\text{temp}}$$
 
-$$\mathcal{C}^{(\ell-1)}\!\left(a_{0:H_{\ell-1}-1}^{(\ell-1)}\right) = \sum_{\tau=1}^{H_{\ell-1}} w_\tau \left(d_\tau + \beta_{\ell-1}\left\|\tilde{a}_\tau^{(\ell)} - a_0^{(\ell),*}\right\|_2^2\right)$$
+$$\mathcal{C}^{(\ell-1)}\!\left(a_{0:H_{\ell-1}-1}^{(\ell-1)}\right) = -\gamma \operatorname{logsumexp}_{\tau=1}^{H_{\ell-1}}\!\left(\log \tilde{\pi}(\tau) - \frac{\text{term}_\tau}{\gamma}\right), \qquad w_\tau = \frac{\partial \mathcal{C}^{(\ell-1)}}{\partial \text{term}_\tau} > 0$$
 
-Defaults: $\sigma_{\text{dur}} = 1.5$, $\tau_{\text{temp}} = 0.25$, $\beta_1 = 0.2$ on Push-T/Cube and $0.0$ on FourRoom/AntMaze. At a fresh handoff ($e = 0$), record $\tau_{\text{plan}}^{(\ell)} = \arg\max_\tau w_\tau$ from the converged plan.
+Defaults: $\sigma_{\text{dur}} = 1.5$, $\tau_{\text{temp}} = 0.25$, $\beta_1 = 0.2$ on Push-T/Cube and $0.0$ on FourRoom/AntMaze. At a fresh handoff ($e = 0$), record $\tau_{\text{plan}}^{(\ell)} = \arg\max_\tau w_\tau$ from the converged winning plan.
 
-### 5.4 Cascading Multi-Level Asynchronous Replanning ($\ell = 2 \dots L$)
+### 5.4 Cascading Multi-Level Asynchronous Replanning & Inference Threshold Slider ($\ell = 2 \dots L$)
 
 Mirroring H-Net's multi-stage autoregressive inference where higher stages only step when the stage directly below them emits a boundary pulse, closed-loop execution follows a recursive bottom-up wakeup cascade after executing 1 Level-1 primitive action block $a_0^{(1),*}$ (5 real env steps) and receiving $o_{t+1}$:
 
 1. Encode $z_{t+1}^{(1)} = E^{(1)}(o_{t+1})$ and set `highest_replan_level = 1`.
 2. Starting at $\ell = 2$:
    * Compute $y^{(\ell)} = E^{(\ell)}(z_{\text{new}}^{(\ell-1)})$, step $\mathcal{E}_{\text{hnet}}^{(\ell)}$ and $\mathcal{D}_{\text{hnet}}^{(\ell)}$ caches by 1 step, append the executed action to $a_{\text{exec}}^{(\ell-1)}$, and increment $e^{(\ell)} \leftarrow e^{(\ell)} + 1$.
-   * Evaluate the online cosine router: $b^{(\ell)} = \mathbb{I}(p^{(\ell)} \ge 0.5)$.
+   * Evaluate the online cosine router against inference threshold $\tau_\ell^{\text{eval}}$ (`eval_tau` if calibrated for multiplier $r \ne 1.0$, else stored training $\tau_\ell$):
+     $$b_{\text{step}}^{(\ell)} = \mathbb{I}\!\left(s^{\text{cos}, (\ell)} \ge \tau_\ell^{\text{eval}}\right), \qquad \hat{p}_{\text{smooth},\,\text{step}}^{(\ell)} = \sigma\!\left(\frac{s^{\text{cos}, (\ell)} - \tau_\ell^{\text{eval}}}{T_{\text{smooth}}}\right)$$
+     Offline validation calibration (`calibrate_eval_thresholds`) returns $\tau_\ell^{\text{eval}} \equiv \tau_\ell$ at $r = 1.0$, warns outside $[0.7, 1.4]$, and for $r \ne 1.0$ (requiring explicit `nadi_plan.eval_calibration_dataset`) sweeps validation clips sequentially ($\ell = 2 \to L$) setting $q_{\text{eval}} = \operatorname{clip}(r \cdot F_\ell^{\text{val}}, 0.05, 0.95)$ and $\tau_\ell^{\text{eval}} = \text{quantile}(s^{\text{cos}, (\ell)}, 1 - q_{\text{eval}})$.
    * Also check scheduled completion ($e^{(\ell)} \ge \tau_{\text{plan}}^{(\ell)}$) and optional slow-space surprise safety fallback ($\|y^{(\ell)} - E^{(\ell)}(\hat{z}_{\text{new}}^{(\ell-1)})\|_2 > \mu_u^{(\ell)} + \kappa\sigma_u^{(\ell)}$, default $\kappa = 3.0$, ablatable to $+\infty$).
    * **If no trigger fires:** **Stop cascading upward** (all levels $> \ell$ remain asleep; neither their caches nor their planners run).
-   * **If triggered:** Set `highest_replan_level = max(highest_replan_level, ℓ)`, compute completed macro-action $a_{\text{done}}^{(\ell)} = A^{(\ell)}(a_{\text{exec}}^{(\ell-1)})$, update $\bar{u}_{\text{cur}}^{(\ell)}$ via the causal EMA recursion, reset $e^{(\ell)} \leftarrow 0$ and clear $a_{\text{exec}}^{(\ell-1)}$, set $z_{\text{new}}^{(\ell)} = y^{(\ell)}$, and **continue cascading upward to $\ell + 1$** (if $\ell < L$).
+   * **If triggered:** Set `highest_replan_level = max(highest_replan_level, ℓ)`, compute completed macro-action $a_{\text{done}}^{(\ell)} = A^{(\ell)}(a_{\text{exec}}^{(\ell-1)})$, update $\bar{u}_{\text{cur}}^{(\ell)}$ via the causal EMA recursion using $\hat{p}_{\text{smooth},\,\text{step}}^{(\ell)}$, reset $e^{(\ell)} \leftarrow 0$ and clear $a_{\text{exec}}^{(\ell-1)}$, set $z_{\text{new}}^{(\ell)} = y^{(\ell)}$, and **continue cascading upward to $\ell + 1$** (if $\ell < L$).
 3. **Top-down replanning:** Run the top-down planner **only from `highest_replan_level` down to Level 1**, keeping any active subgoals from levels $> \text{highest\_replan\_level}$ unchanged.
    * For $L = 2$: mid-chunk steps run cheap Level-1-only suffix tracking; boundary steps run Level $2 \to 1$.
    * For $L = 3$: mid-event steps (`b2 = 0`) run Level 1 only; micro-event shifts (`b2 = 1, b3 = 0`) wake Level $2 \to 1$ while Level 3 sleeps; macro-skill shifts (`b2 = 1, b3 = 1`) wake the full Level $3 \to 2 \to 1$ cascade.
@@ -468,6 +525,13 @@ Mirroring H-Net's multi-stage autoregressive inference where higher stages only 
   * **Physical Event Alignment & Unbounded Spans (Push-T & Cube):** Log Contact-Boundary IoU / Precision (do Level-2 boundaries concentrate at initial finger-to-block contact, slip events, and release moments?) and plot empirical histograms of learned chunk spans $\Delta t_k^{(2)}$ and $\Delta t_k^{(3)}$.
   * **Compute Pareto Curve:** Plot Planning Success Rate vs. Planner TFLOPs comparing Fixed-Stride H-JEPA, Every-Step `NadiJEPA`, and Cascading Event-Triggered `NadiJEPA`.
 
+### Phase 5.5: Routing & Ratio-Loss Upgrade Exit Criteria (`tests/test_routing_and_ratio_upgrades.py`)
+
+* **Calibration, Clamp, Recalibrate & Checkpoint Round-Trip Test:** Sequential calibration sets $\tau_\ell \in [0.15, 0.75]$ for $\ell = 2, 3$, matches $1/N_\ell \pm 0.03$ when unclamped, preserves exact `tau` across `state_dict()` save/load (with legacy fallback to `0.5`), enforces $b_t^{(\ell)} = 1 \iff \hat{p}_t^{\text{ratio}} \ge 0.5 \iff \hat{p}_t^{\text{smooth}} \ge 0.5$, fires `recalibrate_step` strictly once, and keeps `tau` frozen (`requires_grad == False`).
+* **Split-Temperature Gradient Separation Test:** Verifies $\mathcal{L}_{\text{ratio}}$ flows strictly through `t_ratio = 0.10` and $\mathcal{L}_{\text{dechunk}}$ flows strictly through `t_smooth = 0.25`, retaining non-zero well-conditioned gradients on $W_q, W_k$ at $|s_t^{\text{cos}} - \tau_\ell| = 0.30$.
+* **DDP Global Ratio-Loss Equivalence Test (Forward + Backward):** 2-rank DDP split with uneven `valid_mask` lengths and uneven chunk counts matches single-GPU full-batch scalar $\mathcal{L}_{\text{ratio}}^{(\ell)}$ and averaged $W_q, W_k$ gradients to within `1e-5` in `float32`.
+* **Inference Threshold Slider & Online Parity Test:** Verifies `calibrate_eval_thresholds` at `r = 1.0` returns $\tau_\ell^{\text{eval}} == \tau_\ell$, warns outside `[0.7, 1.4]`, enforces explicit `eval_calibration_dataset` when `r != 1.0`, monotonically increases boundary/wakeup counts across `r in [0.8, 1.0, 1.25]`, and matches online step-by-step `(s_cos, b_step, p_smooth_step)` to full-sequence parallel outputs within `1e-4` in `float32`.
+
 ---
 
 ## 7. Unconfounded Publication-Grade Ablation Matrix
@@ -479,8 +543,9 @@ Mirroring H-Net's multi-stage autoregressive inference where higher stages only 
 | **2. No Top-Down AdaLN Feedback** | Keeps $\mathcal{D}_{\text{hnet}}^{(\ell)} + \mathcal{L}_{\text{dechunk}}^{(\ell)}$ for training, sets `use_topdown_adaln: false` | Isolates Goal #6 (slow-to-fast context feedback during dynamics rollout and planning) |
 | **3. No Bottleneck Dechunker Loss** | Removes $\mathcal{L}_{\text{dechunk}}^{(\ell)}$ (router trained only via $\mathcal{L}_{\text{ratio}}^{(\ell)}$ + AdaLN feedback) | Proves the slow-space residual bottleneck prevents "lazy router" collapse |
 | **4. Pointwise-Only Upper Input** | Sets `use_chunk_context_residual: false` (removes `zero_proj_in(H_chk)`) | Isolates Goal #3 (within-chunk Mamba-2 summary residual) vs. pure pointwise upper inputs |
-| **5. Every-Step vs. Cascading Event Replanning** | Same trained checkpoint; forces full top-down replan every step vs. router-triggered cascade | Quantifies test-time planner FLOP savings from adaptive event-triggered control |
-| **6. Full `NadiJEPA`** | All components enabled (Mamba-2 router + Causal Segment-Masked Transformer $A^{(\ell)}$ + residual $\mathcal{D}_{\text{hnet}}$ + AdaLN + cascading event planner) | Complete 6/6 neural event tokenizer across FourRoom, Push-T, and Cube ($L = 2, 3$, 3 seeds) |
+| **4b. Uncalibrated Fixed Threshold** | Sets `calibrate_thresholds: false` ($\tau_\ell = 0.5$) and `use_split_temp_sigmoid: false` (raw $s^{\text{cos}}$) | Quantifies early-training stability from clamped threshold calibration + split temperatures |
+| **5. Every-Step vs. Cascading Event Replanning + $r$ Sweep** | Same trained checkpoint; every-step replanning vs. router cascade swept across $r \in \{0.8, 1.0, 1.25\}$ | Quantifies test-time planner FLOP savings and the training-free compute Pareto slider |
+| **6. Full `NadiJEPA`** | All components enabled (calibrated split-temp Mamba-2 router + Causal Segment-Masked Transformer $A^{(\ell)}$ + residual $\mathcal{D}_{\text{hnet}}$ + AdaLN + cascading event planner) | Complete 6/6 neural event tokenizer across FourRoom, Push-T, and Cube ($L = 2, 3$, 3 seeds) |
 
 ---
 

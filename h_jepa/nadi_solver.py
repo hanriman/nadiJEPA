@@ -433,6 +433,7 @@ class NadiHierarchicalSolver:
         tau_temp: float = 0.25,
         surprise_kappa: float = 3.0,
         every_step_replan: bool = False,
+        threshold_multiplier: float = 1.0,
     ):
         self.hjepa = hjepa
         self.level_solvers = dict(level_solvers)
@@ -442,6 +443,7 @@ class NadiHierarchicalSolver:
         self.tau_temp = float(tau_temp)
         self.surprise_kappa = float(surprise_kappa)
         self.every_step_replan = bool(every_step_replan)
+        self.threshold_multiplier = float(threshold_multiplier)
 
         self._n_envs: int | None = None
         self._action_dim: int | None = None
@@ -475,6 +477,13 @@ class NadiHierarchicalSolver:
                 level=level,
             )
         self.reset()
+
+    def get_active_eval_taus(self) -> dict[int, float]:
+        """Return active float32 inference thresholds per upper level l >= 2."""
+        return {
+            lvl: float(self.hjepa.get_dc_stage(lvl).router.active_tau.item())
+            for lvl in range(2, self.hjepa.num_levels + 1)
+        }
 
     def reset(self) -> None:
         """Reset all persistent multi-level inference caches for a fresh episode."""
@@ -934,14 +943,32 @@ class NadiHierarchicalSolver:
         }
 
 
+def _resolve_nadi_plan_cfg(cfg: Any) -> dict:
+    merged: dict = {}
+    hnet_eval = (cfg.get("hnet_temporal", None) or {}).get("eval", None)
+    if hnet_eval is not None:
+        for k, v in hnet_eval.items():
+            merged[k] = v
+    nadi_plan = cfg.get("nadi_plan", None)
+    if nadi_plan is not None:
+        for k, v in nadi_plan.items():
+            merged[k] = v
+    return merged
+
+
 def build_nadi_hierarchical_solver(cfg: Any, model: Any) -> NadiHierarchicalSolver:
     """Instantiate per-level GradientSolvers wrapped in NadiHierarchicalSolver."""
-    nadi_plan_cfg = cfg.get("nadi_plan", {}) or {}
-    sigma_dur = float(nadi_plan_cfg.get("sigma_dur", 1.5))
-    tau_temp = float(nadi_plan_cfg.get("tau_temp", 0.25))
-    h_cap = int(nadi_plan_cfg.get("h_cap", 12))
-    surprise_kappa = float(nadi_plan_cfg.get("surprise_kappa", 3.0))
-    every_step_replan = bool(nadi_plan_cfg.get("every_step_replan", False))
+    nadi_plan_cfg = _resolve_nadi_plan_cfg(cfg)
+    sigma_dur = float(nadi_plan_cfg.get("sigma_dur", nadi_plan_cfg.get("soft_arrival_sigma_dur", 1.5)))
+    tau_temp = float(nadi_plan_cfg.get("tau_temp", nadi_plan_cfg.get("soft_arrival_temp", 0.25)))
+    h_cap = int(nadi_plan_cfg.get("h_cap", nadi_plan_cfg.get("horizon_cap", 12)))
+    raw_kappa = nadi_plan_cfg.get("surprise_kappa", nadi_plan_cfg.get("surprise_fallback_kappa", 3.0))
+    surprise_kappa = float("inf") if raw_kappa is None else float(raw_kappa)
+    replan_mode = str(nadi_plan_cfg.get("replan_mode", "cascading_event")).lower()
+    every_step_replan = bool(
+        nadi_plan_cfg.get("every_step_replan", replan_mode == "every_step")
+    )
+    threshold_multiplier = float(nadi_plan_cfg.get("threshold_multiplier", 1.0))
 
     level_solvers = {}
     for level in range(1, model.num_levels + 1):
@@ -963,4 +990,5 @@ def build_nadi_hierarchical_solver(cfg: Any, model: Any) -> NadiHierarchicalSolv
         tau_temp=tau_temp,
         surprise_kappa=surprise_kappa,
         every_step_replan=every_step_replan,
+        threshold_multiplier=threshold_multiplier,
     )

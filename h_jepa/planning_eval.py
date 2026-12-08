@@ -15,8 +15,10 @@ from sklearn import preprocessing
 from torchvision.transforms import v2 as transforms
 
 from data import (
+    Compose,
     IMAGENET_STATS,
     NORMALIZER_ARTIFACT_FILENAME,
+    get_column_normalizer_from_artifact,
     load_normalizer_artifact,
 )
 from eval_config_utils import _build_policy_plan_config, _is_hierarchical_solver
@@ -251,6 +253,155 @@ def build_solver(cfg: DictConfig, model):
     return hydra.utils.instantiate(cfg.solver, model=model)
 
 
+def _resolve_nadi_eval_cfg(cfg: DictConfig) -> dict:
+    merged: dict = {}
+    hnet_eval = (cfg.get("hnet_temporal", None) or {}).get("eval", None)
+    if hnet_eval is not None:
+        for k, v in hnet_eval.items():
+            merged[k] = v
+    nadi_plan = cfg.get("nadi_plan", None)
+    if nadi_plan is not None:
+        for k, v in nadi_plan.items():
+            merged[k] = v
+    return merged
+
+
+def _normalize_uint8_eval_calibration_batch(batch: dict) -> None:
+    for key, value in list(batch.items()):
+        if not key.startswith("pixels"):
+            continue
+        if not torch.is_tensor(value) or value.dtype != torch.uint8:
+            continue
+        view_shape = [1] * value.ndim
+        view_shape[-3] = 3
+        mean = value.new_tensor(IMAGENET_STATS["mean"], dtype=torch.float32).view(*view_shape)
+        std = value.new_tensor(IMAGENET_STATS["std"], dtype=torch.float32).view(*view_shape)
+        normed = value.float().div_(255.0).sub_(mean).div_(std)
+        mask_key = key.replace("pixels", "valid_mask", 1)
+        if mask_key in batch and torch.is_tensor(batch[mask_key]):
+            vm = batch[mask_key].to(device=normed.device, dtype=normed.dtype)
+            while vm.ndim < normed.ndim:
+                vm = vm.unsqueeze(-1)
+            normed.mul_(vm)
+        batch[key] = normed
+
+
+def _resolve_eval_calibration_dataset_path(cfg: DictConfig, ds_spec: str) -> tuple[str, Path]:
+    """Resolve explicit eval_calibration_dataset (file path or name under cache_dir) -> (name, dir)."""
+    raw = Path(str(ds_spec)).expanduser()
+    if raw.suffix == ".h5" or raw.is_file():
+        resolved = _resolve_existing_path(raw)
+        if not resolved.is_file():
+            raise FileNotFoundError(
+                f"eval_calibration_dataset file not found: {ds_spec!r} (resolved: {resolved})."
+            )
+        return resolved.stem, resolved.parent
+
+    cache_dir = Path(cfg.get("cache_dir") or swm.data.utils.get_cache_dir())
+    h5_path = cache_dir / f"{ds_spec}.h5"
+    if not h5_path.is_file():
+        raise FileNotFoundError(
+            f"eval_calibration_dataset {ds_spec!r} not found at {h5_path}."
+        )
+    return str(ds_spec), cache_dir
+
+
+def _configure_eval_threshold_slider(
+    cfg: DictConfig,
+    model,
+) -> tuple[float, dict[int, float], dict[int, torch.Tensor | None]]:
+    """Apply Upgrade 3 inference threshold slider (r) to a NadiJEPA model before planning eval.
+
+    Returns:
+        (multiplier, eval_taus, prev_eval_taus_for_restore)
+    """
+    if model is None or not getattr(model, "dynamic_chunking", False):
+        return 1.0, {}, {}
+
+    from models.dynamic_chunking import calibrate_eval_thresholds
+    from torch.utils.data import DataLoader, Subset
+
+    nadi_eval_cfg = _resolve_nadi_eval_cfg(cfg)
+    multiplier = float(nadi_eval_cfg.get("threshold_multiplier", 1.0))
+    prev_eval_taus: dict[int, torch.Tensor | None] = {
+        lvl: getattr(model.get_dc_stage(lvl).router, "eval_tau", None)
+        for lvl in range(2, int(model.num_levels) + 1)
+    }
+
+    if multiplier == 1.0:
+        eval_taus = calibrate_eval_thresholds(
+            model, None, multiplier=1.0, apply_to_model=True
+        )
+        return multiplier, eval_taus, prev_eval_taus
+
+    ds_spec = nadi_eval_cfg.get("eval_calibration_dataset", None)
+    if ds_spec in (None, "", "null"):
+        raise ValueError(
+            "nadi_plan.eval_calibration_dataset must be explicitly set when "
+            f"threshold_multiplier != 1.0 (got threshold_multiplier={multiplier})."
+        )
+
+    ds_name, ds_dir = _resolve_eval_calibration_dataset_path(cfg, str(ds_spec))
+    artifact = getattr(model, "normalizer_artifact", None)
+    if artifact is None and cfg.get("policy", "random") not in (None, "random"):
+        artifact = _load_policy_normalizer_artifact(cfg)
+
+    uses_proprio = bool(
+        hasattr(model, "_level_uses_proprio") and model._level_uses_proprio(1)
+    )
+    keys_to_load = ["pixels", "action"] + (["proprio"] if uses_proprio else [])
+    action_block = int(cfg.hierarchical_plan_config.level1.get("action_block", 5))
+    max_frames = int(nadi_eval_cfg.get("eval_calibration_max_frames", 32))
+    val_ds = swm.data.HDF5Dataset(
+        name=ds_name,
+        keys_to_load=keys_to_load,
+        keys_to_cache=[k for k in keys_to_load if k != "pixels"],
+        cache_dir=ds_dir,
+        level1={"frameskip": action_block, "num_steps": 4},
+        variable_length=True,
+        max_level1_frames=max_frames,
+        min_level1_frames=4,
+    )
+    if artifact is not None:
+        extra_transforms = [
+            get_column_normalizer_from_artifact(artifact, col, col)
+            for col in keys_to_load
+            if col != "pixels" and col in artifact.get("stats", {})
+        ]
+        if extra_transforms:
+            val_ds.transform = Compose(*extra_transforms)
+
+    max_clips = int(nadi_eval_cfg.get("eval_calibration_clips", 256))
+    n_select = min(max_clips, len(val_ds))
+    gen = torch.Generator().manual_seed(int(cfg.get("seed", 42)))
+    indices = torch.randperm(len(val_ds), generator=gen)[:n_select].tolist()
+    val_loader = DataLoader(
+        Subset(val_ds, indices),
+        batch_size=min(32, max(1, len(indices))),
+        shuffle=False,
+        drop_last=False,
+        num_workers=0,
+        pin_memory=False,
+    )
+    eval_taus = calibrate_eval_thresholds(
+        model,
+        val_loader,
+        multiplier=multiplier,
+        num_clips=n_select,
+        normalize_batch=_normalize_uint8_eval_calibration_batch,
+        apply_to_model=True,
+    )
+    print(f"Calibrated eval router thresholds (r={multiplier}): {eval_taus}")
+    return multiplier, eval_taus, prev_eval_taus
+
+
+def _restore_eval_taus(model, prev_eval_taus: dict[int, torch.Tensor | None]) -> None:
+    if model is None or not prev_eval_taus or not getattr(model, "dynamic_chunking", False):
+        return
+    for lvl, prev_val in prev_eval_taus.items():
+        model.get_dc_stage(lvl).router.set_eval_tau(prev_val)
+
+
 def _build_policy(
     cfg: DictConfig,
     process: dict,
@@ -400,48 +551,66 @@ def _run_chunked_eval(
     ]
 
     policy, gens = None, []
-    for start in assigned_starts:
-        path = chunk_paths[start]
-        if path.exists():
-            continue
-        end = min(start + chunk_size, n)
-        if policy is None:
-            policy = _build_policy(cfg, process, transform, model=model)
-            solver = getattr(policy, "solver", None)
-            gens = [
-                (s.torch_gen, s.torch_gen.initial_seed())
-                for s in getattr(solver, "level_solvers", {1: solver}).values()
-                if hasattr(s, "torch_gen")
-            ]
-        for gen, seed in gens:
-            gen.manual_seed(seed + start)
-        # shallow per-episode copies: evaluate_from_dataset reassigns their columns in place
-        chunk = {**payload, "data": [dict(ep) for ep in payload["data"][start:end]], "episodes_idx": ep_idx[start:end]}
-        world = swm.World(**{**world_cfg, "num_envs": end - start}, image_shape=image_shape)
-        try:
-            world.set_policy(policy)
-            t0 = time.time()
-            with torch.enable_grad(), sdpa_kernel(SDPBackend.MATH):
-                metrics = world.evaluate_from_dataset(
-                    None,
-                    episodes_idx=None,
-                    start_steps=None,
-                    goal_offset_steps=cfg.eval.goal_offset_steps,
-                    eval_budget=cfg.eval.eval_budget,
-                    callables=callables,
-                    load_eval_trajs_path=chunk,
-                    process=process,
-                    start_state_mode=cfg.eval.get("start_state_mode", "dataset_full"),
-                    goal_state_mode=cfg.eval.get("goal_state_mode", "dataset_full"),
-                )
-            metrics["evaluation_time"] = time.time() - t0
-        finally:
-            world.close()
-        metrics["solve_records"] = pop_solve_records(getattr(policy, "solver", None))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_serialize_metrics(metrics)))
-        os.replace(tmp, path)  # atomic: a preemption never leaves a partial chunk file
-        print(f"tasks {start}-{end}: success_rate {metrics['success_rate']:.1f}")
+    slider_multiplier, slider_eval_taus = 1.0, {}
+    prev_eval_taus: dict[int, torch.Tensor | None] = {}
+    in_memory_model = model is not None
+    try:
+        for start in assigned_starts:
+            path = chunk_paths[start]
+            if path.exists():
+                continue
+            end = min(start + chunk_size, n)
+            if policy is None:
+                if model is None and cfg.get("policy", "random") != "random":
+                    model = load_model(cfg, None)
+                if model is not None and getattr(model, "dynamic_chunking", False):
+                    slider_multiplier, slider_eval_taus, prev_eval_taus = (
+                        _configure_eval_threshold_slider(cfg, model)
+                    )
+                policy = _build_policy(cfg, process, transform, model=model)
+                solver = getattr(policy, "solver", None)
+                gens = [
+                    (s.torch_gen, s.torch_gen.initial_seed())
+                    for s in getattr(solver, "level_solvers", {1: solver}).values()
+                    if hasattr(s, "torch_gen")
+                ]
+            for gen, seed in gens:
+                gen.manual_seed(seed + start)
+            # shallow per-episode copies: evaluate_from_dataset reassigns their columns in place
+            chunk = {**payload, "data": [dict(ep) for ep in payload["data"][start:end]], "episodes_idx": ep_idx[start:end]}
+            world = swm.World(**{**world_cfg, "num_envs": end - start}, image_shape=image_shape)
+            try:
+                world.set_policy(policy)
+                t0 = time.time()
+                with torch.enable_grad(), sdpa_kernel(SDPBackend.MATH):
+                    metrics = world.evaluate_from_dataset(
+                        None,
+                        episodes_idx=None,
+                        start_steps=None,
+                        goal_offset_steps=cfg.eval.goal_offset_steps,
+                        eval_budget=cfg.eval.eval_budget,
+                        callables=callables,
+                        load_eval_trajs_path=chunk,
+                        process=process,
+                        start_state_mode=cfg.eval.get("start_state_mode", "dataset_full"),
+                        goal_state_mode=cfg.eval.get("goal_state_mode", "dataset_full"),
+                    )
+                metrics["evaluation_time"] = time.time() - t0
+            finally:
+                world.close()
+            metrics["solve_records"] = pop_solve_records(getattr(policy, "solver", None))
+            if slider_eval_taus:
+                metrics["threshold_multiplier"] = float(slider_multiplier)
+                metrics["eval_taus"] = {
+                    f"level{lvl}": float(val) for lvl, val in slider_eval_taus.items()
+                }
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(_serialize_metrics(metrics)))
+            os.replace(tmp, path)  # atomic: a preemption never leaves a partial chunk file
+            print(f"tasks {start}-{end}: success_rate {metrics['success_rate']:.1f}")
+    finally:
+        if in_memory_model and prev_eval_taus:
+            _restore_eval_taus(model, prev_eval_taus)
 
     missing_chunks = [p for p in chunk_paths.values() if not p.exists()]
     if missing_chunks and num_shards > 1:
@@ -470,6 +639,16 @@ def _run_chunked_eval(
         "evaluation_time": sum(c["evaluation_time"] for c in chunks),
         "chunk_size": chunk_size,
     }
+    if slider_eval_taus:
+        metrics_to_save["threshold_multiplier"] = float(slider_multiplier)
+        metrics_to_save["eval_taus"] = {
+            f"level{lvl}": float(val) for lvl, val in slider_eval_taus.items()
+        }
+    elif chunks and "eval_taus" in chunks[0]:
+        metrics_to_save["threshold_multiplier"] = float(
+            chunks[0].get("threshold_multiplier", 1.0)
+        )
+        metrics_to_save["eval_taus"] = dict(chunks[0]["eval_taus"])
     _atomic_write_text(results_dir / "metrics.yaml", OmegaConf.to_yaml(metrics_to_save))
     print(metrics_to_save)
     solve_records = [r for c in chunks for r in c["solve_records"]]
@@ -525,8 +704,18 @@ def run_planning_eval(
         )
 
     world = swm.World(**world_cfg, image_shape=image_shape)
+    slider_multiplier, slider_eval_taus = 1.0, {}
+    prev_eval_taus: dict[int, torch.Tensor | None] = {}
+    in_memory_model = model is not None
 
     try:
+        if not dump_eval_only:
+            if model is None and cfg.get("policy", "random") != "random":
+                model = load_model(cfg, None)
+            if model is not None and getattr(model, "dynamic_chunking", False):
+                slider_multiplier, slider_eval_taus, prev_eval_taus = (
+                    _configure_eval_threshold_slider(cfg, model)
+                )
         policy = _build_policy(cfg, process, transform, model=model)
         world.set_policy(policy)
 
@@ -561,6 +750,8 @@ def run_planning_eval(
         end_time = time.time()
     finally:
         world.close()
+        if in_memory_model and prev_eval_taus:
+            _restore_eval_taus(model, prev_eval_taus)
 
     if dump_eval_only:
         payload = torch.load(dump_eval_trajs_path, weights_only=False)
@@ -578,6 +769,16 @@ def run_planning_eval(
 
     metrics_to_save = _serialize_metrics(metrics)
     metrics_to_save["evaluation_time"] = end_time - start_time
+    if slider_eval_taus:
+        metrics_to_save["threshold_multiplier"] = float(slider_multiplier)
+        metrics_to_save["eval_taus"] = {
+            f"level{lvl}": float(val) for lvl, val in slider_eval_taus.items()
+        }
+    elif chunks and "eval_taus" in chunks[0]:
+        metrics_to_save["threshold_multiplier"] = float(
+            chunks[0].get("threshold_multiplier", 1.0)
+        )
+        metrics_to_save["eval_taus"] = dict(chunks[0]["eval_taus"])
 
     metrics_path = resolved_results_dir / "metrics.yaml"
     metrics_path.write_text(OmegaConf.to_yaml(metrics_to_save))

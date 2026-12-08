@@ -18,9 +18,16 @@ nadijepa:
   ngroups: 1
   chunk_size: 64
   dechunk_weight: 1.0
-  ratio_weight: 0.03
+  ratio_weight: 0.02
   dur_weight: 0.05
   hnet_lr: 1.0e-04
+  calibrate_thresholds: true
+  calibration_clips: 1024
+  threshold_clamp: [0.15, 0.75]
+  recalibrate_step: 300
+  use_split_temp_sigmoid: true
+  t_ratio: 0.10
+  t_smooth: 0.25
   use_topdown_adaln: true
   use_chunk_context_residual: true
 

@@ -15,12 +15,13 @@ from loguru import logger as logging
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
-from hjepa_utils import create_world_model, hjepa_forward
+from hjepa_utils import create_world_model, hjepa_forward, resolve_nadi_cfg
 from utils import (
     ModelObjectCallBack,
     DebugArtifactCleanupCallback,
     PlanningEvalCallback,
     ResumeCheckpoint,
+    RouterThresholdCalibrationCallback,
 )
 from final_probing_decoding_eval import FinalProbingDecodingEvalCallback
 from data import (
@@ -155,7 +156,7 @@ def build_hjepa_param_groups(model, cfg) -> list[dict]:
     param_groups = []
     seen_ids: set[int] = set()
     dynamic_chunking = bool(getattr(model, "dynamic_chunking", False))
-    nadi_cfg = cfg.get("nadijepa", {}) or {}
+    nadi_cfg = resolve_nadi_cfg(cfg)
     base_hnet_lr = float(nadi_cfg.get("hnet_lr", 1.0e-4))
     prev_hnet_lr = base_hnet_lr
 
@@ -440,6 +441,30 @@ def run(cfg):
     resume_file = run_dir / "lightning_resume" / "last.ckpt"
     resume_every = cfg.get("resume_every_n_steps", 2000)
     resume_callbacks = [ResumeCheckpoint(resume_file, resume_every)] if resume_every else []
+    # Upgrade 1: Clamped sequential router threshold calibration (Step 0 + optional recalibrate_step)
+    nadi_cfg = resolve_nadi_cfg(cfg)
+    calibration_callbacks = []
+    if bool(getattr(world_model.model, "dynamic_chunking", False)) and bool(
+        nadi_cfg.get("calibrate_thresholds", False)
+    ):
+        if bool(nadi_cfg.get("use_split_temp_sigmoid", True)):
+            clamp_raw = nadi_cfg.get("threshold_clamp", [0.15, 0.75])
+            recal_raw = nadi_cfg.get("recalibrate_step", 300)
+            calibration_callbacks.append(
+                RouterThresholdCalibrationCallback(
+                    train_dataset=train_dataset,
+                    batch_size=min(32, int(cfg.loader.batch_size)),
+                    calibration_clips=int(nadi_cfg.get("calibration_clips", 1024)),
+                    clamp_range=(float(clamp_raw[0]), float(clamp_raw[1])),
+                    recalibrate_step=None if recal_raw in (None, "null") else int(recal_raw),
+                    seed=int(cfg.seed),
+                    normalize_batch=_normalize_uint8_images_on_device,
+                )
+            )
+        else:
+            logging.warning(
+                "calibrate_thresholds=true ignored because use_split_temp_sigmoid=false (legacy tau=0.5)."
+            )
     # Only enable spt requeue_checkpoint on SLURM jobs (avoids 266 MiB/epoch last.ckpt bloat on Colab/Kaggle).
     spt.set(requeue_checkpoint=bool(os.environ.get("SLURM_JOB_ID")) and not resume_every)
 
@@ -462,6 +487,7 @@ def run(cfg):
     trainer = pl.Trainer(
         **trainer_kwargs,
         callbacks=[
+        *calibration_callbacks,
         *resume_callbacks,
         debug_cleanup_callback,
         object_dump_callback,

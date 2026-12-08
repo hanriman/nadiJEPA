@@ -109,7 +109,8 @@ def test_probe_latents_end_to_end_nadijepa(tmp_path: Path):
 
 def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert not (ROOT / "notebooks" / "kaggle_pusht5k_nadijepa.ipynb").exists()
-    nb_path = ROOT / "notebooks" / "kaggle" / "kaggle_pusht5k_nadijepa.ipynb"
+    assert not (ROOT / "notebooks" / "kaggle" / "kaggle_pusht5k_nadijepa.ipynb").exists()
+    nb_path = ROOT / "notebooks" / "kaggle" / "kaggle_fourroom_nadijepa.ipynb"
     assert nb_path.is_file()
     nb = nbformat.read(nb_path, as_version=4)
     nbformat.validate(nb)
@@ -121,8 +122,16 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     for idx, cell in enumerate(code_cells):
         ast.parse(cell.source, filename=f"kaggle_cell_{idx}")
 
-    # Mandatory operational guardrails from docs/nadiJEPA.md Section 8
-    assert "Hanifanrn/pusht-5k" in full_source
+    # Official FourRoom Distractors dataset & operational guardrails
+    assert "jepa-world-models/h-jepa" in full_source
+    assert "fourroom_tp35_d1.h5" in full_source
+    assert "fourroom_tp35_d1_val.h5" in full_source
+    assert "fourroom_tp35_cross2_goal75_n50_d1.pt" in full_source
+    assert "fourroom_nadijepa_l2" in full_source
+    assert "USE_OFFICIAL_HJEPA_CKPT = True" in full_source
+    assert "MAX_EPOCHS = 7" in full_source
+    assert "EVAL_NUM_TASKS = 50" in full_source
+    assert "THRESHOLD_MULTIPLIER = 1.0" in full_source
     assert "https://github.com/hanriman/nadiJEPA.git" in full_source
     assert "if not os.path.exists(VENV_PY):" in full_source
     assert "uv" in full_source
@@ -181,6 +190,7 @@ def test_colab_notebook_schema_syntax_and_guardrails():
     for expected in (
         'ARM = "6_nadijepa_l2"',
         'DATASET_MODE = "pusht_full"',
+        'SMOKE_DATASET_MODE = "pusht5k"',
         "USE_OFFICIAL_HJEPA_CKPT = True",
         "CLIP_START_STRIDE = 1",
         "EVAL_NUM_TASKS = 50",
@@ -207,6 +217,9 @@ def test_colab_notebook_schema_syntax_and_guardrails():
     assert 'env.pop("PYTORCH_CUDA_ALLOC_CONF", None)' in full_source
     assert "GLOBAL_BATCH_SIZE = 128" in full_source
     assert 'DATASET_MODE = "pusht_full"' in full_source
+    assert 'SMOKE_DATASET_MODE = "pusht5k"' in full_source
+    assert "SMOKE_DATA_DIR" in full_source
+    assert "hjepa_data_pusht5k" in full_source
     assert "USE_OFFICIAL_HJEPA_CKPT = True" in full_source
     assert "CLIP_START_STRIDE = 1" in full_source
     assert "EVAL_NUM_TASKS = 50" in full_source
@@ -229,16 +242,21 @@ def test_colab_notebook_schema_syntax_and_guardrails():
 
 
 @pytest.mark.parametrize(
-    "config_name",
+    "config_name,expected_env",
     [
-        "pusht_hjepa_l2",
-        "pusht_hjepa_varclip_l2",
-        "pusht_hjepa_varclip_l3",
-        "pusht_nadijepa_l2",
-        "pusht_nadijepa_l3",
+        ("pusht_hjepa_l2", "pusht"),
+        ("pusht_hjepa_varclip_l2", "pusht"),
+        ("pusht_hjepa_varclip_l3", "pusht"),
+        ("pusht_nadijepa_l2", "pusht"),
+        ("pusht_nadijepa_l3", "pusht"),
+        ("fourroom_hjepa_l2", "fourroom"),
+        ("fourroom_hjepa_varclip_l2", "fourroom"),
+        ("fourroom_hjepa_varclip_l3", "fourroom"),
+        ("fourroom_nadijepa_l2", "fourroom"),
+        ("fourroom_nadijepa_l3", "fourroom"),
     ],
 )
-def test_hydra_train_configs_compose_cleanly(config_name: str):
+def test_hydra_train_configs_compose_cleanly(config_name: str, expected_env: str):
     from omegaconf import OmegaConf
 
     if not OmegaConf.has_resolver("eval"):
@@ -246,25 +264,36 @@ def test_hydra_train_configs_compose_cleanly(config_name: str):
     cfg_dir = str((ROOT / "h_jepa" / "config" / "train").resolve())
     with initialize_config_dir(version_base=None, config_dir=cfg_dir):
         cfg = compose(config_name=config_name)
-        assert cfg.env == "pusht"
+        assert cfg.env == expected_env
         assert cfg.level1.encoder.use_mask_token is False
 
 
 @pytest.mark.parametrize(
-    "config_name",
-    ["pusht_l2", "pusht_varclip_l2", "pusht_varclip_l3", "pusht_nadijepa_l2", "pusht_nadijepa_l3"],
+    "config_name,expected_env_name",
+    [
+        ("pusht_l2", "swm/PushT-v1"),
+        ("pusht_varclip_l2", "swm/PushT-v1"),
+        ("pusht_varclip_l3", "swm/PushT-v1"),
+        ("pusht_nadijepa_l2", "swm/PushT-v1"),
+        ("pusht_nadijepa_l3", "swm/PushT-v1"),
+        ("fourroom_l2", "swm/FourRoomDistractors-v0"),
+        ("fourroom_varclip_l2", "swm/FourRoomDistractors-v0"),
+        ("fourroom_varclip_l3", "swm/FourRoomDistractors-v0"),
+        ("fourroom_nadijepa_l2", "swm/FourRoomDistractors-v0"),
+        ("fourroom_nadijepa_l3", "swm/FourRoomDistractors-v0"),
+    ],
 )
-def test_hydra_eval_configs_compose_cleanly(config_name: str):
+def test_hydra_eval_configs_compose_cleanly(config_name: str, expected_env_name: str):
     from planning_eval import load_eval_config
 
     cfg_dir = str((ROOT / "h_jepa" / "config" / "eval").resolve())
     with initialize_config_dir(version_base=None, config_dir=cfg_dir):
         cfg = compose(config_name=config_name)
-        assert cfg.world.env_name == "swm/PushT-v1"
+        assert cfg.world.env_name == expected_env_name
 
         # PlanningEvalCallback calls load_eval_config() INSIDE an active Hydra context!
         loaded = load_eval_config(config_name=config_name)
-        assert loaded.world.env_name == "swm/PushT-v1"
+        assert loaded.world.env_name == expected_env_name
         assert "solvers" in loaded.solver
         assert "eval_budget" in loaded.eval
         if "nadijepa" in config_name:
@@ -274,6 +303,9 @@ def test_hydra_eval_configs_compose_cleanly(config_name: str):
             assert int(loaded.hierarchical_plan_config.receding_horizon) == 1
         if config_name == "pusht_varclip_l3":
             assert float(loaded.hierarchical_plan_config.level2.action_cost_weight) == pytest.approx(0.2)
+        if config_name.startswith("fourroom_nadijepa"):
+            assert float(loaded.hierarchical_plan_config.level1.action_cost_weight) == pytest.approx(0.0)
+            assert loaded.hierarchical_plan_config.level2.horizon_one_goal_cost_space == "upper"
 
 
 def test_arm1b_and_nadijepa_train_configs_aligned():
@@ -288,12 +320,20 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
             "pusht_hjepa_varclip_l3",
             "pusht_nadijepa_l2",
             "pusht_nadijepa_l3",
+            "fourroom_hjepa_varclip_l2",
+            "fourroom_hjepa_varclip_l3",
+            "fourroom_nadijepa_l2",
+            "fourroom_nadijepa_l3",
         ):
             cfg = compose(config_name=name)
             assert float(cfg.optimizer.warmup_ratio) == pytest.approx(0.01)
             assert cfg.level1.predictor.use_rope is True
             assert cfg.level2.predictor.use_rope is True
             assert float(cfg.level2.lr) == pytest.approx(1.5e-5)
+            if "nadijepa" in name:
+                assert float(cfg.nadijepa.ratio_weight) == pytest.approx(0.02)
+                assert cfg.nadijepa.calibrate_thresholds is True
+                assert cfg.nadijepa.use_split_temp_sigmoid is True
 
 
 def test_jepa_rollout_uses_full_context_when_rope_enabled():
@@ -457,3 +497,60 @@ def test_legacy_upstream_pickled_hjepa_and_flat_jepa_compatibility(tmp_path: Pat
     assert report_flat["num_levels"] == 1
     assert report_flat["dynamic_chunking"] is False
     assert np.isfinite(report_flat["open_loop_rollout"]["mean_nmse"])
+
+
+def test_probe_latents_fourroom_distractors_teleport_immunity(tmp_path: Path):
+    """Verify probe_latents.py probes FourRoom columns (xy, distractor0_xy, min_distractor_dist) and teleport immunity."""
+    torch.manual_seed(0)
+    h5_path = tmp_path / "fourroom_tp35_d1_val.h5"
+    n_eps, ep_len, img_size = 6, 45, 32
+    lengths = [ep_len] * n_eps
+    offsets = np.cumsum([0] + lengths[:-1]).astype(np.int64)
+    total = sum(lengths)
+    rng = np.random.default_rng(7)
+
+    pixels = rng.integers(0, 255, size=(total, img_size, img_size, 3), dtype=np.uint8)
+    actions = rng.standard_normal((total, 2)).astype(np.float32)
+    xy = np.zeros((total, 2), dtype=np.float32)
+    dist_xy = np.zeros((total, 2), dtype=np.float32)
+    min_dist = np.zeros((total,), dtype=np.float32)
+    for ep in range(n_eps):
+        o = offsets[ep]
+        t = np.linspace(20.0, 200.0, ep_len, dtype=np.float32)
+        xy[o : o + ep_len, 0] = t
+        xy[o : o + ep_len, 1] = 50.0 + 0.2 * t
+        mid = ep_len // 2
+        dist_xy[o : o + mid, :] = 30.0
+        dist_xy[o + mid : o + ep_len, :] = 180.0  # teleport jump > 25 px
+        min_dist[o : o + ep_len] = np.linalg.norm(xy[o : o + ep_len] - dist_xy[o : o + ep_len], axis=-1)
+
+    with h5py.File(h5_path, "w") as f:
+        f.create_dataset("ep_len", data=np.asarray(lengths, dtype=np.int64))
+        f.create_dataset("ep_offset", data=offsets)
+        f.create_dataset("pixels", data=pixels, chunks=(1, img_size, img_size, 3))
+        f.create_dataset("action", data=actions)
+        f.create_dataset("xy", data=xy)
+        f.create_dataset("distractor0_xy", data=dist_xy)
+        f.create_dataset("min_distractor_dist", data=min_dist)
+
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    model, _ = create_world_model(cfg)
+    model.eval()
+    ckpt_path = tmp_path / "fourroom_nadijepa_l2_object.ckpt"
+    torch.save(model, ckpt_path)
+
+    report = run_probe_latents(
+        ckpt_path=ckpt_path,
+        h5_path=h5_path,
+        device="cpu",
+        frameskip=5,
+        max_episodes=6,
+        max_horizon=4,
+        gd_steps=2,
+    )
+    assert "xy" in report["ridge_probes"]["level1"]["post_proj"]
+    assert "distractor0_xy" in report["ridge_probes"]["level2"]["post_proj"]
+    assert "min_distractor_dist" in report["ridge_probes"]["level1"]["post_proj"]
+    tp = report["nadijepa_boundaries"]["distractor_teleport_immunity"]
+    assert tp["teleport_frames"] > 0
+    assert tp["non_teleport_frames"] > 0

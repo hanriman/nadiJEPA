@@ -1,418 +1,156 @@
 # NadiJEPA: Pure-U-Net Temporal H-Net Hierarchical JEPA
 
-> **NadiJEPA** (*nadi* — Indonesian for *pulse / heartbeat / adaptive rhythm*) extends [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) by replacing fixed temporal strides with end-to-end **Mamba-2 Dynamic Chunking**, **Causal Segment-Masked Transformer** action pooling, **top-down residual Mamba-2 dechunking** into AdaLN gates, and **cascading asynchronous event-triggered planning**—while keeping unmodified baseline H-JEPA and Arm 1b variable-clip controls runnable behind Hydra config flags.
+> **NadiJEPA** (*nadi* — Indonesian for *pulse / heartbeat / adaptive rhythm*) extends [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) by replacing fixed upper-level temporal strides with end-to-end **calibrated split-temperature Mamba-2 Dynamic Chunking**, **Causal Segment-Masked Transformer** action pooling, **top-down residual Mamba-2 dechunking** into predictor AdaLN gates, **DDP-global count-synced compression budgeting**, and **cascading asynchronous event-triggered planning** with a training-free **inference-time threshold slider**—while keeping unmodified baseline H-JEPA (Arm 1a) and fixed-stride variable-clip controls (Arm 1b) runnable behind Hydra flags.
 
-### Quick Links
-- **Documentation Hub:** [`docs/README.md`](docs/README.md)
-  - [Architecture & Codebase Map](docs/ARCHITECTURE.md)
-  - [Training & Ablation Guide (Arms 1a–6)](docs/TRAINING_AND_ABLATIONS.md)
-  - [Kaggle `T4 x2` (`Hanifanrn/pusht-5k`), Colab & SLURM Playbook](docs/KAGGLE_AND_RUNTIMES.md)
-  - [Sharded Evaluation & Offline Latent X-Ray (`scripts/probe_latents.py`)](docs/EVAL_AND_PROBING.md)
-  - [Phase 0–5 Testing Suite (`uv run pytest`)](docs/TESTING.md)
-  - [Full Technical Specification](docs/nadiJEPA.md)
-- **Turnkey Notebooks:**
-  - Kaggle `T4 x2` (`Hanifanrn/pusht-5k`): [`notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`](notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb)
-  - Google Colab (`T4` / `L4` / `A100` + Drive): [`notebooks/colab/colab_pusht_nadijepa.ipynb`](notebooks/colab/colab_pusht_nadijepa.ipynb)
+---
 
-### Quickstart (`uv`)
+## Key Capabilities
+
+- **Calibrated Split-Temperature Mamba-2 Routing ($\ell \ge 2$):** Outer 2-layer causal Mamba-2 encoders and cosine dissimilarity routers ($s_t^{\text{cos}} \in [0, 1]$) with sequential outer-to-inner quantile threshold calibration ($\tau_\ell \in [0.15, 0.75]$ at Step 0 and `recalibrate_step: 300`, stored as non-trainable buffers) and split-temperature sigmoids ($T_{\text{ratio}} = 0.10$ for $\mathcal{L}_{\text{ratio}}$; $T_{\text{smooth}} = 0.25$ for Causal EMA + STE dechunking).
+- **Unbounded Action Pooling & Duration Prediction:** Single-pass 1-layer Causal Segment-Masked Transformer ($A^{(\ell)}$) with sinusoidal intra-chunk positions and native PyTorch SDPA (zero jagged `cu_seqlens` packing), paired with a scalar log-duration head $D^{(\ell)}$.
+- **Top-Down Slow-to-Fast Feedback:** Strictly causal EMA smoothing and a 1-layer residual Mamba-2 dechunker ($\mathcal{D}_{\text{hnet}}^{(\ell)}$) extrapolate active chunk anchors into lower-level predictor AdaLN conditioning gates with exact train–test parity.
+- **DDP-Invariant Compression & Anti-Collapse:** Global count-synced $\mathcal{L}_{\text{ratio}}^{(\ell)}$ ($\alpha_{\text{ratio}} = 0.02$) and per-timestep masked DDP `SIGReg` match single-GPU global-batch gradients across uneven clip lengths and dynamic chunk counts.
+- **Cascading Async Planner & Compute Pareto Slider:** Persistent multi-level Mamba-2 caches wake upper levels only on router pulses, scheduled arrivals, or slow-space surprise, and sweep Success Rate vs. Planner TFLOPs at test time via `nadi_plan.threshold_multiplier` ($r \in [0.8, 1.25]$) without retraining.
+- **Multi-Runtime Portability:** Runs identically across **Kaggle `T4 x2`** (`16-mixed`, pure-PyTorch SSD fallback, chunked ViT grad checkpointing), **Google Colab `L4`/`A100`**, and **Linux/SLURM** clusters (`bf16-mixed`, optional `mamba-ssm` CUDA kernels) with `GLOBAL_BATCH_SIZE = 128`.
+
+---
+
+## Quickstart (`uv`)
+
+Requires Python `3.11` (`torch==2.7.1`).
+
 ```bash
 git clone https://github.com/hanriman/nadiJEPA.git && cd nadiJEPA
+
+# Push-T / lightweight training + dev
 uv sync --python 3.11 --extra train --extra pusht --group dev
+
+# (Optional) Full benchmark environments (FourRoom, OGBench Cube, Visual AntMaze)
+uv sync --python 3.11 --extra train --extra env --group dev
+
+# Run the full test suite (Phase 0-5 + routing/ratio-loss upgrades)
 uv run pytest tests/ -v
 ```
 
----
-
-## Upstream Base Repository (`kevinghst/H-JEPA`)
-
-<h1 align="center">
-    <p><b>H-JEPA: End-to-End Learning of Hierarchical World Models for Visual Planning</b></p>
-</h1>
-
-<div align="center" style="line-height: 1;">
-  <a href="https://arxiv.org/abs/2610.06805" target="_blank" style="margin: 2px;"><img alt="ArXiv" src="https://img.shields.io/badge/arXiv-2610.06805-b5212f?logo=arxiv" style="display: inline-block; vertical-align: middle;"/></a>
-  <a href="https://h-jepa.com/" target="_blank" style="margin: 2px;"><img alt="Website" src="https://img.shields.io/badge/Website-h--jepa.com-blue" style="display: inline-block; vertical-align: middle;"/></a>
-  <a href="https://huggingface.co/datasets/jepa-world-models/h-jepa" target="_blank" style="margin: 2px;"><img alt="HuggingFace Dataset" src="https://img.shields.io/badge/🤗%20Dataset-jepa--world--models/h--jepa-ffc107" style="display: inline-block; vertical-align: middle;"/></a>
-  <a href="https://huggingface.co/jepa-world-models/h-jepa" target="_blank" style="margin: 2px;"><img alt="HuggingFace Models" src="https://img.shields.io/badge/🤗%20Models-jepa--world--models/h--jepa-ffc107" style="display: inline-block; vertical-align: middle;"/></a>
-</div>
-
-<br>
-
-<p align="center">
-  Wancong Zhang*,
-  Basile Terver*,
-  Mike Rabbat,
-  Yann LeCun&dagger;,
-  Randall Balestriero&dagger;
-</p>
-
-<p align="center">
-  <b>AMI Labs</b>, NYU, INRIA Paris, Brown University<br>
-  <sub>* equal contribution, &dagger; equal advising</sub>
-</p>
-
-<p align="center">
-  <a href="assets/teaser-video.mp4">
-    <img src="assets/teaser.gif" alt="Animated H-JEPA planning illustration in Visual AntMaze, with decoded subgoals at three levels and planning success versus compute. Click for the MP4 video." width="800">
-  </a>
-</p>
+### Turnkey Cloud Notebooks
+- **Kaggle `T4 x2` (Official FourRoom Distractors):** [`notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb`](notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb)
+- **Google Colab (`T4` / `L4` / `A100` + Drive, Official Push-T + `pusht5k` smoke option):** [`notebooks/colab/colab_pusht_nadijepa.ipynb`](notebooks/colab/colab_pusht_nadijepa.ipynb)
 
 ---
 
-H-JEPA learns a hierarchy of action-conditioned JEPA world models end-to-end, with each level predicting farther ahead
-in its own learned latent space.
-Hierarchical planning with H-JEPA proceeds top-down: the top level optimizes progress toward the goal, and each level's predictions become subgoals for the level below.
-On Visual AntMaze, a three-level H-JEPA achieves **73.3%** planning success against **18.0%** using the flat [LeWorldModel](https://arxiv.org/abs/2603.19312), with a fraction of planner compute.
+## Data Setup (Push-T & FourRoom Distractors)
 
-This repository contains the training and planning code for H-JEPA. It supports Visual AntMaze,
-FourRoom Distractors, OGBench Cube, Push-T, and offline planning on DROID. It contains scripts to reproduce
-Figure 6 (bottom row), Tables 1 and 9, and Figure 9(b)
-of the [H-JEPA paper](https://arxiv.org/abs/2610.06805).
-It is built on [LeWM](https://github.com/lucas-maes/le-wm) and
-[stable-worldmodel](https://github.com/galilai-group/stable-worldmodel).
-
-## 1) Installation
+Export `HJEPA_HOME` to store datasets and checkpoints:
 
 ```bash
-git clone https://github.com/kevinghst/H-JEPA.git && cd H-JEPA
-conda create -n hjepa python=3.11.13 && conda activate hjepa
-pip install -e ".[train,env]" --extra-index-url https://download.pytorch.org/whl/cu128
-export HJEPA_HOME=/path/to/data   # datasets, expert policies and checkpoints live here
+export HJEPA_HOME=/path/to/hjepa_data
+mkdir -p "$HJEPA_HOME"
 ```
 
-**Choose your workflow:**
+- **Official FourRoom Distractors (4.06 GB train + 0.16 GB val — fits natively on Kaggle):**
+  ```bash
+  hf download jepa-world-models/h-jepa fourroom_tp35_d1.h5 fourroom_tp35_d1_val.h5 SHA256SUMS \
+    --repo-type dataset --local-dir "$HJEPA_HOME"
+  ```
+- **Full Push-T (18,487 episodes, publication parity — default in Colab notebook):**
+  ```bash
+  hf download quentinll/lewm-pusht --repo-type dataset --local-dir "$HJEPA_HOME" --include "*.zst"
+  hf download jepa-world-models/h-jepa pusht_expert_val.h5 --repo-type dataset --local-dir "$HJEPA_HOME"
+  unzstd "$HJEPA_HOME/pusht_expert_train.h5.zst"
+  uv run python scripts/data/add_pusht_block_ori.py "$HJEPA_HOME/pusht_expert_train.h5"
+  ```
+- **Fast Smoke/Prototype Push-T (`Hanifanrn/pusht-5k`, 5,000 episodes — optional smoke-test dataset in Colab):**
+  ```bash
+  hf download Hanifanrn/pusht-5k --repo-type dataset --local-dir "$HJEPA_HOME" \
+    --include "pusht_expert_train.h5" --include "pusht_expert_val.h5"
+  ```
+- **Fixed 50-task Evaluation Trajectories (Push-T & FourRoom):**
+  ```bash
+  cd h_jepa
+  hf download jepa-world-models/h-jepa --repo-type dataset --local-dir assets --include "eval_trajs/*"
+  ```
 
-- **[Train and evaluate on Visual AntMaze](#2-run-h-jepa)** — start with a concrete example.
-- **[Reproduce the paper's simulation results](#3-reproducing-push-t-ogbench-cube-visual-antmaze-fourroom)**
-- **[Reproduce the paper's DROID results](#4-reproducing-droid)**
+---
 
-## 2) Run H-JEPA
+## Training, Evaluation & Diagnostics
 
-Run commands from `h_jepa/` unless noted (`cd h_jepa` after installation).
+Run training and evaluation commands from `h_jepa/`:
 
-### 2.1) Training
-
-Train three-level H-JEPA on Visual AntMaze with seed 42. First prepare the
-[AntMaze datasets](#31-datasets), including the probing files, and [evaluation tasks](#32-evaluation-tasks).
-
+### 1. Training
 ```bash
-python main_hjepa.py --config-name ant_hjepa_l3 seed=42
+cd h_jepa
+
+# Full NadiJEPA (L=2 and L=3; calibrated split-temp routing, alpha_ratio=0.02)
+uv run python main_hjepa.py --config-name pusht_nadijepa_l2 seed=42
+uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
+uv run python main_hjepa.py --config-name fourroom_nadijepa_l2 seed=42
+uv run python main_hjepa.py --config-name fourroom_nadijepa_l3 seed=42
+
+# Mandatory Control (Arm 1b: fixed-stride H-JEPA + variable-length T1=32 loader, 0% episode rejection)
+uv run python main_hjepa.py --config-name pusht_hjepa_varclip_l2 seed=42
+uv run python main_hjepa.py --config-name pusht_hjepa_varclip_l3 seed=42
+uv run python main_hjepa.py --config-name fourroom_hjepa_varclip_l2 seed=42
+uv run python main_hjepa.py --config-name fourroom_hjepa_varclip_l3 seed=42
+
+# Ablation: Uncalibrated fixed threshold (tau=0.5, raw s_cos routing fallback)
+uv run python main_hjepa.py --config-name pusht_nadijepa_l2 \
+  output_model_name=pusht_nadijepa_l2_uncalibrated \
+  nadijepa.calibrate_thresholds=false \
+  nadijepa.use_split_temp_sigmoid=false seed=42
 ```
 
-Training configs follow `<env>_<model>`; see the [model/config tables](#5-configuration-reference) for other choices.
-
-Training automatically runs planning evaluation at the end.
-
-Runs write to `$HJEPA_HOME/ckpts/<env>/<env>_<model>/seed<seed>/`:
-
-- `<env>_<model>_object.ckpt`, `config.yaml`, logs and the stable-pretraining cache `spt/`;
-- `planning_eval/epoch_XXXX/metrics.yaml`: final planning eval with the matching planner and model seed;
-- `final_probing_decoding_eval/`: frozen-model probes and decoders (`config/probing/<env>.yaml`).
-
-### 2.2) Standalone planning evaluation
-
-Use this to evaluate a pretrained checkpoint or rerun evaluation with different planner settings.
-
-Here we evaluate the three-level H-JEPA model from above using three-level hierarchical planning on Visual AntMaze. Prepare the
-[evaluation tasks](#32-evaluation-tasks) and either train the model or
-[download its checkpoint](#34-pretrained-checkpoints-optional) first.
-
+### 2. Planning Evaluation & Inference Threshold Slider ($r$)
 ```bash
-python eval.py --config-name ant_l3 seed=42 output.dir=eval_l3 \
-  policy="$HJEPA_HOME/ckpts/ant/ant_hjepa_l3/seed42/ant_hjepa_l3_object.ckpt"
+CKPT="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt"
+
+# Cascading event-triggered planning (default r = 1.0 uses stored checkpoint tau directly)
+uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
+  policy="$CKPT" eval.num_eval=50 output.dir=eval_cascading
+
+# Every-step replanning ablation (reuses the same checkpoint)
+uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
+  policy="$CKPT" eval.num_eval=50 nadi_plan.every_step_replan=true output.dir=eval_everystep
+
+# Inference-time threshold slider sweep (r != 1.0 requires explicit eval_calibration_dataset)
+for R in 0.8 1.25; do
+  uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
+    policy="$CKPT" eval.num_eval=50 \
+    nadi_plan.threshold_multiplier=$R \
+    nadi_plan.eval_calibration_dataset="$HJEPA_HOME/pusht_expert_val.h5" \
+    output.dir="eval_r${R}"
+done
 ```
 
-Results are saved beside the checkpoint in `eval_l3/metrics.yaml`; `success_rate` is reported as a percentage.
-Completed tasks are skipped on rerun. Use a new `output.dir` when changing planner settings.
-
-For cluster training and evaluation, see [Running on SLURM](docs/SLURM.md).
-
-## 3) Reproducing Push-T, OGBench Cube, Visual AntMaze, FourRoom
-
-Reproduces the bottom row of Figure 6 and the level-1 columns of Tables 1 and 9.
-Results report paper success rates
-(%, mean ± SE over seeds 42, 43, 44; planner seed = model seed).
-**For evaluation only, download [tasks](#32-evaluation-tasks) and [checkpoints](#34-pretrained-checkpoints-optional);
-datasets are needed for training and probing.**
-
-### 3.1) Datasets
-
-The datasets are HDF5 files under `$HJEPA_HOME`.
-
-| Environment | Files | Source |
-|---|---|---|
-| Push-T | `pusht_expert_train.h5`, `pusht_expert_val.h5` | download (LeWM + HF) |
-| OGBench Cube | `cube_single_expert_train.h5`, `cube_single_expert_val.h5` | download (LeWM) + split |
-| Visual AntMaze | `visual_antmaze_medium_{explore_stitch_train,stitch_val,probing_train,probing_eval}.h5` | download (HF) or generate |
-| FourRoom Distractors | `fourroom_tp35_d1{,_val,_probing,_probing_val}.h5` | download (HF) or generate |
-
-**Push-T and Cube.** The training data is LeWM's release
-([`quentinll/lewm-pusht`](https://huggingface.co/datasets/quentinll/lewm-pusht),
-[`quentinll/lewm-cube`](https://huggingface.co/datasets/quentinll/lewm-cube), MIT). The Push-T
-validation set is in our release. From the repository root:
-
+### 3. Offline 3-in-1 Latent X-Ray & Boundary Diagnostics
 ```bash
-hf download quentinll/lewm-pusht --repo-type dataset --local-dir $HJEPA_HOME --include "*.zst"
-hf download quentinll/lewm-cube --repo-type dataset --local-dir $HJEPA_HOME --include "*.zst"
-hf download jepa-world-models/h-jepa pusht_expert_val.h5 --repo-type dataset --local-dir $HJEPA_HOME
-unzstd $HJEPA_HOME/pusht_expert_train.h5.zst
-tar -I unzstd -xf $HJEPA_HOME/cube_single_expert.tar.zst -C $HJEPA_HOME
-python scripts/data/add_pusht_block_ori.py "$HJEPA_HOME/pusht_expert_train.h5"  # add block_ori for probing
-python scripts/data/split_cube.py  # first 9,800 episodes for training; last 200 for validation
+uv run python scripts/probe_latents.py \
+  --ckpt "$CKPT" \
+  --h5 "$HJEPA_HOME/pusht_expert_val.h5" \
+  --max-episodes 40 \
+  --planning-compute "$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/eval_cascading/planning_compute.json" \
+  --out "$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/probe_xray.json"
 ```
 
-**Visual AntMaze and FourRoom Distractors.** Download the eight files from
-[`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa):
+---
 
-```bash
-hf download jepa-world-models/h-jepa --repo-type dataset --local-dir $HJEPA_HOME \
-  --include "visual_antmaze_medium_*" --include "fourroom_tp35_d1*" --include SHA256SUMS
-(cd "$HJEPA_HOME" && sha256sum -c --ignore-missing SHA256SUMS)
-```
+## Documentation Hub
 
-<details>
-<summary>Optional: collect AntMaze and FourRoom datasets</summary>
+| Document | Contents |
+| :--- | :--- |
+| [`docs/README.md`](docs/README.md) | Documentation index & 60-second quickstart |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Codebase module map, two-pass U-Net dataflow, Mamba-2 parity & planner design |
+| [`docs/TRAINING_AND_ABLATIONS.md`](docs/TRAINING_AND_ABLATIONS.md) | Full ablation matrix (Arms 1a–6), stage-specific LRs, AMP/RoPE settings |
+| [`docs/EVAL_AND_PROBING.md`](docs/EVAL_AND_PROBING.md) | Sharded multi-GPU eval, threshold slider sweeps, `planning_compute.json`, and `probe_latents.py` |
+| [`docs/KAGGLE_AND_RUNTIMES.md`](docs/KAGGLE_AND_RUNTIMES.md) | Kaggle `T4 x2`, Google Colab, and Linux/SLURM runtime playbooks |
+| [`docs/TESTING.md`](docs/TESTING.md) | Automated `pytest` verification suite (Phase 0–5 + routing/ratio-loss upgrades) |
+| [`docs/AUDIT_AND_FIXES.md`](docs/AUDIT_AND_FIXES.md) | Repository audit log and verified remediations |
+| [`docs/nadiJEPA.md`](docs/nadiJEPA.md) | Complete unified technical specification (Mamba-2 DC, clamped calibration, split-temp routing, DDP ratio sync, inference slider, and multi-runtime playbook) |
+| [`docs/SLURM.md`](docs/SLURM.md) | SLURM cluster launch reference |
 
-From the repository root:
+---
 
-```bash
-bash scripts/data/collect_datasets.sh
-```
+## Attribution & License
 
-Uses the matching configs in `scripts/data/config/`. AntMaze requires the
-[OGBench](https://github.com/seohongpark/ogbench) ant expert policy in `$HJEPA_HOME/ogbench_experts/ant/`:
+Built on top of [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) ([arXiv:2610.06805](https://arxiv.org/abs/2610.06805)), [`galilai-group/stable-worldmodel`](https://github.com/galilai-group/stable-worldmodel), [`lucas-maes/le-wm`](https://github.com/lucas-maes/le-wm), and the Dynamic Chunking / Mamba-2 formulations from [`goombalab/hnet`](https://github.com/goombalab/hnet) and [`state-spaces/mamba`](https://github.com/state-spaces/mamba).
 
-```bash
-mkdir -p $HJEPA_HOME/ogbench_experts
-wget -qO- https://rail.eecs.berkeley.edu/datasets/ogbench/experts.tar.gz \
-  | tar xz -C $HJEPA_HOME/ogbench_experts --strip-components=1 experts/ant
-```
-
-FourRoom collection reproduced the downloads in our checks. AntMaze follows the same distribution
-but is not byte-identical because some reset randomness is unseeded. Its downloaded training set
-contains 12,500 explore + 12,500 stitch episodes (the seed-42 paper training data), with only training
-columns; collected files include extra columns. Probing evaluation uses 155 explore + 155 stitch episodes.
-
-</details>
-
-### 3.2) Evaluation tasks
-
-Each environment has a fixed set of 50 start/goal tasks under `h_jepa/assets/eval_trajs/`.
-From `h_jepa/`, download them from
-[`jepa-world-models/h-jepa`](https://huggingface.co/datasets/jepa-world-models/h-jepa):
-
-```bash
-hf download jepa-world-models/h-jepa --repo-type dataset --local-dir assets --include "eval_trajs/*"
-(cd assets/eval_trajs && sha256sum -c SHA256SUMS)
-```
-
-<details>
-<summary>Optional: regenerate evaluation tasks</summary>
-
-```bash
-# Visual AntMaze: start/goal cells 3 grid cells apart, reached by the expert policy
-# (needs the OGBench ant expert in $HJEPA_HOME/ogbench_experts/ant/, see 3.1)
-python scripts/generate_maze_expert_grid_eval_tasks.py --config-name ant_flat \
-  --output-path assets/eval_trajs/ant/expert_grid_d3_n50.pt \
-  --d-low 3 --d-high 3 --num-episodes 50 --rollout-budget 125 --seed 42
-
-# FourRoom Distractors: writes one file per active-distractor count; the evals use _d1
-# (no dataset needed)
-python scripts/generate_fourroom_eval_tasks.py \
-  --data-config-path ../scripts/data/config/fourroom_tp35_d0to5.yaml \
-  --output-dir assets/eval_trajs/fourroom --output-stem fourroom_tp35 \
-  --cross-n-rooms 2 --max-steps 75 --num-episodes 50
-
-# OGBench Cube: 20-step windows centred on the grasp, from the val split
-# (needs cube_single_expert_val.h5, see 3.1)
-python scripts/generate_dataset_eval_trajs.py --config-name cube_flat \
-  --dataset-name cube_single_expert_val --traj-sampling-mode cube_pickup_centered \
-  --goal-offset-steps 20 --eval-budget 50 --seed 42 \
-  --output-path assets/eval_trajs/ogbench/goal_offset_20_pickup_val.pt
-
-# Push-T: 75-step windows from the val split, stratified over episodes
-# (needs pusht_expert_val.h5, see 3.1)
-python eval.py --config-name pusht_flat policy=random load_eval_trajs_path=null \
-  eval.goal_offset_steps=75 eval.dataset_name=pusht_expert_val seed=42 \
-  dump_eval_trajs_path=assets/eval_trajs/pusht/goal_offset_75_val.pt
-```
-
-</details>
-
-### 3.3) Training
-
-Train all 4 environments × 7 models × 3 seeds (84 runs):
-
-```bash
-scripts/train_all.sh
-```
-
-Runs are sequential. Filter with `ENVS`, `MODELS`, `SEEDS`, e.g.
-`ENVS=cube MODELS="lewm hjepa_l3" SEEDS=42 scripts/train_all.sh`, or submit each training command
-as a separate cluster job. Outputs follow §2.1.
-
-### 3.4) Pretrained checkpoints (optional)
-
-To skip training (§3.3), download all 84 trained models (4 environments × 7 models × 3 seeds, 9.7 GB) from
-[`jepa-world-models/h-jepa`](https://huggingface.co/jepa-world-models/h-jepa)
-(the DROID models are in §4.3):
-
-```bash
-hf download jepa-world-models/h-jepa --local-dir $HJEPA_HOME/ckpts --exclude "droid/*"
-# one environment only: --include "cube/*" instead of --exclude; one seed: add --include "*/seed42/*"
-```
-
-Checkpoints and `normalizer.pt` use the training layout (§2.1), ready for the eval scripts below.
-
-### 3.5) Depth comparison (Figure 6)
-
-First complete [training (§3.3)](#33-training) or [download pretrained checkpoints (§3.4)](#34-pretrained-checkpoints-optional),
-and prepare the [evaluation tasks (§3.2)](#32-evaluation-tasks). Trained and downloaded checkpoints use the same directory layout expected by this script.
-
-Training runs this eval automatically; to evaluate saved checkpoints:
-
-```bash
-scripts/eval_depth.sh
-```
-
-Results are saved next to each checkpoint in `eval_<planner>/metrics.yaml`.
-Both this script and the cost-ladder script accept `ENVS` and `SEEDS` filters.
-Each requires all relevant model checkpoints for the selected environments and seeds; neither accepts a `MODELS` filter.
-For a single checkpoint, use [standalone evaluation (§2.2)](#22-standalone-planning-evaluation).
-
-See the [expected results reported in the paper](docs/RESULTS.md#depth-comparison-figure-6).
-
-### 3.6) Cost ladder (Tables 1 and 9)
-
-First complete [training (§3.3)](#33-training) or [download pretrained checkpoints (§3.4)](#34-pretrained-checkpoints-optional),
-and prepare the [evaluation tasks (§3.2)](#32-evaluation-tasks).
-
-Evaluate each H-JEPA model with level-1 planning and either native or projected cost:
-
-```bash
-scripts/eval_cost_ladder.sh
-```
-
-Results go beside each checkpoint in `eval_flat/metrics.yaml` (native L1) and
-`eval_l<k>_project/metrics.yaml` (level-k cost, k = 2 … model depth).
-
-See the [expected results reported in the paper](docs/RESULTS.md#cost-ladder-tables-1-and-9).
-
-## 4) Reproducing DROID
-
-Evaluate open-loop planning on real-robot videos from DROID. Plans are scored against recorded expert trajectories;
-this evaluation measures trajectory fidelity, not closed-loop task success.
-
-Reproduces Figure 9(b).
-**For evaluation only, download the [evaluation clips](#41-data) (252 MB) and
-[checkpoints](#43-pretrained-checkpoints-optional); the 91 GB training set is needed for training only.**
-
-### 4.1) Data
-
-Download DROID data to `$HJEPA_HOME/droid/` ([dataset details and license](https://huggingface.co/datasets/jepa-world-models/h-jepa)).
-
-**Evaluation clips.** The 16 evaluation episodes, raw 1280×720 in `droid_raw/1.0.1/`:
-
-```bash
-hf download jepa-world-models/h-jepa --repo-type dataset --local-dir $HJEPA_HOME \
-  --include droid/droid_raw_eval16.tar --include droid/SHA256SUMS
-(cd $HJEPA_HOME/droid && sha256sum -c --ignore-missing SHA256SUMS && tar -xf droid_raw_eval16.tar)
-```
-
-**Training data.** 91 GB of tar shards, re-encoded at 256×256 in `droid_256p/1.0.1/`:
-
-```bash
-hf download jepa-world-models/h-jepa --repo-type dataset --local-dir $HJEPA_HOME --include "droid/*"
-bash $HJEPA_HOME/droid/extract.sh    # checks SHA256SUMS, untars all shards; --delete drops the tars
-```
-
-Models train at 5 fps on 74,896 episodes, excluding the 16 evaluation clips, with 64 validation episodes.
-
-### 4.2) Training
-
-Train 3 models × 3 seeds (1, 1000, 10000), for 9 runs:
-
-```bash
-ENVS=droid scripts/train_all.sh
-```
-
-| Config | Model | GPUs × batch | Epochs |
-|---|---|---|---|
-| `droid_lewm` | flat LeWM + IDM | 2 × 128 | 100 |
-| `droid_hwm_l2` | HWM: identity level 2, trained end-to-end | 2 × 128 | 100 |
-| `droid_hjepa_l2` | H-JEPA: latent-MLP level 2, trained end-to-end | 2 × 128 | 100 |
-
-Each epoch is 292 steps. Run inside a SLURM allocation with 2 GPUs and 2 tasks per node:
-the script uses `srun --ntasks-per-node=2 python main_hjepa.py --config-name droid_<model> seed=<seed>`.
-Alternatively, submit each command separately. `MODELS` and `SEEDS` filter runs.
-
-Outputs follow §2.1, with snapshots `droid_<model>_epoch_<N>_object.ckpt` every `save_every_n_epochs`.
-
-### 4.3) Pretrained checkpoints (optional)
-
-To skip training (§4.2), download the 9 trained models (3 models × 3 seeds, 2.7 GB) from
-[`jepa-world-models/h-jepa`](https://huggingface.co/jepa-world-models/h-jepa):
-
-```bash
-hf download jepa-world-models/h-jepa --local-dir $HJEPA_HOME/ckpts --include "droid/*"
-# one model only: --include "droid/droid_hjepa_l2/*"; one seed: --include "droid/*/seed1/*"
-```
-
-`droid_<model>_object.ckpt` (the epoch-100 model) and `normalizer.pt` use the training layout (§4.2),
-without the epoch snapshots, ready for the eval script below.
-
-### 4.4) Planning evaluation
-
-First complete [training (§4.2)](#42-training) or [download pretrained checkpoints (§4.3)](#43-pretrained-checkpoints-optional),
-and prepare the [evaluation clips (§4.1)](#41-data). Trained and downloaded checkpoints use the same directory layout expected by this script.
-
-Plan each clip start → goal in one open-loop call and score against ground-truth actions.
-Evaluate all models with planner seeds 1, 2, 3, writing `eval_{flat,l2}/plan_seed<ps>/eval.csv` beside
-each checkpoint and printing mean ± SE per model (filter with `MODELS`, `SEEDS`, `PLAN_SEEDS`):
-
-```bash
-scripts/eval_droid.sh
-```
-
-For standalone evaluation, adapt the [command in §2.2](#22-standalone-planning-evaluation)
-to your DROID checkpoint, using `droid_flat` for LeWM or `droid_l2` for HWM and H-JEPA.
-
-Fréchet fidelity measures how closely the planned end-effector path follows the expert trajectory:
-0% corresponds to zero motion, and 100% to an exact match. The `frechet/skill_mean` column in `eval.csv`
-reports mean fidelity across the 16 clips; multiply by 100 to express it as a percentage.
-
-See the [expected results reported in the paper](docs/RESULTS.md#droid-planning-figure-9b).
-
-## 5) Configuration reference
-
-See [ARCHITECTURE.md](h_jepa/ARCHITECTURE.md) for model and planner internals.
-Configs use `<env>` = `ant`, `fourroom`, `cube`, `pusht` or `droid`.
-The simulation environments support the options below. DROID supports models `lewm`, `hjepa_l2` and `hwm_l2`,
-with planners `flat` for LeWM and `l2` for H-JEPA/HWM.
-
-| Model (`config/train/<env>_<model>.yaml`) | Description |
-|---|---|
-| `lewm` | Flat LeWM (one level) |
-| `hjepa_l2`, `hjepa_l3`, `hjepa_l4` | End-to-end H-JEPA with 2/3/4 levels |
-| `hwm_l2`, `hwm_l3`, `hwm_l4` | HWM: identity upper encoders, no upper-level SIGReg |
-
-| Planner (`config/eval/<env>_<planner>.yaml`) | Description |
-|---|---|
-| `flat` | Level-1 planning |
-| `l2`, `l3`, `l4` | Hierarchical planning for H-JEPA and HWM |
-| `l2_project`, `l3_project`, `l4_project` | Level-1 planning with cost in the level-2/3/4 latent |
-
-## 6) Citation
-
-```bibtex
-@article{zhang2026hjepa,
-  title   = {{H-JEPA}: End-to-End Learning of Hierarchical World Models for Visual Planning},
-  author  = {Zhang, Wancong and Terver, Basile and Rabbat, Mike and LeCun, Yann and Balestriero, Randall},
-  journal = {arXiv preprint arXiv:2610.06805},
-  year    = {2026}
-}
-```
-
-## 7) License
-
-MIT (see `LICENSE`).
+Licensed under the MIT License (see [`LICENSE`](LICENSE)).

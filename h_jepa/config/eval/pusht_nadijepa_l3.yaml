@@ -9,6 +9,9 @@ nadi_plan:
   tau_temp: 0.25
   surprise_kappa: 3.0
   every_step_replan: false
+  threshold_multiplier: 1.0
+  eval_calibration_dataset: null
+  eval_calibration_clips: 256
 
 hierarchical_plan_config:
   receding_horizon: 1

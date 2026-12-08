@@ -6,7 +6,9 @@ with boolean masks and native PyTorch SDPA (zero jagged cu_seqlens / varlen kern
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import logging
 import math
 
 import torch
@@ -14,6 +16,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .mamba2_wrapper import BackendType, Mamba2Cache, Mamba2Stack, RMSNorm
+
+logger = logging.getLogger(__name__)
 
 
 def shift_prev_actions(actions: torch.Tensor, seq_len: int) -> torch.Tensor:
@@ -126,39 +130,111 @@ class OuterMambaEncoder(nn.Module):
         return self.mamba.step(x_t, cache)
 
 
-class CosineRouter(nn.Module):
-    """Pure H-Net cosine dissimilarity router operating in float32."""
+@dataclass
+class RouterOutput:
+    """Detailed float32 outputs from CosineRouter."""
 
-    def __init__(self, d_model: int, eps: float = 1e-6):
+    s_cos: torch.Tensor      # (B, T) raw cosine dissimilarity in [0, 1]
+    p_ratio: torch.Tensor    # (B, T) sharp sigmoid probability for L_ratio G_l
+    p_smooth: torch.Tensor   # (B, T) gentle sigmoid probability for EMA & STE (p_smooth[:, 0] == 1)
+    b: torch.Tensor          # (B, T) bool discrete boundaries (b = (s_cos >= tau) & vm, b[:, 0] = vm[:, 0])
+    tau: torch.Tensor        # scalar float32 threshold actually used
+
+
+class CosineRouter(nn.Module):
+    """Calibrated split-temperature H-Net cosine dissimilarity router operating in float32."""
+
+    def __init__(
+        self,
+        d_model: int,
+        eps: float = 1e-6,
+        use_split_temp_sigmoid: bool = True,
+        t_ratio: float = 0.10,
+        t_smooth: float = 0.25,
+    ):
         super().__init__()
         self.d_model = int(d_model)
         self.eps = float(eps)
+        self.use_split_temp_sigmoid = bool(use_split_temp_sigmoid)
+        self.t_ratio = float(t_ratio)
+        self.t_smooth = float(t_smooth)
+        if self.t_ratio <= 0.0 or self.t_smooth <= 0.0:
+            raise ValueError(
+                f"Router temperatures must be > 0, got t_ratio={t_ratio}, t_smooth={t_smooth}"
+            )
         self.W_q = nn.Linear(self.d_model, self.d_model, bias=False)
         self.W_k = nn.Linear(self.d_model, self.d_model, bias=False)
         # Identity initialization makes initial cosine dissimilarity track raw representational change
         nn.init.eye_(self.W_q.weight)
         nn.init.eye_(self.W_k.weight)
+        # Non-trainable registered threshold buffer (serialized in checkpoints, updated by calibration)
+        self.register_buffer("tau", torch.tensor(0.5, dtype=torch.float32))
+        # Non-persistent runtime inference threshold override (Upgrade 3 slider)
+        self.eval_tau: torch.Tensor | None = None
 
-    def forward(
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        tau_key = prefix + "tau"
+        if tau_key not in state_dict and "tau" in self._buffers:
+            state_dict[tau_key] = torch.tensor(
+                0.5, dtype=torch.float32, device=self._buffers["tau"].device
+            )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def set_eval_tau(self, value: float | torch.Tensor | None) -> None:
+        """Set or clear the runtime inference threshold override (non-persistent)."""
+        if value is None:
+            self.eval_tau = None
+            return
+        dev = self.W_q.weight.device
+        if torch.is_tensor(value):
+            self.eval_tau = value.detach().to(device=dev, dtype=torch.float32).reshape(())
+        else:
+            self.eval_tau = torch.tensor(float(value), device=dev, dtype=torch.float32)
+
+    @property
+    def active_tau(self) -> torch.Tensor:
+        """Return active float32 threshold (eval_tau if set, else tau when split-temp, else 0.5)."""
+        dev = self.W_q.weight.device
+        eval_tau = getattr(self, "eval_tau", None)
+        if eval_tau is not None:
+            return eval_tau.to(device=dev, dtype=torch.float32).reshape(())
+        if not bool(getattr(self, "use_split_temp_sigmoid", False)):
+            return torch.tensor(0.5, device=dev, dtype=torch.float32)
+        tau_buf = getattr(self, "tau", None)
+        if torch.is_tensor(tau_buf):
+            return tau_buf.to(device=dev, dtype=torch.float32).reshape(())
+        return torch.tensor(0.5, device=dev, dtype=torch.float32)
+
+    def _resolve_tau(
+        self,
+        tau_override: float | torch.Tensor | None,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if tau_override is not None:
+            if torch.is_tensor(tau_override):
+                return tau_override.detach().to(device=device, dtype=torch.float32).reshape(())
+            return torch.tensor(float(tau_override), device=device, dtype=torch.float32)
+        return self.active_tau.to(device=device, dtype=torch.float32)
+
+    def forward_detailed(
         self,
         h: torch.Tensor,
         valid_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Args:
-            h: (B, T, d_model) contextual features from OuterMambaEncoder.
-            valid_mask: Optional boolean mask (B, T).
-        Returns:
-            p: (B, T) boundary probabilities in [0, 1] (float32), with p[:, 0] = 1.0.
-            b: (B, T) boolean boundary indicators (b = (p >= 0.5) & valid_mask, b[:, 0] = m[:, 0]).
-        """
+        tau_override: float | torch.Tensor | None = None,
+    ) -> RouterOutput:
+        """Compute raw s_cos, split-temp (p_ratio, p_smooth), and discrete boundaries b in float32."""
         B, T, _ = h.shape
-        device_type = h.device.type if h.device.type in ("cuda", "cpu") else "cpu"
+        device = h.device
+        device_type = device.type if device.type in ("cuda", "cpu") else "cpu"
         vm = (
-            torch.ones(B, T, device=h.device, dtype=torch.bool)
+            torch.ones(B, T, device=device, dtype=torch.bool)
             if valid_mask is None
-            else valid_mask.to(device=h.device, dtype=torch.bool)
+            else valid_mask.to(device=device, dtype=torch.bool)
         )
+        use_split = bool(getattr(self, "use_split_temp_sigmoid", False))
+        t_ratio = float(getattr(self, "t_ratio", 0.10))
+        t_smooth = float(getattr(self, "t_smooth", 0.25))
+        tau_val = self._resolve_tau(tau_override, device=device)
 
         with torch.amp.autocast(device_type=device_type, enabled=False):
             h_f = h.float()
@@ -167,37 +243,90 @@ class CosineRouter(nn.Module):
             q_norm = q / (q.norm(p=2, dim=-1, keepdim=True) + self.eps)
             k_norm = k / (k.norm(p=2, dim=-1, keepdim=True) + self.eps)
 
-            p0 = torch.ones(B, 1, device=h.device, dtype=torch.float32)
+            ones0 = torch.ones(B, 1, device=device, dtype=torch.float32)
             if T > 1:
                 cos_sim = (q_norm[:, 1:] * k_norm[:, :-1]).sum(dim=-1)
-                p_rest = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
-                p = torch.cat([p0, p_rest], dim=1)
+                s_rest = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
+                s_cos = torch.cat([ones0, s_rest], dim=1)
+                if use_split:
+                    p_ratio_rest = torch.sigmoid((s_rest - tau_val) / t_ratio)
+                    p_smooth_rest = torch.sigmoid((s_rest - tau_val) / t_smooth)
+                    p_ratio = torch.cat([ones0, p_ratio_rest], dim=1)
+                    p_smooth = torch.cat([ones0, p_smooth_rest], dim=1)
+                else:
+                    p_ratio = s_cos
+                    p_smooth = s_cos
             else:
-                p = p0
+                s_cos = ones0
+                p_ratio = ones0
+                p_smooth = ones0
 
-            p = p * vm.float()
+            vm_f = vm.float()
+            s_cos_masked = s_cos * vm_f
+            p_ratio = p_ratio * vm_f
+            p_smooth = p_smooth * vm_f
 
-        b = (p >= 0.5) & vm
+        b = (s_cos >= tau_val) & vm
         b[:, 0] = vm[:, 0]
-        return p, b
+        return RouterOutput(
+            s_cos=s_cos_masked,
+            p_ratio=p_ratio,
+            p_smooth=p_smooth,
+            b=b,
+            tau=tau_val.detach(),
+        )
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+        *,
+        tau_override: float | torch.Tensor | None = None,
+        return_details: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | RouterOutput:
+        """
+        Args:
+            h: (B, T, d_model) contextual features from OuterMambaEncoder.
+            valid_mask: Optional boolean mask (B, T).
+            tau_override: Optional scalar threshold override.
+            return_details: If True, return RouterOutput(s_cos, p_ratio, p_smooth, b, tau).
+        Returns:
+            (p_smooth, b) by default, or RouterOutput when return_details=True.
+        """
+        out = self.forward_detailed(h, valid_mask=valid_mask, tau_override=tau_override)
+        if return_details:
+            return out
+        return out.p_smooth, out.b
 
     def step(
         self,
         h_t: torch.Tensor,
         k_prev: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Single-step online router evaluation.
+        *,
+        tau_override: float | torch.Tensor | None = None,
+        return_details: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
+        """Single-step online router evaluation using tau_eval (eval_tau if set else tau).
 
         Args:
             h_t: (B, d_model)
             k_prev: Optional (B, d_model) unit-normalized previous key (None at t = 0).
+            tau_override: Optional scalar threshold override.
+            return_details: If True, return (s_cos_t, p_ratio_t, p_smooth_t, b_t, k_norm).
         Returns:
-            p_t: (B,) float32 probability in [0, 1]
-            b_t: (B,) bool boundary indicator
-            k_t: (B, d_model) float32 unit-normalized key for next step
+            Default: (p_smooth_t, b_t, k_norm)
         """
         B = h_t.size(0)
-        device_type = h_t.device.type if h_t.device.type in ("cuda", "cpu") else "cpu"
+        device = h_t.device
+        device_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+        use_split = bool(getattr(self, "use_split_temp_sigmoid", False))
+        t_ratio = float(getattr(self, "t_ratio", 0.10))
+        t_smooth = float(getattr(self, "t_smooth", 0.25))
+        tau_eval = self._resolve_tau(tau_override, device=device)
+
         with torch.amp.autocast(device_type=device_type, enabled=False):
             h_f = h_t.float()
             q_t = F.linear(h_f, self.W_q.weight.float())
@@ -205,13 +334,23 @@ class CosineRouter(nn.Module):
             q_norm = q_t / (q_t.norm(p=2, dim=-1, keepdim=True) + self.eps)
             k_norm = k_t / (k_t.norm(p=2, dim=-1, keepdim=True) + self.eps)
             if k_prev is None:
-                p_t = torch.ones(B, device=h_t.device, dtype=torch.float32)
-                b_t = torch.ones(B, device=h_t.device, dtype=torch.bool)
+                s_cos_t = torch.ones(B, device=device, dtype=torch.float32)
+                p_ratio_t = torch.ones(B, device=device, dtype=torch.float32)
+                p_smooth_t = torch.ones(B, device=device, dtype=torch.float32)
+                b_t = torch.ones(B, device=device, dtype=torch.bool)
             else:
                 cos_sim = (q_norm * k_prev.float()).sum(dim=-1)
-                p_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
-                b_t = p_t >= 0.5
-        return p_t, b_t, k_norm
+                s_cos_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
+                b_t = s_cos_t >= tau_eval
+                if use_split:
+                    p_ratio_t = torch.sigmoid((s_cos_t - tau_eval) / t_ratio)
+                    p_smooth_t = torch.sigmoid((s_cos_t - tau_eval) / t_smooth)
+                else:
+                    p_ratio_t = s_cos_t
+                    p_smooth_t = s_cos_t
+        if return_details:
+            return s_cos_t, p_ratio_t, p_smooth_t, b_t, k_norm
+        return p_smooth_t, b_t, k_norm
 
 
 @dataclass
@@ -480,11 +619,15 @@ def compression_ratio_loss(
     valid_mask: torch.Tensor | None = None,
     target_ratio: float = 2.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """H-Net compression ratio loss L_ratio^(l) in float32 (excluding forced t=0).
+    """DDP-global count-synced H-Net compression ratio loss L_ratio^(l) in float32 (excluding t=0).
+
+    Sums hard boundary counts, differentiable soft probability sums, and valid token counts across
+    all DDP ranks before dividing, using exact gradient scaling so multi-GPU forward loss and
+    averaged parameter gradients match a single-GPU global-batch pass identically.
 
     Returns:
         loss: scalar float32 tensor
-        emp_rate: scalar float32 empirical boundary rate F_l (detached)
+        emp_rate: scalar float32 global empirical boundary rate F_l (detached)
     """
     N = float(target_ratio)
     if N <= 1.0:
@@ -494,27 +637,42 @@ def compression_ratio_loss(
     is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
     with torch.amp.autocast(device_type=device_type, enabled=False):
         if T <= 1:
-            vm = None
-            denom = p.new_tensor(0.0, dtype=torch.float32)
-            F_sum = p.new_tensor(0.0, dtype=torch.float32)
+            hard_local = p.new_tensor(0.0, dtype=torch.float32)
+            soft_local = p.float().sum() * 0.0
+            count_local = p.new_tensor(0.0, dtype=torch.float32)
         else:
-            vm = (
+            mask = (
                 torch.ones(B, T - 1, device=p.device, dtype=torch.float32)
                 if valid_mask is None
                 else valid_mask[:, 1:].to(device=p.device, dtype=torch.float32)
             )
-            denom = vm.sum()
-            F_sum = (vm * b[:, 1:].float()).sum()
+            hard_local = (b[:, 1:].float() * mask).sum()
+            soft_local = (p[:, 1:].float() * mask).sum()
+            count_local = mask.sum()
+
         if is_dist:
+            world_size = torch.distributed.get_world_size()
             with torch.no_grad():
-                stats = torch.stack([F_sum.detach(), denom.detach()])
-                torch.distributed.all_reduce(stats)
-                F_l = stats[0] / stats[1].clamp_min(1.0)
+                stats = torch.stack(
+                    [hard_local.detach(), soft_local.detach(), count_local.detach()]
+                )
+                torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM)
+                hard_global, soft_total_det, count_global = stats[0], stats[1], stats[2]
+            soft_global = (
+                float(world_size) * soft_local
+                + (soft_total_det - float(world_size) * soft_local.detach())
+            )
         else:
-            F_l = F_sum / denom.clamp_min(1.0)
-        if T <= 1 or float(denom.item()) <= 0.0:
-            return p.float().sum() * 0.0, F_l.detach()
-        G_l = (vm * p[:, 1:].float()).sum() / denom
+            hard_global = hard_local.detach()
+            soft_global = soft_local
+            count_global = count_local.detach()
+
+        if float(count_global.item()) <= 0.0:
+            return p.float().sum() * 0.0, p.new_tensor(0.0, dtype=torch.float32)
+
+        denom_global = count_global.clamp_min(1.0)
+        F_l = hard_global / denom_global
+        G_l = soft_global / denom_global
         loss = (N / (N - 1.0)) * ((N - 1.0) * F_l * G_l + (1.0 - F_l) * (1.0 - G_l))
         return loss, F_l.detach()
 
@@ -731,6 +889,9 @@ class DynamicChunkStage(nn.Module):
         chunk_size: int = 64,
         duration_hidden_dim: int = 128,
         mamba_backend: BackendType = "auto",
+        use_split_temp_sigmoid: bool = True,
+        t_ratio: float = 0.10,
+        t_smooth: float = 0.25,
     ):
         super().__init__()
         self.level = int(level)
@@ -750,7 +911,12 @@ class DynamicChunkStage(nn.Module):
             chunk_size=chunk_size,
             mamba_backend=mamba_backend,
         )
-        self.router = CosineRouter(d_model=d_model)
+        self.router = CosineRouter(
+            d_model=d_model,
+            use_split_temp_sigmoid=use_split_temp_sigmoid,
+            t_ratio=t_ratio,
+            t_smooth=t_smooth,
+        )
         self.duration_head = ScalarDurationHead(
             state_dim=d_model, action_dim=macro_action_dim, hidden_dim=duration_hidden_dim
         )
@@ -770,6 +936,14 @@ class DynamicChunkStage(nn.Module):
         self.zero_proj_in = _zero_init_linear(d_model, d_model)
         self.zero_proj_adaln = _zero_init_linear(d_model, d_prev)
 
+    @property
+    def tau(self) -> torch.Tensor:
+        """Non-trainable registered routing threshold buffer aliased from router.tau."""
+        tau_buf = getattr(self.router, "tau", None)
+        if torch.is_tensor(tau_buf):
+            return tau_buf
+        return torch.tensor(0.5, device=self.router.W_q.weight.device, dtype=torch.float32)
+
     def hnet_parameters(self):
         """Parameters belonging to H-Net outer routing/dechunking (stage-specific higher LR)."""
         for module in (
@@ -784,4 +958,423 @@ class DynamicChunkStage(nn.Module):
     def wm_parameters(self):
         """Parameters belonging to upper world-model head (duration head)."""
         yield from self.duration_head.parameters()
+
+
+def _gather_1d_scores_to_rank0(
+    local_scores: torch.Tensor,
+    device: torch.device,
+) -> torch.Tensor:
+    """Gather variable-length 1D float32 score tensors across all DDP ranks onto rank 0."""
+    scores_dev = local_scores.to(device=device, dtype=torch.float32).reshape(-1)
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return scores_dev.cpu()
+
+    world_size = torch.distributed.get_world_size()
+    rank = torch.distributed.get_rank()
+    n_local = torch.tensor([scores_dev.numel()], device=device, dtype=torch.long)
+    size_list = [torch.zeros_like(n_local) for _ in range(world_size)]
+    torch.distributed.all_gather(size_list, n_local)
+    sizes = [int(s.item()) for s in size_list]
+    max_n = max(sizes) if sizes else 0
+    if max_n == 0:
+        return torch.empty(0, dtype=torch.float32)
+
+    if scores_dev.numel() < max_n:
+        padded = F.pad(scores_dev, (0, max_n - scores_dev.numel()))
+    else:
+        padded = scores_dev
+    gathered = [torch.empty(max_n, device=device, dtype=torch.float32) for _ in range(world_size)]
+    torch.distributed.all_gather(gathered, padded)
+    if rank != 0:
+        return torch.empty(0, dtype=torch.float32)
+    chunks = [g[:sz].cpu() for g, sz in zip(gathered, sizes) if sz > 0]
+    return torch.cat(chunks, dim=0) if chunks else torch.empty(0, dtype=torch.float32)
+
+
+def _slice_batch_dict(batch: dict, take: int) -> dict:
+    sliced = {}
+    for k, v in batch.items():
+        if torch.is_tensor(v) and v.ndim >= 1:
+            sliced[k] = v[:take]
+        else:
+            sliced[k] = v
+    return sliced
+
+
+@torch.no_grad()
+def _collect_level1_calibration_streams(
+    model: nn.Module,
+    dataloader_or_batches: Iterable[dict],
+    *,
+    num_clips: int | None,
+    normalize_batch: Callable[[dict], None] | None,
+    device: torch.device,
+) -> list[dict[str, torch.Tensor | None]]:
+    """Run Level-1 encoding once across calibration batches and cache compact CPU embeddings."""
+    streams: list[dict[str, torch.Tensor | None]] = []
+    clips_seen = 0
+    for raw_batch in dataloader_or_batches:
+        if num_clips is not None and clips_seen >= int(num_clips):
+            break
+        batch_dev = {
+            k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v)
+            for k, v in raw_batch.items()
+        }
+        if normalize_batch is not None:
+            normalize_batch(batch_dev)
+
+        level_info = model._collect_level_info(batch_dev, 1)
+        pixels = level_info["pixels"]
+        B = int(pixels.size(0))
+        if num_clips is not None and clips_seen + B > int(num_clips):
+            take = int(num_clips) - clips_seen
+            level_info = _slice_batch_dict(level_info, take)
+            pixels = level_info["pixels"]
+            B = take
+        if B <= 0:
+            break
+
+        T1 = int(pixels.size(1))
+        vm1 = level_info.get("valid_mask")
+        if vm1 is None:
+            vm1 = torch.ones(B, T1, device=device, dtype=torch.bool)
+        else:
+            vm1 = vm1.to(device=device, dtype=torch.bool)
+
+        l1_in = {"pixels": pixels, "action": level_info["action"], "valid_mask": vm1}
+        if "proprio" in level_info:
+            l1_in["proprio"] = level_info["proprio"]
+        l1_out = model.jepas[0].encode(l1_in, key="pixels")
+
+        streams.append(
+            {
+                "embed": l1_out["embed_0"].detach().cpu(),
+                "pixel_embed": (
+                    l1_out["pixel_embed_0"].detach().cpu() if "pixel_embed_0" in l1_out else None
+                ),
+                "proprio_embed": (
+                    l1_out["proprio_embed_0"].detach().cpu()
+                    if "proprio_embed_0" in l1_out
+                    else None
+                ),
+                "action": l1_out["action_0"].detach().cpu(),
+                "valid_mask": vm1.detach().cpu(),
+            }
+        )
+        clips_seen += B
+    return streams
+
+
+@torch.no_grad()
+def _run_stage_pass1_for_calibration(
+    model: nn.Module,
+    level: int,
+    prev_streams: list[dict[str, torch.Tensor | None]],
+    device: torch.device,
+) -> tuple[torch.Tensor, list[dict[str, torch.Tensor | None]]]:
+    """Run Pass-1 encoder + cosine dissimilarity at `level`, returning valid s_cos scores and cache."""
+    jepa = model.jepas[level - 1]
+    stage = model.get_dc_stage(level)
+    uses_proprio = model._level_uses_proprio(level)
+    score_chunks: list[torch.Tensor] = []
+    cached_batches: list[dict[str, torch.Tensor | None]] = []
+
+    for prev in prev_streams:
+        vm_prev = prev["valid_mask"].to(device=device, dtype=torch.bool)
+        a_emb_prev = prev["action"].to(device=device)
+        B, T_prev = vm_prev.shape
+
+        if uses_proprio:
+            enc_in = {
+                "state_in": prev["pixel_embed"].to(device=device),
+                jepa.encoder.proprio_key: prev["proprio_embed"].to(device=device),
+            }
+        else:
+            enc_in = {"state_in": prev["embed"].to(device=device)}
+
+        enc_out = jepa.encoder.encode_info(
+            enc_in, key="state_in", allow_cls_token=True, valid_mask=vm_prev
+        )
+        y_dense = enc_out["embed"].reshape(B, T_prev, -1)
+        y_pixel = (
+            enc_out["pixel_embed"].reshape(B, T_prev, -1) if "pixel_embed" in enc_out else None
+        )
+        y_proprio = (
+            enc_out["proprio_embed"].reshape(B, T_prev, -1) if "proprio_embed" in enc_out else None
+        )
+
+        a_prev_shifted = shift_prev_actions(a_emb_prev, T_prev)
+        h_dense = stage.outer_encoder(y_dense, a_prev_shifted, valid_mask=vm_prev)
+        r_out = stage.router.forward_detailed(h_dense, valid_mask=vm_prev)
+
+        if T_prev > 1:
+            valid_rest = vm_prev[:, 1:]
+            valid_scores = r_out.s_cos[:, 1:][valid_rest]
+            if valid_scores.numel() > 0:
+                score_chunks.append(valid_scores.float().cpu())
+
+        cached_batches.append(
+            {
+                "y_dense": y_dense.detach().cpu(),
+                "y_pixel": y_pixel.detach().cpu() if y_pixel is not None else None,
+                "y_proprio": y_proprio.detach().cpu() if y_proprio is not None else None,
+                "h_dense": h_dense.detach().cpu(),
+                "s_cos": r_out.s_cos.detach().cpu(),
+                "a_emb_prev": a_emb_prev.detach().cpu(),
+                "vm_prev": vm_prev.detach().cpu(),
+            }
+        )
+
+    local_scores = (
+        torch.cat(score_chunks, dim=0) if score_chunks else torch.empty(0, dtype=torch.float32)
+    )
+    return local_scores, cached_batches
+
+
+@torch.no_grad()
+def _chunk_stage_streams_with_tau(
+    model: nn.Module,
+    level: int,
+    cached_batches: list[dict[str, torch.Tensor | None]],
+    tau_value: float,
+    device: torch.device,
+) -> list[dict[str, torch.Tensor | None]]:
+    """Apply `tau_value` to cached Pass-1 outputs at `level` to produce inputs for `level + 1`."""
+    jepa = model.jepas[level - 1]
+    next_streams: list[dict[str, torch.Tensor | None]] = []
+    tau_t = torch.tensor(float(tau_value), device=device, dtype=torch.float32)
+
+    for cb in cached_batches:
+        y_dense = cb["y_dense"].to(device=device)
+        h_dense = cb["h_dense"].to(device=device)
+        s_cos = cb["s_cos"].to(device=device, dtype=torch.float32)
+        a_emb_prev = cb["a_emb_prev"].to(device=device)
+        vm_prev = cb["vm_prev"].to(device=device, dtype=torch.bool)
+        B = y_dense.size(0)
+
+        b_dense = (s_cos >= tau_t) & vm_prev
+        b_dense[:, 0] = vm_prev[:, 0]
+
+        gathered = gather_and_pad(y_dense, h_dense, s_cos, b_dense, valid_mask=vm_prev)
+        K_l = gathered.z_chk.size(1)
+
+        pix_chk = None
+        if cb["y_pixel"] is not None:
+            y_pix = cb["y_pixel"].to(device=device)
+            idx_p = gathered.t_idx.unsqueeze(-1).expand(-1, -1, y_pix.size(-1))
+            pix_chk = (y_pix.gather(1, idx_p) * gathered.chunk_mask.unsqueeze(-1)).detach().cpu()
+        pro_chk = None
+        if cb["y_proprio"] is not None:
+            y_pro = cb["y_proprio"].to(device=device)
+            idx_pr = gathered.t_idx.unsqueeze(-1).expand(-1, -1, y_pro.size(-1))
+            pro_chk = (y_pro.gather(1, idx_pr) * gathered.chunk_mask.unsqueeze(-1)).detach().cpu()
+
+        a_chk_raw, _ = jepa.action_encoder(
+            a_emb_prev, b_dense, gathered.t_idx, gathered.chunk_mask
+        )
+        if K_l >= 2:
+            a_emb_l = jepa.action_embed(a_chk_raw) * gathered.trans_mask.to(
+                dtype=a_chk_raw.dtype
+            ).unsqueeze(-1)
+        else:
+            a_emb_l = y_dense.new_zeros((B, 0, y_dense.size(-1)))
+
+        next_streams.append(
+            {
+                "embed": gathered.z_chk.detach().cpu(),
+                "pixel_embed": pix_chk,
+                "proprio_embed": pro_chk,
+                "action": a_emb_l.detach().cpu(),
+                "valid_mask": gathered.chunk_mask.detach().cpu(),
+            }
+        )
+    return next_streams
+
+
+@torch.no_grad()
+def calibrate_router_thresholds(
+    model: nn.Module,
+    dataloader_or_batches: Iterable[dict],
+    *,
+    num_clips: int | None = 1024,
+    clamp_range: tuple[float, float] = (0.15, 0.75),
+    normalize_batch: Callable[[dict], None] | None = None,
+    device: torch.device | str | None = None,
+) -> dict[int, float]:
+    """Sequential outer-to-inner clamped quantile calibration of stage thresholds tau_l (l = 2..L).
+
+    Switches model to eval() under torch.no_grad(), gathers all valid cosine dissimilarity scores
+    s_cos (t >= 1) per stage l = 2..L (aggregating across DDP ranks on rank 0), sets
+    tau_l = clip(quantile(s_cos, 1 - 1 / N_l), lo, hi), broadcasts stage.tau from rank 0 under DDP,
+    and restores every submodule's original train/eval state.
+    """
+    if not getattr(model, "dynamic_chunking", False) or int(getattr(model, "num_levels", 1)) < 2:
+        return {}
+
+    lo, hi = float(clamp_range[0]), float(clamp_range[1])
+    if lo > hi:
+        raise ValueError(f"Invalid threshold_clamp={clamp_range}: low must be <= high")
+
+    dev = (
+        torch.device(device)
+        if device is not None
+        else next(model.parameters()).device
+    )
+    is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_dist else 0
+
+    # Check whether split-temp sigmoid is enabled; legacy mode keeps tau fixed at 0.5
+    if not any(
+        bool(getattr(model.get_dc_stage(lvl).router, "use_split_temp_sigmoid", False))
+        for lvl in range(2, int(model.num_levels) + 1)
+    ):
+        logger.warning(
+            "calibrate_router_thresholds skipped because use_split_temp_sigmoid=False (legacy tau=0.5)."
+        )
+        return {
+            lvl: float(model.get_dc_stage(lvl).tau.item())
+            for lvl in range(2, int(model.num_levels) + 1)
+        }
+
+    saved_modes = [(m, m.training) for m in model.modules()]
+    calibrated: dict[int, float] = {}
+    try:
+        model.eval()
+        streams = _collect_level1_calibration_streams(
+            model,
+            dataloader_or_batches,
+            num_clips=num_clips,
+            normalize_batch=normalize_batch,
+            device=dev,
+        )
+
+        for level in range(2, int(model.num_levels) + 1):
+            stage = model.get_dc_stage(level)
+            local_scores, cached_batches = _run_stage_pass1_for_calibration(
+                model, level, streams, dev
+            )
+            all_scores = _gather_1d_scores_to_rank0(local_scores, dev)
+
+            if rank == 0:
+                if not bool(getattr(stage.router, "use_split_temp_sigmoid", True)):
+                    tau_val = 0.5
+                elif all_scores.numel() > 0:
+                    q = 1.0 - 1.0 / float(stage.target_ratio)
+                    tau_raw = float(torch.quantile(all_scores.float(), q).item())
+                    tau_val = float(min(hi, max(lo, tau_raw)))
+                else:
+                    tau_val = float(min(hi, max(lo, float(stage.tau.item()))))
+                stage.router.tau.fill_(tau_val)
+
+            if is_dist:
+                torch.distributed.broadcast(stage.tau, src=0)
+
+            tau_final = float(stage.tau.item())
+            calibrated[level] = tau_final
+            if level < int(model.num_levels):
+                streams = _chunk_stage_streams_with_tau(
+                    model, level, cached_batches, tau_final, dev
+                )
+    finally:
+        for m, was_training in saved_modes:
+            m.train(was_training)
+
+    return calibrated
+
+
+@torch.no_grad()
+def calibrate_eval_thresholds(
+    model: nn.Module,
+    dataloader_or_batches: Iterable[dict] | None,
+    *,
+    multiplier: float = 1.0,
+    num_clips: int | None = None,
+    normalize_batch: Callable[[dict], None] | None = None,
+    device: torch.device | str | None = None,
+    apply_to_model: bool = True,
+) -> dict[int, float]:
+    """Offline validation calibration of inference thresholds tau_eval for wakeup-rate multiplier r.
+
+    Args:
+        model: Frozen NadiJEPA HJEPA checkpoint.
+        dataloader_or_batches: Validation clips (may be None when multiplier == 1.0).
+        multiplier: Nominal wakeup-rate multiplier r (recommended [0.8, 1.25]; warns outside [0.7, 1.4]).
+        num_clips: Optional cap on validation clips processed.
+        normalize_batch: Optional uint8 image normalizer matching training.
+        device: Target compute device (defaults to model parameter device).
+        apply_to_model: If True, writes tau_eval onto each stage's router via set_eval_tau().
+    Returns:
+        dict mapping 1-based upper level l -> float tau_l^eval.
+    """
+    if not getattr(model, "dynamic_chunking", False) or int(getattr(model, "num_levels", 1)) < 2:
+        return {}
+
+    r = float(multiplier)
+    if r <= 0.0:
+        raise ValueError(f"threshold_multiplier r must be > 0, got {multiplier}")
+    if r < 0.7 or r > 1.4:
+        logger.warning(
+            "Inference threshold_multiplier r=%.3f is outside recommended [0.7, 1.4] range; "
+            "chunk spans may drift out of distribution.",
+            r,
+        )
+
+    if r == 1.0:
+        eval_taus: dict[int, float] = {}
+        for level in range(2, int(model.num_levels) + 1):
+            stage = model.get_dc_stage(level)
+            tau_val = float(stage.tau.item())
+            eval_taus[level] = tau_val
+            if apply_to_model:
+                stage.router.set_eval_tau(None)
+        return eval_taus
+
+    if dataloader_or_batches is None:
+        raise ValueError(
+            "calibrate_eval_thresholds requires validation batches when multiplier != 1.0."
+        )
+
+    dev = (
+        torch.device(device)
+        if device is not None
+        else next(model.parameters()).device
+    )
+    saved_modes = [(m, m.training) for m in model.modules()]
+    eval_taus = {}
+    try:
+        model.eval()
+        streams = _collect_level1_calibration_streams(
+            model,
+            dataloader_or_batches,
+            num_clips=num_clips,
+            normalize_batch=normalize_batch,
+            device=dev,
+        )
+
+        for level in range(2, int(model.num_levels) + 1):
+            stage = model.get_dc_stage(level)
+            tau_train = float(stage.tau.item())
+            local_scores, cached_batches = _run_stage_pass1_for_calibration(
+                model, level, streams, dev
+            )
+            if local_scores.numel() > 0:
+                f_val = float((local_scores >= tau_train).float().mean().item())
+                q_eval = float(min(0.95, max(0.05, r * f_val)))
+                tau_eval = float(torch.quantile(local_scores.float(), 1.0 - q_eval).item())
+            else:
+                tau_eval = tau_train
+
+            eval_taus[level] = tau_eval
+            if apply_to_model:
+                stage.router.set_eval_tau(tau_eval)
+
+            if level < int(model.num_levels):
+                streams = _chunk_stage_streams_with_tau(
+                    model, level, cached_batches, tau_eval, dev
+                )
+    finally:
+        for m, was_training in saved_modes:
+            m.train(was_training)
+
+    return eval_taus
 

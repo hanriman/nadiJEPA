@@ -1,0 +1,7 @@
+# FourRoom Distractors Arm 1b: Matched 2-level eval for Variable-Clip Fixed-Stride H-JEPA.
+defaults:
+- fourroom_l2
+- _self_
+
+hierarchical_plan_config:
+  receding_horizon: 1

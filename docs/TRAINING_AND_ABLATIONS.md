@@ -24,16 +24,16 @@ export HJEPA_HOME=/path/to/hjepa_data
 
 ---
 
-## 2. Available Push-T Configs
+## 2. Available Push-T & FourRoom Distractors Configs
 
 | Config File | Arm | Description |
 | :--- | :---: | :--- |
-| `h_jepa/config/train/pusht_hjepa_l2.yaml` | **1a** | Official baseline H-JEPA ($L=2$, fixed stride $s_2=2$, fixed clip) |
-| `h_jepa/config/train/pusht_hjepa_l3.yaml` | **1a** | Official baseline H-JEPA ($L=3$, fixed stride $s_2=s_3=2$, fixed clip) |
-| `h_jepa/config/train/pusht_hjepa_varclip_l2.yaml` | **1b** | Fixed-stride H-JEPA ($L=2$) + padded variable-clip loader ($T_1=32$, 0% rejection, `use_rope=true`, `warmup_ratio=0.01`) |
-| `h_jepa/config/train/pusht_hjepa_varclip_l3.yaml` | **1b** | Fixed-stride H-JEPA ($L=3$) + padded variable-clip loader ($T_1=32$, 0% rejection, `use_rope=true`, `warmup_ratio=0.01`) |
-| `h_jepa/config/train/pusht_nadijepa_l2.yaml` | **6** | Full NadiJEPA ($L=2$, Mamba-2 DC, CausalSeg $A^{(2)}$, Residual $\mathcal{D}_{\text{hnet}}^{(2)}$, AdaLN, `use_rope=true`) |
-| `h_jepa/config/train/pusht_nadijepa_l3.yaml` | **6** | Full NadiJEPA ($L=3$, recursive 2-stage DC + top-down AdaLN cascade, `use_rope=true`) |
+| `h_jepa/config/train/pusht_hjepa_l{2,3}.yaml` | **1a** | Official baseline Push-T H-JEPA ($L=2,3$, fixed stride $s_\ell=2$, fixed clip) |
+| `h_jepa/config/train/pusht_hjepa_varclip_l{2,3}.yaml` | **1b** | Push-T fixed-stride H-JEPA ($L=2,3$) + padded variable-clip loader ($T_1=32$, 0% rejection, `use_rope=true`, `warmup_ratio=0.01`) |
+| `h_jepa/config/train/pusht_nadijepa_l{2,3}.yaml` | **6** | Full Push-T NadiJEPA ($L=2,3$, calibrated split-temp Mamba-2 DC, CausalSeg $A^{(\ell)}$, Residual $\mathcal{D}_{\text{hnet}}^{(\ell)}$, AdaLN, `use_rope=true`) |
+| `h_jepa/config/train/fourroom_hjepa_l{2,3}.yaml` | **1a** | Official baseline FourRoom Distractors H-JEPA ($L=2,3$, `sigreg.weight=0.18`, `max_epochs=7`) |
+| `h_jepa/config/train/fourroom_hjepa_varclip_l{2,3}.yaml` | **1b** | FourRoom fixed-stride H-JEPA ($L=2,3$) + padded variable-clip loader ($T_1=32$, `use_rope=true`, `warmup_ratio=0.01`) |
+| `h_jepa/config/train/fourroom_nadijepa_l{2,3}.yaml` | **6** | Full FourRoom NadiJEPA ($L=2,3$, calibrated split-temp Mamba-2 DC, `ratio_weight=0.02`, `use_rope=true`) |
 
 ---
 
@@ -66,6 +66,12 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l2 \
   output_model_name=pusht_nadijepa_l2_pointwise \
   nadijepa.use_chunk_context_residual=false seed=42
 
+# Arm 4b: Uncalibrated Fixed Threshold (tau = 0.5, single raw s_cos routing fallback)
+uv run python main_hjepa.py --config-name pusht_nadijepa_l2 \
+  output_model_name=pusht_nadijepa_l2_uncalibrated \
+  nadijepa.calibrate_thresholds=false \
+  nadijepa.use_split_temp_sigmoid=false seed=42
+
 # Arm 6: Full NadiJEPA (L=2 and L=3, 3 seeds: 42, 43, 44)
 uv run python main_hjepa.py --config-name pusht_nadijepa_l2 seed=42
 uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
@@ -83,7 +89,9 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 | Latent prediction $\mathcal{L}_{\text{pred}}^{(\ell)}$ | `level{l}.loss.embed.pred.weight` | `1.0` | Masked teacher-forced MSE over valid transitions |
 | Masked `SIGReg` $\lambda_{\text{sig}}$ | `level{l}.loss.embed.sigreg.weight` | `0.09` (`0.18` FourRoom) | `float32`, per-timestep masked DDP matching baseline `(T, B, D)` scale, `n_min=16` |
 | Bottleneck dechunker $\alpha_{\text{dec}}$ | `nadijepa.dechunk_weight` | `1.0` | Masked MSE vs `sg[Y^(l)]` |
-| Compression ratio $\alpha_{\text{ratio}}$ | `nadijepa.ratio_weight` | `0.03` | `float32` H-Net ratio loss ($N_\ell = 2.0$) |
+| Compression ratio $\alpha_{\text{ratio}}$ | `nadijepa.ratio_weight` | `0.02` | `float32` DDP-global count-synced H-Net ratio loss ($N_\ell = 2.0$, $T_{\text{ratio}} = 0.10$) |
+| Router threshold calibration | `nadijepa.calibrate_thresholds` | `true` | Clamped sequential outer-to-inner calibration (`calibration_clips=1024`, `threshold_clamp=[0.15, 0.75]`, `recalibrate_step=300`) |
+| Split-temperature router | `nadijepa.use_split_temp_sigmoid` | `true` | `t_ratio=0.10` for $\mathcal{L}_{\text{ratio}}$ only; `t_smooth=0.25` for EMA + STE (`false` reverts to raw $s^{\text{cos}}, \tau=0.5$) |
 | Log-duration head $\alpha_{\text{dur}}$ | `nadijepa.dur_weight` | `0.05` | Masked Smooth-L1 ($\beta=0.2$) in log-duration space |
 | Optional SADL supply guard | `level{l}.sadl.enabled` | `false` (`weight: 0.01`) | Enable only if `erank_min` shows collapse |
 
@@ -99,17 +107,17 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 
 ### Controlling Epoch Runtime via `clip_start_stride`
 - **Publication runs (Colab `A100` / SLURM):** Keep `data.dataset.clip_start_stride=1` (exact dense sliding window parity with H-JEPA).
-- **Fast Kaggle `T4 x2` prototyping (`Hanifanrn/pusht-5k`):** Pass `data.dataset.clip_start_stride=5` so all 9 epochs at $T_1 = 32$ fit comfortably inside a single 12-hour Kaggle session while retaining 100% of episodes (0% rejection).
+- **Fast Kaggle `T4 x2` runs (FourRoom Distractors):** Pass `data.dataset.clip_start_stride=5` so all 7 FourRoom epochs at $T_1 = 32$ fit comfortably inside a single 12-hour Kaggle session while using the official full FourRoom dataset (0% episode rejection).
 
 ---
 
 ## 5. Recommended Phased Validation Roadmap
 
-1. **Stage 1 — Kaggle/Colab Smoke Gate (`RUN_SMOKE_TEST=True`):** Run the smoke cell of [`notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb`](../notebooks/kaggle/kaggle_pusht5k_nadijepa.ipynb) (Cell 6) or [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) (Cell 8) on `6_nadijepa_l2` (`100` train batches, `2` eval tasks, `8` probe episodes) and verify health gates: finite monotonic loss decay without NaN aborts, stable non-collapsing `erank_min`, finite non-degenerate `nadijepa_boundaries` firing near target rate `0.5`, and clean `train.log` / `eval*.log`.
-2. **Stage 2 — Core 3-Arm `pusht-5k` Prototype Comparison (Kaggle `T4 x2`, `CLIP_START_STRIDE=5`, `MAX_EPOCHS=9`):**
-   - Run `6_nadijepa_l2` (smoke → full train → sharded eval → X-Ray → zip).
+1. **Stage 1 — Kaggle/Colab Smoke Gate (`RUN_SMOKE_TEST=True`):** Run the smoke cell of [`notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb`](../notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb) (Cell 6, official FourRoom) or [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) (Cell 8, with `SMOKE_DATASET_MODE="pusht5k"` or `"match"`) on `6_nadijepa_l2` (`100` train batches, `2` eval tasks, `8` probe episodes) and verify health gates: finite monotonic loss decay without NaN aborts, calibrated $\tau_\ell \in [0.15, 0.75]$, stable non-collapsing `erank_min`, finite non-degenerate `nadijepa_boundaries` firing near target rate `0.5`, and clean `train.log` / `eval*.log`.
+2. **Stage 2 — Core 3-Arm FourRoom Comparison (Kaggle `T4 x2`, official `fourroom_tp35_d1.h5`, `CLIP_START_STRIDE=5`, `MAX_EPOCHS=7`):**
+   - Run `6_nadijepa_l2` (smoke → full train → 50-task sharded eval → X-Ray → zip).
    - Run `5_every_step_replan_l2` in eval-only mode (`SKIP_TRAINING=True` reusing Arm 6's trained checkpoint—zero extra training cost) to quantify event-triggered wakeup FLOP/call savings.
-   - Run `1b_varclip_l2` as the mandatory fixed-stride variable-clip control isolating dynamic chunking from 0% episode rejection.
-   - Optionally follow with `L=3` comparison (`6_nadijepa_l3` vs. `1b_varclip_l3`).
-3. **Stage 3 — Quantitative & X-Ray Audit:** Compare `metrics.yaml` (`success_rate`, final push-T error), `planning_compute.json` (`total_tflops`, `predictor_calls`, `hit_max_iters_fraction`, `highest_replan_level`), and `probe_xray_*.json` (`ridge_probes`, `open_loop_rollout`, `goal_monotonicity`, `gd_landscape_audit`, `nadijepa_boundaries.contact_alignment`)—see [EVAL_AND_PROBING.md](EVAL_AND_PROBING.md).
-4. **Stage 4 — Full Publication Sweeps (Colab `A100` / SLURM):** Use [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) (`DATASET_MODE="pusht_full"` by default) or SLURM to run `bf16-mixed`, `clip_start_stride=1`, the full 18,487-episode Push-T dataset (`quentinll/lewm-pusht` + `jepa-world-models/h-jepa`), 3 seeds (`42, 43, 44`), Arms 1b / 2–4 / 5 / 6, and multi-benchmark sweeps on FourRoom Distractors and OGBench Cube. For **Arm 1a** (`1a_lewm`, `1a_baseline_l2`, `1a_baseline_l3`), `USE_OFFICIAL_HJEPA_CKPT=True` downloads and evaluates the official pretrained `jepa-world-models/h-jepa` checkpoints directly without retraining.
+   - Run `1b_varclip_l2` as the mandatory fixed-stride variable-clip control isolating dynamic chunking from 0% episode rejection, and evaluate official Arm 1a (`1a_baseline_l2` with `USE_OFFICIAL_HJEPA_CKPT=True`).
+   - Optionally follow with `L=3` comparison (`6_nadijepa_l3` vs. `1b_varclip_l3`) and threshold-slider sweeps (`THRESHOLD_MULTIPLIER` in `[0.8, 1.0, 1.25]`).
+3. **Stage 3 — Quantitative & X-Ray Audit:** Compare `metrics.yaml` (`success_rate`), `planning_compute.json` (`total_tflops`, `predictor_calls`, `hit_max_iters_fraction`, `highest_replan_level`), and `probe_xray_*.json` (`ridge_probes`, `open_loop_rollout`, `goal_monotonicity`, `gd_landscape_audit`, `nadijepa_boundaries.contact_alignment` on Push-T / `nadijepa_boundaries.distractor_teleport_immunity` on FourRoom)—see [EVAL_AND_PROBING.md](EVAL_AND_PROBING.md).
+4. **Stage 4 — Full Push-T Publication Sweeps (Colab `A100`/`L4` or SLURM):** Use [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) (`DATASET_MODE="pusht_full"` for full training, `SMOKE_DATASET_MODE="pusht5k"` for fast Cell 8 smoke testing) or SLURM to run `bf16-mixed`, `clip_start_stride=1`, the full 18,487-episode Push-T dataset (`quentinll/lewm-pusht` + `jepa-world-models/h-jepa`), 3 seeds (`42, 43, 44`), Arms 1b / 2–4 / 5 / 6, and threshold-slider Pareto sweeps. For **Arm 1a** (`1a_lewm`, `1a_baseline_l2`, `1a_baseline_l3`), `USE_OFFICIAL_HJEPA_CKPT=True` downloads and evaluates the official pretrained `jepa-world-models/h-jepa` checkpoints directly without retraining.

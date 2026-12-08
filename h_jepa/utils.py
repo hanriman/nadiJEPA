@@ -303,3 +303,131 @@ class PlanningEvalCallback(Callback):
         if trainer.is_global_zero:
             self._run_eval(trainer, pl_module, trainer.current_epoch + 1)
         trainer.strategy.barrier("planning_eval_final_end")
+
+
+class RouterThresholdCalibrationCallback(Callback):
+    """Sequential outer-to-inner router threshold calibration at Step 0 and optional recalibrate_step.
+
+    Draws a deterministic seeded subset of `calibration_clips` training clips sharded across DDP
+    ranks, runs `calibrate_router_thresholds` in eval() + no_grad() with rank-0 quantile + DDP
+    broadcast, and keeps stage.tau permanently frozen thereafter.
+    """
+
+    def __init__(
+        self,
+        *,
+        train_dataset,
+        batch_size: int = 32,
+        calibration_clips: int = 1024,
+        clamp_range: tuple[float, float] = (0.15, 0.75),
+        recalibrate_step: int | None = 300,
+        seed: int = 42,
+        normalize_batch=None,
+    ):
+        super().__init__()
+        self.train_dataset = train_dataset
+        self.batch_size = max(1, int(batch_size))
+        self.calibration_clips = max(1, int(calibration_clips))
+        self.clamp_range = (float(clamp_range[0]), float(clamp_range[1]))
+        self.recalibrate_step = None if recalibrate_step is None else int(recalibrate_step)
+        self.seed = int(seed)
+        self.normalize_batch = normalize_batch
+        self._initial_done = False
+        self._recal_done = False
+        self.calibration_count = 0
+        self.calibration_history: list[tuple[int, dict[int, float]]] = []
+
+    def _build_calibration_loader(self):
+        from torch.utils.data import DataLoader, Subset
+
+        n_total = len(self.train_dataset)
+        if n_total == 0:
+            return []
+        n_select = min(self.calibration_clips, n_total)
+        gen = torch.Generator().manual_seed(self.seed)
+        perm = torch.randperm(n_total, generator=gen)[:n_select].tolist()
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            rank = torch.distributed.get_rank()
+            world_size = torch.distributed.get_world_size()
+            shard_indices = perm[rank::world_size]
+        else:
+            shard_indices = perm
+        if not shard_indices:
+            return []
+        subset = Subset(self.train_dataset, shard_indices)
+        return DataLoader(
+            subset,
+            batch_size=min(self.batch_size, len(subset)),
+            shuffle=False,
+            drop_last=False,
+            num_workers=0,
+            pin_memory=False,
+        )
+
+    def _run_calibration(self, trainer, pl_module, tag: str) -> dict[int, float]:
+        from models.dynamic_chunking import calibrate_router_thresholds
+
+        model = getattr(pl_module, "model", pl_module)
+        if not getattr(model, "dynamic_chunking", False):
+            return {}
+
+        loader = self._build_calibration_loader()
+        dev = next(model.parameters()).device
+        precision = str(getattr(trainer, "precision", "32-true"))
+        use_amp = dev.type == "cuda" and precision in ("16-mixed", "bf16-mixed")
+        amp_dtype = torch.bfloat16 if precision == "bf16-mixed" else torch.float16
+
+        with torch.amp.autocast(device_type=dev.type if dev.type in ("cuda", "cpu") else "cpu", dtype=amp_dtype, enabled=use_amp):
+            taus = calibrate_router_thresholds(
+                model,
+                loader,
+                num_clips=None,  # loader is already capped & sharded to calibration_clips
+                clamp_range=self.clamp_range,
+                normalize_batch=self.normalize_batch,
+                device=dev,
+            )
+
+        step = int(getattr(trainer, "global_step", 0))
+        self.calibration_count += 1
+        self.calibration_history.append((step, dict(taus)))
+        if getattr(trainer, "is_global_zero", True):
+            logging.info(f"[{tag}] step={step} calibrated router thresholds: {taus}")
+            logger = getattr(trainer, "logger", None)
+            if logger is not None and taus:
+                logger.log_metrics(
+                    {f"cal/{tag}_tau_level{lvl}": val for lvl, val in taus.items()},
+                    step=step,
+                )
+        return taus
+
+    def on_fit_start(self, trainer, pl_module):
+        step = int(getattr(trainer, "global_step", 0))
+        if step > 0:
+            # Resuming from a checkpoint: preserve restored tau buffers without overwriting
+            self._initial_done = True
+            if self.recalibrate_step is not None and step >= self.recalibrate_step:
+                self._recal_done = True
+            return
+        if not self._initial_done:
+            self._run_calibration(trainer, pl_module, tag="init")
+            self._initial_done = True
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        if self.recalibrate_step is None or self._recal_done:
+            return
+        step = int(getattr(trainer, "global_step", 0))
+        if step >= self.recalibrate_step:
+            self._run_calibration(trainer, pl_module, tag="recal")
+            self._recal_done = True
+
+    def state_dict(self):
+        return {
+            "initial_done": self._initial_done,
+            "recal_done": self._recal_done,
+            "calibration_count": self.calibration_count,
+        }
+
+    def load_state_dict(self, state_dict):
+        self._initial_done = bool(state_dict.get("initial_done", False))
+        self._recal_done = bool(state_dict.get("recal_done", False))
+        self.calibration_count = int(state_dict.get("calibration_count", 0))

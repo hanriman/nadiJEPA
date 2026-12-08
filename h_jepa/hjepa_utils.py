@@ -134,12 +134,33 @@ def _pred_component(pred, output, level, component):
     return pred.narrow(dim, pixel_size, pred.size(dim) - pixel_size)
 
 
+def resolve_nadi_cfg(cfg) -> dict:
+    """Merge canonical `nadijepa` config block with optional `hnet_temporal` alias fallback."""
+    merged: dict = {}
+    for key in ("hnet_temporal", "nadijepa"):
+        raw = cfg.get(key, None) if cfg is not None else None
+        if raw is None:
+            continue
+        for k, v in raw.items():
+            merged[k] = v
+    # Map nested hnet_temporal.loss_weights aliases onto flat nadijepa keys when not explicitly set
+    lw = merged.get("loss_weights", None)
+    if lw is not None:
+        if "dechunk_weight" not in merged and lw.get("alpha_dec", None) is not None:
+            merged["dechunk_weight"] = float(lw["alpha_dec"])
+        if "ratio_weight" not in merged and lw.get("alpha_ratio", None) is not None:
+            merged["ratio_weight"] = float(lw["alpha_ratio"])
+        if "dur_weight" not in merged and lw.get("alpha_dur", None) is not None:
+            merged["dur_weight"] = float(lw["alpha_dur"])
+    return merged
+
+
 def _nadijepa_forward(self, batch, stage, cfg):
     """Two-pass recursive U-Net forward & joint NadiJEPA loss computation."""
     output = self.model.forward_dynamic_chunking(batch)
-    nadi_cfg = cfg.get("nadijepa", {}) or {}
+    nadi_cfg = resolve_nadi_cfg(cfg)
     alpha_dec = float(nadi_cfg.get("dechunk_weight", 1.0))
-    alpha_ratio = float(nadi_cfg.get("ratio_weight", 0.03))
+    alpha_ratio = float(nadi_cfg.get("ratio_weight", 0.02))
     alpha_dur = float(nadi_cfg.get("dur_weight", 0.05))
 
     total_loss = None
@@ -299,6 +320,7 @@ def _nadijepa_forward(self, batch, stage, cfg):
             or k.startswith("erank")
             or k.startswith("boundary_rate")
             or k.startswith("mean_chunk_len")
+            or k.startswith("router_tau")
         )
         and torch.is_tensor(v)
         and v.ndim == 0
@@ -599,8 +621,10 @@ def create_world_model(cfg):
     from models.module import Embedder, build_projector
     from models.predictors.predictors import ARPredictor, CausalTransformerPredictor
 
-    dynamic_chunking = bool(cfg.get("dynamic_chunking", False))
-    nadi_cfg = cfg.get("nadijepa", {}) or {}
+    nadi_cfg = resolve_nadi_cfg(cfg)
+    dynamic_chunking = bool(
+        cfg.get("dynamic_chunking", nadi_cfg.get("enabled", False))
+    )
     mamba_backend = str(nadi_cfg.get("mamba_backend", "auto"))
 
     jepas = []
@@ -767,6 +791,12 @@ def create_world_model(cfg):
 
         if dynamic_chunking and level >= 2:
             stage_cfg = level_cfg.get("dc", {}) or {}
+            tc_list = nadi_cfg.get("target_compression", None)
+            default_ratio = (
+                float(tc_list[level - 2])
+                if tc_list is not None and (level - 2) < len(tc_list)
+                else float(nadi_cfg.get("target_ratio", 2.0))
+            )
             dc_stages.append(
                 DynamicChunkStage(
                     level=level,
@@ -774,9 +804,7 @@ def create_world_model(cfg):
                     d_prev=embed_dims[level - 1],
                     action_dim_prev=embed_dims[level - 1],
                     macro_action_dim=int(action_queue_dim or 4),
-                    target_ratio=float(
-                        stage_cfg.get("target_ratio", nadi_cfg.get("target_ratio", 2.0))
-                    ),
+                    target_ratio=float(stage_cfg.get("target_ratio", default_ratio)),
                     enc_layers=int(stage_cfg.get("enc_layers", nadi_cfg.get("enc_layers", 2))),
                     dec_layers=int(stage_cfg.get("dec_layers", nadi_cfg.get("dec_layers", 1))),
                     d_state=int(stage_cfg.get("d_state", nadi_cfg.get("d_state", 64))),
@@ -787,6 +815,14 @@ def create_world_model(cfg):
                     chunk_size=int(stage_cfg.get("chunk_size", nadi_cfg.get("chunk_size", 64))),
                     duration_hidden_dim=int(stage_cfg.get("duration_hidden_dim", 128)),
                     mamba_backend=str(stage_cfg.get("mamba_backend", mamba_backend)),
+                    use_split_temp_sigmoid=bool(
+                        stage_cfg.get(
+                            "use_split_temp_sigmoid",
+                            nadi_cfg.get("use_split_temp_sigmoid", True),
+                        )
+                    ),
+                    t_ratio=float(stage_cfg.get("t_ratio", nadi_cfg.get("t_ratio", 0.10))),
+                    t_smooth=float(stage_cfg.get("t_smooth", nadi_cfg.get("t_smooth", 0.25))),
                 )
             )
 

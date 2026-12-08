@@ -167,14 +167,18 @@ class HJEPA(nn.Module):
 				else None
 			)
 
-			# Outer Mamba-2 encoder + cosine router
+			# Outer Mamba-2 encoder + calibrated split-temp cosine router
 			a_prev_shifted = shift_prev_actions(a_emb_prev, T_prev)
 			h_dense = stage.outer_encoder(y_dense, a_prev_shifted, valid_mask=vm_prev)
-			p_dense, b_dense = stage.router(h_dense, valid_mask=vm_prev)
+			r_out = stage.router.forward_detailed(h_dense, valid_mask=vm_prev)
+			s_cos_dense = r_out.s_cos
+			p_ratio_dense = r_out.p_ratio
+			p_smooth_dense = r_out.p_smooth
+			b_dense = r_out.b
 			if forced_boundaries is not None and level in forced_boundaries:
 				b_dense = forced_boundaries[level].to(device=device, dtype=torch.bool) & vm_prev
 
-			gathered = gather_and_pad(y_dense, h_dense, p_dense, b_dense, valid_mask=vm_prev)
+			gathered = gather_and_pad(y_dense, h_dense, p_smooth_dense, b_dense, valid_mask=vm_prev)
 			K_l = gathered.z_chk.size(1)
 
 			# Gather pixel/proprio streams too if fusion encoder is active
@@ -204,8 +208,12 @@ class HJEPA(nn.Module):
 			out[f"macro_action_raw_{level}"] = a_chk_raw
 			out[f"valid_mask_{level}"] = gathered.chunk_mask
 			out[f"trans_mask_{level}"] = gathered.trans_mask
-			out[f"router_p_{level}"] = p_dense
+			out[f"router_s_cos_{level}"] = s_cos_dense
+			out[f"router_p_ratio_{level}"] = p_ratio_dense
+			out[f"router_p_smooth_{level}"] = p_smooth_dense
+			out[f"router_p_{level}"] = p_smooth_dense
 			out[f"router_b_{level}"] = b_dense
+			out[f"router_tau_{level}"] = r_out.tau
 			out[f"chunk_dt_{level}"] = gathered.dt
 			out[f"chunk_t_idx_{level}"] = gathered.t_idx
 			out[f"h_dense_{level}"] = h_dense
@@ -213,7 +221,9 @@ class HJEPA(nn.Module):
 			stage_cache[level] = {
 				"y_dense": y_dense,
 				"a_prev_shifted": a_prev_shifted,
-				"p_dense": p_dense,
+				"s_cos_dense": s_cos_dense,
+				"p_ratio_dense": p_ratio_dense,
+				"p_smooth_dense": p_smooth_dense,
 				"b_dense": b_dense,
 				"gathered": gathered,
 				"a_chk_raw": a_chk_raw,
@@ -269,7 +279,7 @@ class HJEPA(nn.Module):
 				vm_prev = out[f"valid_mask_{level - 1}"]
 
 				loss_ratio, emp_rate = compression_ratio_loss(
-					sc["p_dense"], sc["b_dense"], vm_prev, target_ratio=stage.target_ratio
+					sc["p_ratio_dense"], sc["b_dense"], vm_prev, target_ratio=stage.target_ratio
 				)
 				out[f"ratio_loss_level{level}"] = loss_ratio
 				out[f"boundary_rate_level{level}"] = emp_rate
@@ -294,7 +304,7 @@ class HJEPA(nn.Module):
 					z_chk=z_l,
 					z_hat=z_hat,
 					p_chk=gathered.p_chk,
-					p_full=sc["p_dense"],
+					p_full=sc["p_smooth_dense"],
 					b_full=sc["b_dense"],
 					a_prev_full=sc["a_prev_shifted"],
 					valid_mask_prev=vm_prev,
