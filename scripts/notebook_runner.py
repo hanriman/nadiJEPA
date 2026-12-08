@@ -384,7 +384,7 @@ def _run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = N
 
 
 class ExperimentRunner:
-    """Unified runner for all Colab Push-T (12) and Kaggle FourRoom train/eval (11 + 12) notebooks."""
+    """Unified runner for all Colab Push-T (12) and Kaggle FourRoom train/eval (8 + 12) notebooks."""
 
     LOCKED_FINGERPRINT_KEYS = (
         "gpu_name",

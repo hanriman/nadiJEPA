@@ -115,7 +115,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert not (ROOT / "notebooks" / "kaggle" / "kaggle_pusht5k_nadijepa.ipynb").exists()
     assert not (ROOT / "notebooks" / "kaggle" / "kaggle_fourroom_nadijepa.ipynb").exists()
 
-    # Zero drift between generator and all 35 checked-in notebooks
+    # Zero drift between generator and all 32 checked-in notebooks
     generate_all_notebooks(check=True)
 
     # Shared runner module operational guardrails
@@ -138,19 +138,20 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     # No legacy combined notebooks at notebooks/kaggle/fourroom/*.ipynb
     assert list((ROOT / "notebooks" / "kaggle" / "fourroom").glob("*.ipynb")) == []
 
-    # 11 Kaggle FourRoom train notebooks (all arms except eval_only_arm5)
+    # 8 Kaggle FourRoom train notebooks (trainable arms only; official baselines use pretrained ckpts in eval/)
     expected_kaggle_train = {
         ARM_SPECS["fourroom"][a].notebook_filename
         for a in ARM_ORDER
-        if ARM_SPECS["fourroom"][a].arm_kind != "eval_only_arm5"
+        if ARM_SPECS["fourroom"][a].arm_kind == "trainable"
     }
     actual_kaggle_train = {p.name for p in (ROOT / "notebooks" / "kaggle" / "fourroom" / "train").glob("*.ipynb")}
     assert actual_kaggle_train == expected_kaggle_train
-    assert len(actual_kaggle_train) == 11
+    assert len(actual_kaggle_train) == 8
 
     for arm in ARM_ORDER:
         spec = ARM_SPECS["fourroom"][arm]
-        if spec.arm_kind == "eval_only_arm5":
+        if spec.arm_kind != "trainable":
+            assert not (ROOT / "notebooks" / "kaggle" / "fourroom" / "train" / spec.notebook_filename).exists()
             continue
         nb_path = ROOT / "notebooks" / "kaggle" / "fourroom" / "train" / spec.notebook_filename
         assert nb_path.is_file(), f"Missing Kaggle FourRoom train notebook: {nb_path}"
@@ -185,11 +186,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert 'TRAIN_STEPS_PER_EPOCH = "all"' in code_cells[0].source
         assert 'VAL_STEPS_PER_EPOCH = "all"' in code_cells[0].source
         assert "GLOBAL_BATCH_SIZE = 128" in code_cells[0].source
-        if spec.arm_kind == "official_1a":
-            assert "CLIP_START_STRIDE = 1" in code_cells[0].source
-            assert "train_from_scratch=True" in code_cells[1].source
-        else:
-            assert "CLIP_START_STRIDE = 5" in code_cells[0].source
+        assert "CLIP_START_STRIDE = 5" in code_cells[0].source
 
     # 12 Kaggle FourRoom eval notebooks (strict 01..12 execution order)
     expected_kaggle_eval = {ARM_SPECS["fourroom"][a].notebook_filename for a in ARM_ORDER}

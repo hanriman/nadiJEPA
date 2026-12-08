@@ -16,7 +16,7 @@ NadiJEPA is 100% runtime-agnostic: the exact same codebase and checkpoint format
 
 ## 2. Running on Kaggle `T4 x2` with Official FourRoom Distractors (Split `train/` & `eval/` Notebooks)
 
-Kaggle notebooks are split into dedicated training and evaluation folders under **[`notebooks/kaggle/fourroom/`](../notebooks/kaggle/fourroom/)** — **11 training notebooks** (`train/01_nadijepa_l2.ipynb` through `train/12_baseline_lewm_l1.ipynb`, excluding eval-only `02`) and **12 evaluation notebooks** (`eval/01_nadijepa_l2.ipynb` through `eval/12_baseline_lewm_l1.ipynb`) — all powered by [`scripts/notebook_runner.py`](../scripts/notebook_runner.py):
+Kaggle notebooks are split into dedicated training and evaluation folders under **[`notebooks/kaggle/fourroom/`](../notebooks/kaggle/fourroom/)** — **8 training notebooks** (`train/` for the 8 trainable arms `01`, `03`, `05`, `06`, `08`, `09`, `10`, `11`; official H-JEPA/LeWM baselines `04`, `07`, `12` use official pretrained checkpoints directly in `eval/` and `02` reuses `01`'s checkpoint) and **12 evaluation notebooks** (`eval/01_nadijepa_l2.ipynb` through `eval/12_baseline_lewm_l1.ipynb`) — all powered by [`scripts/notebook_runner.py`](../scripts/notebook_runner.py):
 
 1. **Notebook Settings (both `train/` and `eval/`):**
    - **Accelerator:** `GPU T4 x2`
@@ -69,7 +69,7 @@ Run notebooks top-to-bottom from **[`notebooks/colab/pusht/`](../notebooks/colab
 - Single clean `DATASET_MODE` selector: defaults to `"pusht_full"` (original 18,487-episode `quentinll/lewm-pusht` + `jepa-world-models/h-jepa`, `EVAL_NUM_TASKS = 50`) for full training; switch to `"pusht5k"` (`Hanifanrn/pusht-5k`) only for quick code smoke tests (stored in a separate SSD folder and isolated `*_s100` Drive folder so smoke runs never collide with full runs).
 - Compute-fair `CLIP_START_STRIDE` defaults: all `T1 = 32` arms (`01, 03, 05, 06, 08–11`) default to **`CLIP_START_STRIDE = 5`** (with `ep % 5` phase rotation in `HDF5Dataset`, giving `32/5 = 6.4` ViT frame-passes/raw frame/epoch vs. original H-JEPA's `7/1 = 7.0`—**5× faster**), while Arm 1a (`04, 07, 12`, `T1 = 7`) defaults to `CLIP_START_STRIDE = 1`.
 - Official Arm 1a notebooks (`04_baseline_l2.ipynb`, `07_baseline_l3.ipynb`, `12_baseline_lewm_l1.ipynb`) default to `TRAIN_FROM_SCRATCH = False` (downloads official pretrained checkpoint + `normalizer.pt` from `jepa-world-models/h-jepa`, 0 training compute). `02_every_step_replan_l2.ipynb` omits the training cell entirely and reuses `01_nadijepa_l2.ipynb`'s checkpoint on Google Drive.
-- Regenerate or check sync across all 35 notebooks at any time with `uv run python scripts/generate_notebooks.py --check`.
+- Regenerate or check sync across all 32 notebooks at any time with `uv run python scripts/generate_notebooks.py --check`.
 
 For manual CLI runs on Colab:
 

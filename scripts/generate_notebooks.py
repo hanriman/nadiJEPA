@@ -1,10 +1,10 @@
-"""Deterministically generate all 35 per-arm NadiJEPA notebooks:
+"""Deterministically generate all 32 per-arm NadiJEPA notebooks:
 - 12 Colab Push-T notebooks under `notebooks/colab/pusht/`
-- 11 Kaggle FourRoom training notebooks under `notebooks/kaggle/fourroom/train/`
+- 8 Kaggle FourRoom training notebooks under `notebooks/kaggle/fourroom/train/` (trainable arms only; official baselines use pretrained checkpoints in `eval/`)
 - 12 Kaggle FourRoom evaluation notebooks under `notebooks/kaggle/fourroom/eval/`
 
 Usage:
-    python scripts/generate_notebooks.py           # Generate / overwrite all 35 notebooks
+    python scripts/generate_notebooks.py           # Generate / overwrite all 32 notebooks
     python scripts/generate_notebooks.py --check   # Verify checked-in notebooks match generator output
 """
 
@@ -693,7 +693,7 @@ def generate_all_notebooks(*, check: bool = False) -> list[Path]:
         targets.append((REPO_ROOT / "notebooks" / "colab" / "pusht" / colab_spec.notebook_filename, colab_nb))
 
         kaggle_spec = ARM_SPECS["fourroom"][arm]
-        if kaggle_spec.arm_kind != "eval_only_arm5":
+        if kaggle_spec.arm_kind == "trainable":
             kaggle_train_nb = build_kaggle_train_notebook(kaggle_spec)
             nbf.validate(kaggle_train_nb)
             targets.append(
@@ -730,13 +730,13 @@ def generate_all_notebooks(*, check: bool = False) -> list[Path]:
     else:
         print(
             f"Generated {len(written)} notebooks "
-            "(12 Colab Push-T + 11 Kaggle FourRoom train + 12 Kaggle FourRoom eval)."
+            "(12 Colab Push-T + 8 Kaggle FourRoom train + 12 Kaggle FourRoom eval)."
         )
     return [p for p, _ in targets]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate or verify all 35 per-arm NadiJEPA notebooks.")
+    parser = argparse.ArgumentParser(description="Generate or verify all 32 per-arm NadiJEPA notebooks.")
     parser.add_argument("--check", action="store_true", help="Exit non-zero if any notebook differs from generator output.")
     args = parser.parse_args()
     generate_all_notebooks(check=args.check)
