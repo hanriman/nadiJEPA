@@ -159,7 +159,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         nbformat.validate(nb)
 
         code_cells = [c for c in nb.cells if c.cell_type == "code"]
-        assert len(code_cells) == 5, f"train/{arm}: expected 5 code cells"
+        assert len(code_cells) == 8, f"train/{arm}: expected 8 code cells"
 
         full_source = "\n".join(c.source for c in code_cells)
         for idx, cell in enumerate(code_cells):
@@ -175,14 +175,22 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert 'mode="train"' in full_source
         assert f'arm="{arm}"' in full_source
         assert 'env="fourroom"' in full_source
-        assert "runner.setup_env()" in full_source
-        assert "runner.download_data()" in full_source
-        assert "runner.train()" in full_source
-        assert "runner.summarize_train_session(" in full_source
-        assert "runner.eval_and_xray()" not in full_source
+        # Explicit single-responsibility cell order: setup -> validate+restore -> pytest -> download -> train -> diag -> summary
+        assert "runner.setup_env()" in code_cells[1].source
+        assert "runner.run_preflight_tests()" not in code_cells[1].source
+        assert "runner.validate_resume_state()" in code_cells[2].source
+        assert "runner.restore_kaggle_input()" in code_cells[2].source
+        assert "runner.run_preflight_tests()" in code_cells[3].source
+        assert "runner.download_data()" in code_cells[4].source
+        assert "runner.train()" in code_cells[5].source
+        assert "runner.run_session_diagnostics()" in code_cells[6].source
+        assert "runner.summarize_train_session(" in code_cells[7].source
+        assert "runner.run_eval()" not in full_source
         assert 'RESUME_MODE = "fresh"' in code_cells[0].source
         assert "MAX_SESSION_MINUTES = 660" in code_cells[0].source
         assert "RESUME_EVERY_N_MINUTES = 15" in code_cells[0].source
+        assert "SESSION_XRAY_EPISODES = 16" in code_cells[0].source
+        assert "SESSION_EVAL_TASKS = 2" in code_cells[0].source
         assert 'TRAIN_STEPS_PER_EPOCH = "all"' in code_cells[0].source
         assert 'VAL_STEPS_PER_EPOCH = "all"' in code_cells[0].source
         assert "GLOBAL_BATCH_SIZE = 128" in code_cells[0].source
@@ -202,7 +210,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         nbformat.validate(nb)
 
         code_cells = [c for c in nb.cells if c.cell_type == "code"]
-        assert len(code_cells) == 5, f"eval/{arm}: expected 5 code cells"
+        assert len(code_cells) == 8, f"eval/{arm}: expected 8 code cells"
 
         full_source = "\n".join(c.source for c in code_cells)
         for idx, cell in enumerate(code_cells):
@@ -215,12 +223,26 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert 'mode="eval"' in full_source
         assert f'arm="{arm}"' in full_source
         assert 'env="fourroom"' in full_source
-        assert "runner.setup_env()" in full_source
-        assert "runner.download_data()" in full_source
-        assert "runner.eval_and_xray()" in full_source
-        assert "runner.package_and_summarize(" in full_source
+        assert "runner.setup_env()" in code_cells[1].source
+        assert "runner.run_preflight_tests()" not in code_cells[1].source
+        assert "runner.validate_resume_state()" in code_cells[2].source
+        assert "runner.restore_kaggle_input()" in code_cells[2].source
+        assert "runner.run_preflight_tests()" in code_cells[3].source
+        assert "runner.download_data()" in code_cells[4].source
+        assert "runner.run_eval()" in code_cells[5].source
+        assert "runner.run_xray(" in code_cells[6].source
+        assert "runner.package_and_summarize(" in code_cells[7].source
         assert "runner.train(" not in full_source
         assert "RESUME_FROM_KAGGLE_INPUT = None" in code_cells[0].source
+
+    # Verify download_data() has no hidden validate_resume_state() or _copy_kaggle_input_artifacts()
+    import inspect
+    from scripts.notebook_runner import ExperimentRunner
+
+    dl_src = inspect.getsource(ExperimentRunner.download_data)
+    assert "validate_resume_state" not in dl_src
+    assert "_copy_kaggle_input_artifacts" not in dl_src
+    assert "restore_kaggle_input" not in dl_src
 
 
 def test_colab_notebook_schema_syntax_and_guardrails():
@@ -239,7 +261,7 @@ def test_colab_notebook_schema_syntax_and_guardrails():
         nbformat.validate(nb)
 
         code_cells = [c for c in nb.cells if c.cell_type == "code"]
-        expected_code_cells = 6 if spec.arm_kind == "eval_only_arm5" else 7
+        expected_code_cells = 9 if spec.arm_kind == "eval_only_arm5" else 11
         assert len(code_cells) == expected_code_cells, f"{arm}: expected {expected_code_cells} code cells"
 
         full_source = "\n".join(c.source for c in code_cells)
@@ -280,15 +302,25 @@ def test_colab_notebook_schema_syntax_and_guardrails():
         assert "ExperimentRunner" in full_source
         assert f'arm="{arm}"' in full_source
         assert 'env="pusht"' in full_source
-        assert "runner.download_data()" in full_source
-        assert "runner.eval_and_xray()" in full_source
+        assert "runner.setup_env()" in code_cells[2].source
+        assert "runner.run_preflight_tests()" not in code_cells[2].source
+        assert "runner.validate_resume_state()" in code_cells[3].source
+        assert "runner.run_preflight_tests()" in code_cells[4].source
+        assert "runner.download_data()" in code_cells[5].source
+        assert "runner.run_eval()" in full_source
+        assert "runner.run_xray(" in full_source
         assert "runner.package_and_summarize(" in full_source
 
         if spec.arm_kind == "eval_only_arm5":
             assert "runner.train(" not in full_source
+            assert "runner.run_session_diagnostics()" not in full_source
             assert "TRAIN_STEPS_PER_EPOCH" not in c2
         else:
-            assert "runner.train(" in full_source
+            assert "runner.train(" in code_cells[6].source
+            assert "runner.run_session_diagnostics()" in code_cells[7].source
+            assert "runner.run_eval()" in code_cells[8].source
+            assert "runner.run_xray(" in code_cells[9].source
+            assert "runner.package_and_summarize(" in code_cells[10].source
             assert 'TRAIN_STEPS_PER_EPOCH = "all"' in c2
             assert 'VAL_STEPS_PER_EPOCH = "all"' in c2
             assert "GLOBAL_BATCH_SIZE = 128" in c2
@@ -296,6 +328,8 @@ def test_colab_notebook_schema_syntax_and_guardrails():
             assert "RESUME_EVERY_N_MINUTES = 15" in c2
             assert "MAX_SESSION_EPOCHS = None" in c2
             assert "MAX_SESSION_MINUTES = None" in c2
+            assert "SESSION_XRAY_EPISODES = 16" in c2
+            assert "SESSION_EVAL_TASKS = 2" in c2
             assert 'PRECISION = "auto"' in c2
             assert 'NUM_WORKERS = "auto"' in c2
         if spec.arm_kind == "official_1a":

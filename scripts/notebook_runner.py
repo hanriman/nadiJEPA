@@ -12,10 +12,12 @@ can import it immediately after `git clone`, while all ML commands run inside `.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import glob
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -383,6 +385,232 @@ def _run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = N
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
+def _safe_float(val: object) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_simple_yaml_scalars(path: Path) -> dict[str, float]:
+    """Parse flat `key: numeric_value` lines from metrics.yaml using stdlib only."""
+    if not path.is_file():
+        return {}
+    out: dict[str, float] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^([A-Za-z0-9_./-]+)\s*:\s*([-+0-9.eE]+)\s*$", line.strip())
+        if m:
+            f = _safe_float(m.group(2))
+            if f is not None:
+                out[m.group(1)] = f
+    return out
+
+
+def parse_training_metrics_csv(
+    run_dir: Path,
+    *,
+    since_ts: float | None = None,
+) -> tuple[dict[str, float], list[dict[str, float]]]:
+    """Read newest Lightning CSVLogger `metrics.csv` into `(latest_scalars, per_epoch_rows)`."""
+    csv_files = sorted(
+        (Path(p) for p in glob.glob(str(Path(run_dir) / "lightning_logs" / "version_*" / "metrics.csv"))),
+        key=lambda p: p.stat().st_mtime,
+    )
+    if since_ts is not None:
+        fresh = [p for p in csv_files if p.stat().st_mtime >= since_ts - 1.0]
+        if fresh:
+            csv_files = fresh
+    if not csv_files:
+        return {}, []
+
+    latest: dict[str, float] = {}
+    by_epoch: dict[int, dict[str, float]] = {}
+    try:
+        with csv_files[-1].open("r", encoding="utf-8", errors="replace", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                ep_val = _safe_float(row.get("epoch"))
+                ep_idx = int(ep_val) if ep_val is not None else None
+                for k, v in row.items():
+                    if not k:
+                        continue
+                    fv = _safe_float(v)
+                    if fv is None:
+                        continue
+                    latest[k] = fv
+                    if ep_idx is not None:
+                        by_epoch.setdefault(ep_idx, {"epoch": float(ep_idx)})[k] = fv
+    except Exception:
+        return {}, []
+
+    epoch_rows = [by_epoch[ep] for ep in sorted(by_epoch)]
+    return latest, epoch_rows
+
+
+def _pick_metric(d: dict[str, float], *keys: str) -> float | None:
+    for k in keys:
+        if k in d and math.isfinite(d[k]):
+            return d[k]
+    return None
+
+
+def format_live_metrics_snippet(latest: dict[str, float]) -> str:
+    """Build a compact scalar tail for the 30s training polling line."""
+    if not latest:
+        return ""
+    parts: list[str] = []
+    specs = (
+        ("loss", ("fit/loss", "fit/loss_step", "fit/loss_epoch"), ".3f"),
+        ("pred1", ("fit/pred_loss_level1", "fit/teacher_forcing_loss_level1"), ".3f"),
+        ("pred2", ("fit/pred_loss_level2", "fit/teacher_forcing_loss_level2"), ".3f"),
+        ("erank", ("fit/erank_min", "validate/erank_min", "fit/erank_level1"), ".1f"),
+        ("F2", ("fit/boundary_rate_level2", "validate/boundary_rate_level2"), ".2f"),
+        ("clen", ("fit/mean_chunk_len_level2", "validate/mean_chunk_len_level2"), ".1f"),
+        ("tau2", ("fit/router_tau_level2",), ".2f"),
+    )
+    for label, keys, fmt in specs:
+        val = _pick_metric(latest, *keys)
+        if val is not None:
+            parts.append(f"{label}={format(val, fmt)}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def format_epoch_summary_table(epoch_rows: list[dict[str, float]]) -> str:
+    """Format a compact train-vs-val epoch diagnostic table from `metrics.csv` rows."""
+    if not epoch_rows:
+        return ""
+    has_router = any(
+        _pick_metric(r, "fit/boundary_rate_level2", "validate/boundary_rate_level2") is not None
+        for r in epoch_rows
+    )
+    cols = [
+        ("ep", 4, lambda r: f"{int(r['epoch']) + 1}"),
+        ("tr_loss", 8, lambda r: _fmt_opt(_pick_metric(r, "fit/loss", "fit/loss_epoch", "fit/loss_step"), ".4f")),
+        ("val_loss", 8, lambda r: _fmt_opt(_pick_metric(r, "validate/loss", "validate/loss_epoch"), ".4f")),
+        ("val_p1", 8, lambda r: _fmt_opt(_pick_metric(r, "validate/teacher_forcing_loss_level1", "validate/pred_loss_level1"), ".4f")),
+        ("val_p2", 8, lambda r: _fmt_opt(_pick_metric(r, "validate/teacher_forcing_loss_level2", "validate/pred_loss_level2"), ".4f")),
+        ("erank", 7, lambda r: _fmt_opt(_pick_metric(r, "validate/erank_min", "fit/erank_min", "validate/erank_level1"), ".1f")),
+        ("d_std", 7, lambda r: _fmt_opt(_pick_metric(r, "validate/dim_std_loss_level1", "fit/dim_std_loss_level1"), ".2f")),
+    ]
+    if has_router:
+        cols.extend(
+            [
+                ("F_l2", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/boundary_rate_level2", "fit/boundary_rate_level2"), ".3f")),
+                ("clen", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/mean_chunk_len_level2", "fit/mean_chunk_len_level2"), ".2f")),
+                ("tau2", 6, lambda r: _fmt_opt(_pick_metric(r, "fit/router_tau_level2", "validate/router_tau_level2"), ".3f")),
+            ]
+        )
+    header = " | ".join(f"{name:>{w}}" for name, w, _ in cols)
+    sep = "-" * len(header)
+    lines = ["=== Training Epoch Diagnostics ===", header, sep]
+    for row in epoch_rows:
+        lines.append(" | ".join(f"{fn(row):>{w}}" for _, w, fn in cols))
+    lines.append(sep)
+    return "\n".join(lines)
+
+
+def _fmt_opt(val: float | None, fmt: str) -> str:
+    return "-" if val is None else format(val, fmt)
+
+
+def evaluate_diagnostic_health(
+    xray: dict | None,
+    eval_metrics: dict[str, float] | None,
+    latest_csv: dict[str, float] | None,
+    *,
+    epoch: int | None = None,
+) -> list[tuple[str, str, str]]:
+    """Return `[(status, check_name, detail)]` health flags (`'OK'` or `'WARNING'`)."""
+    checks: list[tuple[str, str, str]] = []
+    csv_m = latest_csv or {}
+
+    # 1. Effective rank (collapse detector)
+    erank = _pick_metric(csv_m, "validate/erank_min", "fit/erank_min", "validate/erank_level1", "fit/erank_level1")
+    if erank is not None:
+        status = "WARNING" if erank < 5.0 else "OK"
+        checks.append((status, "erank_min", f"{erank:.2f} (healthy >= 5.0; <5 signals collapse)"))
+
+    # 2. SIGReg dimension std
+    d_std = _pick_metric(csv_m, "validate/dim_std_loss_level1", "fit/dim_std_loss_level1")
+    if d_std is not None:
+        status = "WARNING" if d_std < 0.1 else "OK"
+        checks.append((status, "dim_std", f"{d_std:.3f} (healthy ~0.8-1.2)"))
+
+    if xray:
+        # 3. NadiJEPA router boundary rate
+        nb = xray.get("nadijepa_boundaries") or {}
+        if nb.get("enabled"):
+            for lvl_name, info in sorted((nb.get("levels") or {}).items()):
+                rate = _safe_float(info.get("mean_boundary_rate"))
+                dt = _safe_float(info.get("mean_chunk_dt"))
+                tau = _safe_float(info.get("tau"))
+                if rate is None:
+                    checks.append(("WARNING", f"router_{lvl_name}", "non-finite boundary rate"))
+                else:
+                    status = "WARNING" if (rate < 0.05 or rate > 0.70) else "OK"
+                    checks.append(
+                        (
+                            status,
+                            f"router_{lvl_name}",
+                            f"F={rate:.3f}, mean_dt={_fmt_opt(dt, '.2f')}, tau={_fmt_opt(tau, '.3f')} (healthy F in [0.05, 0.70])",
+                        )
+                    )
+
+        # 4. Linear state probing R^2
+        l1_probes = ((xray.get("ridge_probes") or {}).get("level1") or {}).get("post_proj") or {}
+        pos_keys = [k for k in ("agent_xy", "block_xy", "xy") if k in l1_probes]
+        if pos_keys:
+            r2_vals = {k: _safe_float((l1_probes[k] or {}).get("r2")) for k in pos_keys}
+            primary = r2_vals[pos_keys[0]]
+            bad = primary is None or (epoch is not None and epoch >= 2 and primary < 0.15)
+            detail = ", ".join(f"{k}={_fmt_opt(v, '.3f')}" for k, v in r2_vals.items())
+            checks.append(("WARNING" if bad else "OK", "state_probe_r2", detail))
+
+        # 5. Open-loop rollout NMSE
+        nmse = _safe_float((xray.get("open_loop_rollout") or {}).get("mean_nmse"))
+        if nmse is not None:
+            status = "WARNING" if nmse > 2.5 else "OK"
+            checks.append((status, "open_loop_nmse", f"{nmse:.4f} (healthy <= 2.5)"))
+        elif "open_loop_rollout" in xray:
+            checks.append(("WARNING", "open_loop_nmse", "non-finite NMSE"))
+
+        # 6. Goal-distance monotonicity
+        rho = _safe_float(((xray.get("goal_monotonicity") or {}).get("level1") or {}).get("spearman_rho"))
+        if rho is not None:
+            status = "WARNING" if rho <= 0.0 else "OK"
+            checks.append((status, "goal_monotonicity", f"spearman_rho={rho:.3f} (healthy > 0.0)"))
+        elif "goal_monotonicity" in xray:
+            checks.append(("WARNING", "goal_monotonicity", "non-finite Spearman rho"))
+
+        # 7. GD planning-landscape audit
+        gd = xray.get("gd_landscape_audit") or {}
+        if gd:
+            gn = _safe_float(gd.get("init_grad_norm_mean"))
+            c_gt = _safe_float(gd.get("cost_gt_mean"))
+            gd_fin = _safe_float(gd.get("gd_final_mean"))
+            cos = _safe_float(gd.get("gt_planned_cosine_mean"))
+            bad = gn is None or gn <= 0.0 or gd_fin is None
+            checks.append(
+                (
+                    "WARNING" if bad else "OK",
+                    "gd_landscape",
+                    f"||dC/da||={_fmt_opt(gn, '.4g')}, gd_final={_fmt_opt(gd_fin, '.4f')}, "
+                    f"cost_gt={_fmt_opt(c_gt, '.4f')}, cos={_fmt_opt(cos, '.3f')}",
+                )
+            )
+
+    # 8. Mini planning eval
+    if eval_metrics:
+        sr = _pick_metric(eval_metrics, "success_rate", "eval/success_rate")
+        if sr is not None:
+            checks.append(("OK", "mini_planning_eval", f"success_rate={sr:.3f}"))
+
+    return checks
+
+
 class ExperimentRunner:
     """Unified runner for all Colab Push-T (12) and Kaggle FourRoom train/eval (8 + 12) notebooks."""
 
@@ -419,6 +647,8 @@ class ExperimentRunner:
         resume_every_n_steps: int = 500,
         max_session_minutes: float | None = None,
         max_session_epochs: int | None = None,
+        session_xray_episodes: int = 16,
+        session_eval_tasks: int = 2,
         eval_num_tasks: int = 50,
         threshold_multiplier: float = 1.0,
         probe_max_episodes: int = 40,
@@ -474,6 +704,9 @@ class ExperimentRunner:
             if max_session_epochs is None or int(max_session_epochs) <= 0
             else int(max_session_epochs)
         )
+        self.session_xray_episodes = max(0, int(session_xray_episodes or 0))
+        self.session_eval_tasks = max(0, int(session_eval_tasks or 0))
+        self._validated_resume: dict | None = None
 
         if env == "pusht":
             self.dataset_mode = dataset_mode or "pusht_full"
@@ -674,24 +907,27 @@ class ExperimentRunner:
 
     def _probe_runtime_hardware(self) -> dict:
         """Query GPU name, count, resolved precision, and resolved mamba backend via `.venv`."""
-        script = (
-            "import json, sys, torch; "
-            f"sys.path.insert(0, {str(self.repo_dir / 'h_jepa')!r}); "
-            f"prec = {self.precision!r}; "
-            "if prec.lower() == 'auto': "
-            "  if not torch.cuda.is_available(): prec = '32-true'\n"
-            "  else:\n"
-            "    maj, _ = torch.cuda.get_device_capability(0)\n"
-            "    prec = 'bf16-mixed' if (maj >= 8 and torch.cuda.is_bf16_supported(including_emulation=False)) else '16-mixed'\n"
-            f"is_nadi = {bool(self.spec.is_nadi)!r}; "
-            "if is_nadi:\n"
-            "  from models.mamba2_wrapper import resolve_mamba_backend\n"
-            f"  mb = resolve_mamba_backend({self.mamba_backend!r})\n"
-            "else:\n"
-            "  mb = 'none'\n"
-            "n = torch.cuda.device_count() if torch.cuda.is_available() else 0; "
-            "name = str(torch.cuda.get_device_name(0)) if n > 0 else 'cpu'; "
-            "print(json.dumps({'gpu_name': name, 'gpu_count': n, 'precision': prec, 'mamba_backend': mb}))"
+        script = "\n".join(
+            [
+                "import json, sys, torch",
+                f"sys.path.insert(0, {str(self.repo_dir / 'h_jepa')!r})",
+                f"prec = {self.precision!r}",
+                "if prec.lower() == 'auto':",
+                "    if not torch.cuda.is_available():",
+                "        prec = '32-true'",
+                "    else:",
+                "        maj, _ = torch.cuda.get_device_capability(0)",
+                "        prec = 'bf16-mixed' if (maj >= 8 and torch.cuda.is_bf16_supported(including_emulation=False)) else '16-mixed'",
+                f"is_nadi = {bool(self.spec.is_nadi)!r}",
+                "if is_nadi:",
+                "    from models.mamba2_wrapper import resolve_mamba_backend",
+                f"    mb = resolve_mamba_backend({self.mamba_backend!r})",
+                "else:",
+                "    mb = 'none'",
+                "n = torch.cuda.device_count() if torch.cuda.is_available() else 0",
+                "name = str(torch.cuda.get_device_name(0)) if n > 0 else 'cpu'",
+                "print(json.dumps({'gpu_name': name, 'gpu_count': n, 'precision': prec, 'mamba_backend': mb}))",
+            ]
         )
         out = subprocess.check_output([str(self.venv_py), "-c", script], text=True).strip()
         return json.loads(out.splitlines()[-1])
@@ -779,10 +1015,16 @@ class ExperimentRunner:
         )
 
     def validate_resume_state(self, *, hardware_info: dict | None = None) -> dict:
-        """Fail-loud pre-download check of checkpoint directory, RESUME_MODE, and GPU fingerprint."""
+        """Fail-loud validation of checkpoint directory, RESUME_MODE, and exact GPU/schedule fingerprint."""
+        with self.cell_timer("Validate Resume & Hardware Lock"):
+            result = self._validate_resume_state_impl(hardware_info=hardware_info)
+            self._validated_resume = result
+            return result
+
+    def _validate_resume_state_impl(self, *, hardware_info: dict | None = None) -> dict:
         if self.skip_training:
             if self.is_official_1a:
-                print("[PRE-DOWNLOAD CHECK] Official pretrained H-JEPA checkpoint will be downloaded.")
+                print("[RESUME VALIDATION] Official pretrained H-JEPA checkpoint will be downloaded.")
                 return {"action": "eval_official"}
             if self.platform == "kaggle":
                 check_dir = (
@@ -793,23 +1035,23 @@ class ExperimentRunner:
                 ckpts = self._final_ckpt_candidates(check_dir)
                 if not ckpts:
                     raise RuntimeError(
-                        f"[PRE-DOWNLOAD CHECK FAILED] No final *_object.ckpt found in {check_dir}! "
+                        f"[RESUME VALIDATION FAILED] No final *_object.ckpt found in {check_dir}! "
                         "Attach your completed Kaggle training notebook output and set RESUME_FROM_KAGGLE_INPUT."
                     )
-                print(f"[PRE-DOWNLOAD CHECK PASSED] Eval checkpoint verified: {ckpts[-1]}")
+                print(f"[RESUME VALIDATION PASSED] Eval checkpoint verified: {ckpts[-1]}")
                 return {"action": "eval_restore", "source_dir": str(check_dir), "ckpt": str(ckpts[-1])}
             # Colab SKIP_TRAINING=True or eval_only_arm5
             ckpts = self._final_ckpt_candidates(self.run_dir)
             if not ckpts:
                 raise RuntimeError(
-                    f"[PRE-DOWNLOAD CHECK FAILED] No final *_object.ckpt found in {self.run_dir}! "
+                    f"[RESUME VALIDATION FAILED] No final *_object.ckpt found in {self.run_dir}! "
                     + (
                         "For Arm 5 (every_step_replan), train Arm 6 (01_nadijepa_l2.ipynb) first."
                         if self.spec.arm_kind == "eval_only_arm5"
                         else "Train the model first or set SKIP_TRAINING=False."
                     )
                 )
-            print(f"[PRE-DOWNLOAD CHECK PASSED] Eval checkpoint verified: {ckpts[-1]}")
+            print(f"[RESUME VALIDATION PASSED] Eval checkpoint verified: {ckpts[-1]}")
             return {"action": "eval_local", "source_dir": str(self.run_dir), "ckpt": str(ckpts[-1])}
 
         # Training mode: strict RESUME_MODE in ("fresh", "require")
@@ -819,18 +1061,18 @@ class ExperimentRunner:
         if self.resume_mode == "fresh":
             if self.platform == "kaggle" and self.resume_from_kaggle_input:
                 raise RuntimeError(
-                    "[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='fresh' cannot be used with RESUME_FROM_KAGGLE_INPUT! "
+                    "[RESUME VALIDATION FAILED] RESUME_MODE='fresh' cannot be used with RESUME_FROM_KAGGLE_INPUT! "
                     "Set RESUME_MODE='require' to resume from Kaggle input, or set RESUME_FROM_KAGGLE_INPUT=None."
                 )
             existing = ([local_last] if local_last.is_file() else []) + local_finals
             if existing:
                 rel_list = [str(p.relative_to(self.run_dir)) for p in existing]
                 raise RuntimeError(
-                    f"[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='fresh', but existing checkpoint(s) already "
+                    f"[RESUME VALIDATION FAILED] RESUME_MODE='fresh', but existing checkpoint(s) already "
                     f"exist in {self.run_dir}: {rel_list}. Refusing to overwrite prior training progress! "
                     "Set RESUME_MODE='require' to continue training, or delete that directory to start over."
                 )
-            print(f"🆕 [PRE-DOWNLOAD CHECK PASSED] RESUME_MODE='fresh' | Clean RUN_DIR={self.run_dir}")
+            print(f"🆕 [RESUME VALIDATION PASSED] RESUME_MODE='fresh' | Clean RUN_DIR={self.run_dir}")
             return {"action": "fresh", "run_dir": str(self.run_dir)}
 
         # RESUME_MODE == "require"
@@ -841,7 +1083,7 @@ class ExperimentRunner:
                 check_dir = self._resolve_kaggle_input_dir()
             else:
                 raise RuntimeError(
-                    "[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='require' on Kaggle requires "
+                    "[RESUME VALIDATION FAILED] RESUME_MODE='require' on Kaggle requires "
                     "RESUME_FROM_KAGGLE_INPUT pointing to your previous training notebook's output "
                     "(containing lightning_resume/last.ckpt and resume_fingerprint.json)!"
                 )
@@ -852,13 +1094,13 @@ class ExperimentRunner:
         fp_path = check_dir / "resume_fingerprint.json"
         if not last_ckpt.is_file():
             raise RuntimeError(
-                f"[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='require', but no resume checkpoint was found at "
+                f"[RESUME VALIDATION FAILED] RESUME_MODE='require', but no resume checkpoint was found at "
                 f"{last_ckpt}! Double-check DRIVE_OUTPUT_SUBDIR, DATASET_MODE, SEED, and notebook arm "
                 "(or RESUME_FROM_KAGGLE_INPUT on Kaggle)."
             )
         if not fp_path.is_file():
             raise RuntimeError(
-                f"[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='require', but {fp_path} is missing! "
+                f"[RESUME VALIDATION FAILED] RESUME_MODE='require', but {fp_path} is missing! "
                 "Refusing to assume GPU/schedule compatibility without a locked fingerprint."
             )
 
@@ -881,7 +1123,7 @@ class ExperimentRunner:
         epoch_ckpts = sorted(p.name for p in check_dir.glob("*_epoch_*_object.ckpt"))
         size_mb = last_ckpt.stat().st_size / (1024 * 1024)
         print("=" * 68)
-        print("🔄 [PRE-DOWNLOAD CHECK PASSED] RESUME_MODE='require'")
+        print("🔄 [RESUME VALIDATION PASSED] RESUME_MODE='require'")
         print(f"  Source Dir  : {check_dir}")
         print(f"  Resume Ckpt : {last_ckpt.name} ({size_mb:.1f} MiB)")
         print(
@@ -899,7 +1141,7 @@ class ExperimentRunner:
         if epoch_ckpts:
             print(f"  Epoch Ckpts : {epoch_ckpts}")
         if already_completed:
-            print("  -> Training ALREADY COMPLETED! Will skip training HDF5 & jump straight to Eval.")
+            print("  -> Training ALREADY COMPLETED! download_data() will skip training HDF5 & jump to Eval.")
         print("=" * 68)
         return {
             "action": "completed" if already_completed else "resume",
@@ -908,37 +1150,55 @@ class ExperimentRunner:
             "status": status_data,
         }
 
-    def _copy_kaggle_input_artifacts(self) -> None:
-        if self.platform != "kaggle" or not self.resume_from_kaggle_input:
-            return
-        src = self._resolve_kaggle_input_dir()
-        if src.resolve() == self.run_dir.resolve():
-            return
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        copied: list[str] = []
-        # Top-level run artifacts (checkpoints, config, normalizer, fingerprint, status)
-        for item in sorted(src.iterdir()):
-            if not item.is_file():
-                continue
-            dst = self.run_dir / item.name
-            if not dst.exists():
-                shutil.copy2(item, dst)
-                copied.append(item.name)
-        # Full lightning_resume/last.ckpt for multi-session training
-        src_resume = src / "lightning_resume" / "last.ckpt"
-        if src_resume.is_file():
-            dst_resume = self.run_dir / "lightning_resume" / "last.ckpt"
-            dst_resume.parent.mkdir(parents=True, exist_ok=True)
-            if not dst_resume.exists():
-                shutil.copy2(src_resume, dst_resume)
-                copied.append("lightning_resume/last.ckpt")
-        print(f"Restored Kaggle input artifacts from {src} -> {self.run_dir}: {copied}")
+    def restore_kaggle_input(self) -> list[str]:
+        """Explicitly copy checkpoints, resume state, and prior diagnostics from `RESUME_FROM_KAGGLE_INPUT`."""
+        with self.cell_timer("Restore Kaggle Input"):
+            if self.platform != "kaggle" or not self.resume_from_kaggle_input:
+                print("No RESUME_FROM_KAGGLE_INPUT configured -> skipping Kaggle input restore.")
+                return []
+            src = self._resolve_kaggle_input_dir()
+            if src.resolve() == self.run_dir.resolve():
+                print(f"Kaggle input already at {self.run_dir} -> nothing to copy.")
+                return []
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            copied: list[str] = []
+            # Top-level run artifacts (checkpoints, config, normalizer, fingerprint, status)
+            for item in sorted(src.iterdir()):
+                if not item.is_file():
+                    continue
+                dst = self.run_dir / item.name
+                if not dst.exists():
+                    shutil.copy2(item, dst)
+                    copied.append(item.name)
+            # Full lightning_resume/last.ckpt for multi-session training
+            src_resume = src / "lightning_resume" / "last.ckpt"
+            if src_resume.is_file():
+                dst_resume = self.run_dir / "lightning_resume" / "last.ckpt"
+                dst_resume.parent.mkdir(parents=True, exist_ok=True)
+                if not dst_resume.exists():
+                    shutil.copy2(src_resume, dst_resume)
+                    copied.append("lightning_resume/last.ckpt")
+            # Prior lightweight session diagnostics
+            src_diag = src / "session_diagnostics"
+            if src_diag.is_dir():
+                for p in sorted(src_diag.rglob("*")):
+                    if not p.is_file():
+                        continue
+                    rel = p.relative_to(src)
+                    dst = self.run_dir / rel
+                    if not dst.exists():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(p, dst)
+                        copied.append(rel.as_posix())
+            print(f"Restored Kaggle input artifacts from {src} -> {self.run_dir}: {copied}")
+            return copied
+
+    def _copy_kaggle_input_artifacts(self) -> list[str]:
+        return self.restore_kaggle_input()
 
     def download_data(self) -> None:
-        """Validate resume state BEFORE downloading, symlink ckpts, and download public dataset/eval assets."""
+        """Symlink `DATA_DIR/ckpts -> CKPT_STORE` and download public dataset / eval assets."""
         with self.cell_timer("Dataset Download & Verification"):
-            check = self.validate_resume_state()
-
             self.data_dir.mkdir(parents=True, exist_ok=True)
             self.ckpt_store.mkdir(parents=True, exist_ok=True)
 
@@ -950,10 +1210,11 @@ class ExperimentRunner:
             os.environ["HJEPA_HOME"] = str(self.data_dir)
             print(f"HJEPA_HOME={self.data_dir} (ckpts -> {self.ckpt_store})")
 
-            # Restore Kaggle input checkpoints/resume state BEFORE or alongside dataset download
-            self._copy_kaggle_input_artifacts()
-
-            skip_train_h5 = bool(self.skip_training or check.get("action") == "completed")
+            already_done = bool(
+                self._validated_resume is not None
+                and self._validated_resume.get("action") == "completed"
+            )
+            skip_train_h5 = bool(self.skip_training or already_done)
             dl_cmd = [
                 str(self.venv_py),
                 str(self.repo_dir / "scripts/data/download_dataset.py"),
@@ -1091,6 +1352,7 @@ class ExperimentRunner:
             print("Command:", " ".join(cmd))
 
             seen_lines = 0
+            last_printed_val_epoch = -1
             t0 = time.time()
             with open(log_path, "w") as log_f:
                 proc = subprocess.Popen(
@@ -1112,6 +1374,7 @@ class ExperimentRunner:
                         )
                         if Path(p).stat().st_mtime >= t0 - 1.0
                     )
+                    latest_csv, epoch_rows = parse_training_metrics_csv(self.run_dir, since_ts=t0)
                     status = f"[{fmt_duration(elapsed_s)}] running..."
                     if summaries:
                         try:
@@ -1119,6 +1382,7 @@ class ExperimentRunner:
                             status += f" step={sdata.get('step')} epoch={sdata.get('epoch')}"
                         except Exception:
                             pass
+                    status += format_live_metrics_snippet(latest_csv)
                     status += _gpu_mem_status()
                     if self.platform == "colab":
                         status += _host_mem_status()
@@ -1128,6 +1392,16 @@ class ExperimentRunner:
                     print(status)
                     for line in new_lines[-5:]:
                         print("  |", line)
+                    val_epochs = [
+                        int(r["epoch"])
+                        for r in epoch_rows
+                        if any(k.startswith("validate/") for k in r)
+                    ]
+                    if val_epochs and val_epochs[-1] > last_printed_val_epoch:
+                        last_printed_val_epoch = val_epochs[-1]
+                        table = format_epoch_summary_table(epoch_rows)
+                        if table:
+                            print(table)
 
                 rc = proc.returncode
 
@@ -1164,6 +1438,11 @@ class ExperimentRunner:
                     )
                 raise RuntimeError(f"Training failed with exit code {rc}")
 
+            _, final_epoch_rows = parse_training_metrics_csv(self.run_dir, since_ts=t0)
+            final_table = format_epoch_summary_table(final_epoch_rows)
+            if final_table:
+                print(final_table)
+
             st = self._read_train_status(self.run_dir)
             if st and st.get("status") == "paused":
                 print("=" * 68)
@@ -1180,6 +1459,284 @@ class ExperimentRunner:
                     f"(global_step={st.get('global_step')})."
                 )
 
+    def _locate_latest_epoch_ckpt(self) -> tuple[int, Path] | None:
+        if not self.run_dir.is_dir():
+            return None
+        matches: list[tuple[int, Path]] = []
+        for p in self.run_dir.glob("*_epoch_*_object.ckpt"):
+            m = re.search(r"_epoch_(\d+)_object\.ckpt$", p.name)
+            if m:
+                matches.append((int(m.group(1)), p))
+        if not matches:
+            return None
+        matches.sort(key=lambda pair: pair[0])
+        return matches[-1]
+
+    def _eval_tag(self) -> str:
+        eval_tag = "everystep_" if self.spec.arm_kind == "eval_only_arm5" else ""
+        if self.threshold_multiplier != 1.0 and self.spec.is_nadi:
+            eval_tag += f"r{str(self.threshold_multiplier).replace('.', 'p')}_"
+        return eval_tag
+
+    def _run_planning_eval_for_ckpt(
+        self,
+        *,
+        ckpt_path: Path,
+        eval_out_dir: Path,
+        num_tasks: int,
+        log_prefix: str = "eval",
+    ) -> Path:
+        n_gpus = self.gpu_count()
+        num_shards = max(1, min(n_gpus, int(num_tasks))) if n_gpus > 0 else 1
+        eval_out_dir.mkdir(parents=True, exist_ok=True)
+
+        if num_shards == 1:
+            log_path = self.log_dir / f"{log_prefix}_shard0.log"
+            e_env = os.environ.copy()
+            e_env["HJEPA_HOME"] = str(self.data_dir)
+            if n_gpus > 0:
+                e_env["CUDA_VISIBLE_DEVICES"] = "0"
+            e_cmd = [
+                str(self.venv_py),
+                "eval.py",
+                "--config-name",
+                self.spec.eval_cfg,
+                "hydra.output_subdir=null",
+                "hydra.run.dir=.",
+                f"seed={self.seed}",
+                f"policy={ckpt_path}",
+                f"eval.num_eval={num_tasks}",
+                f"output.dir={eval_out_dir}",
+                *self.eval_overrides,
+            ]
+            with open(log_path, "w") as lf:
+                proc = subprocess.Popen(
+                    e_cmd, cwd=self.repo_dir / "h_jepa", env=e_env, stdout=lf, stderr=subprocess.STDOUT
+                )
+                while proc.poll() is None:
+                    time.sleep(10)
+                    done_chunks = len(list((eval_out_dir / "chunks").glob("tasks_*.json")))
+                    print(f"Eval progress: {done_chunks}/{num_tasks} chunk(s) completed...")
+            if self.run_dir.exists() and log_path.resolve() != (self.run_dir / log_path.name).resolve():
+                shutil.copy2(log_path, self.run_dir / log_path.name)
+            if proc.returncode != 0:
+                print(f"=== Eval failed (rc={proc.returncode}) ===")
+                print("\n".join(log_path.read_text().splitlines()[-40:]))
+                raise RuntimeError("Eval failed!")
+        else:
+            procs = []
+            for shard_idx in range(num_shards):
+                s_env = os.environ.copy()
+                s_env["HJEPA_HOME"] = str(self.data_dir)
+                s_env["CUDA_VISIBLE_DEVICES"] = str(shard_idx)
+                s_cmd = [
+                    str(self.venv_py),
+                    "eval.py",
+                    "--config-name",
+                    self.spec.eval_cfg,
+                    "hydra.output_subdir=null",
+                    "hydra.run.dir=.",
+                    f"seed={self.seed}",
+                    f"policy={ckpt_path}",
+                    f"eval.num_eval={num_tasks}",
+                    f"+eval.num_shards={num_shards}",
+                    f"+eval.shard_idx={shard_idx}",
+                    f"output.dir={eval_out_dir}",
+                    *self.eval_overrides,
+                ]
+                log_path = self.log_dir / f"{log_prefix}_shard{shard_idx}.log"
+                lf = open(log_path, "w")
+                procs.append(
+                    (
+                        shard_idx,
+                        log_path,
+                        lf,
+                        subprocess.Popen(
+                            s_cmd,
+                            cwd=self.repo_dir / "h_jepa",
+                            env=s_env,
+                            stdout=lf,
+                            stderr=subprocess.STDOUT,
+                        ),
+                    )
+                )
+
+            while any(p.poll() is None for _, _, _, p in procs):
+                time.sleep(10)
+                done_chunks = len(list((eval_out_dir / "chunks").glob("tasks_*.json")))
+                print(f"Eval progress: {done_chunks}/{num_tasks} chunk(s) completed...")
+
+            for shard_idx, log_path, lf, p in procs:
+                lf.close()
+                if self.run_dir.exists() and log_path.resolve() != (self.run_dir / log_path.name).resolve():
+                    shutil.copy2(log_path, self.run_dir / log_path.name)
+                if p.returncode != 0:
+                    print(f"=== Shard {shard_idx} failed (rc={p.returncode}) ===")
+                    print("\n".join(log_path.read_text().splitlines()[-40:]))
+                    raise RuntimeError(f"Eval shard {shard_idx} failed!")
+
+            if not (eval_out_dir / "metrics.yaml").exists():
+                agg_env = os.environ.copy()
+                agg_env["HJEPA_HOME"] = str(self.data_dir)
+                agg_env["CUDA_VISIBLE_DEVICES"] = "0"
+                _run(
+                    [
+                        str(self.venv_py),
+                        "eval.py",
+                        "--config-name",
+                        self.spec.eval_cfg,
+                        "hydra.output_subdir=null",
+                        "hydra.run.dir=.",
+                        f"seed={self.seed}",
+                        f"policy={ckpt_path}",
+                        f"eval.num_eval={num_tasks}",
+                        f"output.dir={eval_out_dir}",
+                        *self.eval_overrides,
+                    ],
+                    cwd=self.repo_dir / "h_jepa",
+                    env=agg_env,
+                )
+
+        if (eval_out_dir / "metrics.yaml").exists():
+            print(f"\n=== {self.env.upper()} Planning Metrics ({num_tasks} tasks) ===")
+            print((eval_out_dir / "metrics.yaml").read_text())
+        return eval_out_dir
+
+    def _run_probe_latents_for_ckpt(
+        self,
+        *,
+        ckpt_path: Path,
+        xray_out: Path,
+        max_episodes: int,
+        eval_out_dir: Path | None = None,
+    ) -> dict:
+        xray_out.parent.mkdir(parents=True, exist_ok=True)
+        probe_cmd = [
+            str(self.venv_py),
+            str(self.repo_dir / "scripts/probe_latents.py"),
+            "--ckpt",
+            str(ckpt_path),
+            "--h5",
+            str(self.data_dir / self.val_h5_name),
+            "--device",
+            "auto",
+            "--max-episodes",
+            str(max_episodes),
+            "--out",
+            str(xray_out),
+        ]
+        if eval_out_dir is not None:
+            pc_json = Path(eval_out_dir) / "planning_compute.json"
+            if pc_json.exists():
+                probe_cmd.extend(["--planning-compute", str(pc_json)])
+        _run(probe_cmd, cwd=self.repo_dir)
+
+        xray = json.loads(xray_out.read_text())
+        print("\n=== Latent X-Ray Summary ===")
+        print("Open-loop rollout mean NMSE:", xray["open_loop_rollout"]["mean_nmse"])
+        print("GD Landscape Audit:", json.dumps(xray["gd_landscape_audit"], indent=2))
+        print("NadiJEPA Boundaries:", json.dumps(xray["nadijepa_boundaries"], indent=2))
+        return xray
+
+    def run_session_diagnostics(self) -> dict | None:
+        """Run fast Tier B (2-task eval) + Tier A (Latent X-Ray) health checks after a session."""
+        with self.cell_timer("Post-Session Diagnostics (Tier A + Tier B)"):
+            if self.skip_training:
+                print("skip_training=True -> skipping post-session diagnostics.")
+                return None
+            if self.session_xray_episodes == 0 and self.session_eval_tasks == 0:
+                print("SESSION_XRAY_EPISODES=0 & SESSION_EVAL_TASKS=0 -> skipping post-session diagnostics.")
+                return None
+
+            completed = self._is_training_completed(self.run_dir)
+            if completed and self.mode == "full":
+                print(
+                    "✅ Training completed -> full run_eval() & run_xray() run next; "
+                    "skipping interim post-session diagnostics."
+                )
+                return None
+
+            epoch_num: int | None = None
+            if completed and self.mode == "train":
+                ckpt_path = self.locate_final_ckpt()
+                tag = "final"
+                st = self._read_train_status(self.run_dir) or {}
+                epoch_num = int(st.get("epoch", self.max_epochs))
+            else:
+                latest_ep = self._locate_latest_epoch_ckpt()
+                if latest_ep is None:
+                    print(
+                        "⏸️  No completed epoch checkpoint (*_epoch_*_object.ckpt) found yet -> "
+                        "skipping post-session diagnostics."
+                    )
+                    return None
+                epoch_num, ckpt_path = latest_ep
+                tag = f"epoch_{epoch_num}"
+
+            diag_dir = self.run_dir / "session_diagnostics"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            mini_eval_dir = (
+                diag_dir / f"planning_eval_{tag}_n{self.session_eval_tasks}"
+                if self.session_eval_tasks > 0
+                else None
+            )
+            xray_out = (
+                diag_dir / f"probe_xray_{tag}.json"
+                if self.session_xray_episodes > 0
+                else None
+            )
+
+            eval_metrics: dict[str, float] = {}
+            if mini_eval_dir is not None:
+                metrics_yaml = mini_eval_dir / "metrics.yaml"
+                if metrics_yaml.is_file():
+                    print(f"Reusing cached mini planning eval: {metrics_yaml}")
+                else:
+                    print(f"[Tier B] Running {self.session_eval_tasks}-task mini planning eval on {ckpt_path.name}...")
+                    self._run_planning_eval_for_ckpt(
+                        ckpt_path=ckpt_path,
+                        eval_out_dir=mini_eval_dir,
+                        num_tasks=self.session_eval_tasks,
+                        log_prefix=f"diag_{tag}",
+                    )
+                eval_metrics = _parse_simple_yaml_scalars(metrics_yaml)
+
+            xray_data: dict | None = None
+            if xray_out is not None:
+                if xray_out.is_file():
+                    print(f"Reusing cached Latent X-Ray: {xray_out}")
+                    xray_data = json.loads(xray_out.read_text(encoding="utf-8"))
+                else:
+                    print(
+                        f"[Tier A] Running {self.session_xray_episodes}-episode Latent X-Ray on {ckpt_path.name}..."
+                    )
+                    xray_data = self._run_probe_latents_for_ckpt(
+                        ckpt_path=ckpt_path,
+                        xray_out=xray_out,
+                        max_episodes=self.session_xray_episodes,
+                        eval_out_dir=mini_eval_dir,
+                    )
+
+            latest_csv, _ = parse_training_metrics_csv(self.run_dir)
+            checks = evaluate_diagnostic_health(
+                xray_data, eval_metrics, latest_csv, epoch=epoch_num
+            )
+            print("\n" + "=" * 68)
+            print(f"=== Session Diagnostic Health Report ({tag}: {ckpt_path.name}) ===")
+            for level, name, detail in checks:
+                icon = "✅" if level == "OK" else "⚠️ "
+                print(f"  {icon} [{level:<7s}] {name:<22s} {detail}")
+            if not checks:
+                print("  (no diagnostic metrics recorded)")
+            print("=" * 68)
+            return {
+                "tag": tag,
+                "ckpt": str(ckpt_path),
+                "eval_dir": str(mini_eval_dir) if mini_eval_dir else None,
+                "xray_path": str(xray_out) if xray_out else None,
+                "health_checks": checks,
+            }
+
     def locate_final_ckpt(self) -> Path:
         ckpts = sorted(p for p in self.run_dir.glob("*_object.ckpt") if "_epoch_" not in p.name)
         assert ckpts, (
@@ -1192,166 +1749,67 @@ class ExperimentRunner:
         )
         return ckpts[-1]
 
-    def eval_and_xray(self) -> tuple[Path | None, Path | None, Path | None]:
-        """Run (sharded) planning evaluation + Offline 3-in-1 Latent X-Ray (`probe_latents.py`)."""
-        with self.cell_timer("Planning Eval & Offline Latent X-Ray"):
+    def run_eval(self) -> tuple[Path | None, Path | None]:
+        """Run (sharded) planning evaluation on the final completed checkpoint."""
+        with self.cell_timer("Planning Eval"):
             if self.is_training_paused():
                 st = self._read_train_status(self.run_dir) or {}
                 print(
-                    f"⏸️  Skipping Eval & Latent X-Ray: training paused cleanly at "
-                    f"epoch {st.get('epoch')}/{st.get('max_epochs')} (step {st.get('global_step')}). "
+                    f"⏸️  Skipping final Planning Eval: training paused cleanly at "
+                    f"epoch {st.get('epoch')}/{st.get('max_epochs')} (step {st.get('global_step')}) "
+                    f"[see {self.run_dir / 'train_status.json'}]. "
                     "Reconnect to the same GPU with RESUME_MODE='require' and click Run All to continue."
                 )
-                return None, None, None
+                return None, None
             ckpt_path = self.locate_final_ckpt()
             print("Evaluating checkpoint:", ckpt_path)
-
-            eval_tag = "everystep_" if self.spec.arm_kind == "eval_only_arm5" else ""
-            if self.threshold_multiplier != 1.0 and self.spec.is_nadi:
-                eval_tag += f"r{str(self.threshold_multiplier).replace('.', 'p')}_"
-
-            n_gpus = self.gpu_count()
-            num_shards = max(1, n_gpus)
+            eval_tag = self._eval_tag()
             eval_out_dir = self.run_dir / f"planning_eval_{eval_tag}n{self.eval_num_tasks}"
-            eval_out_dir.mkdir(parents=True, exist_ok=True)
+            self._run_planning_eval_for_ckpt(
+                ckpt_path=ckpt_path,
+                eval_out_dir=eval_out_dir,
+                num_tasks=self.eval_num_tasks,
+                log_prefix="eval",
+            )
+            return ckpt_path, eval_out_dir
 
-            if num_shards == 1:
-                log_path = self.log_dir / "eval_shard0.log"
-                e_env = os.environ.copy()
-                e_env["HJEPA_HOME"] = str(self.data_dir)
-                if n_gpus > 0:
-                    e_env["CUDA_VISIBLE_DEVICES"] = "0"
-                e_cmd = [
-                    str(self.venv_py),
-                    "eval.py",
-                    "--config-name",
-                    self.spec.eval_cfg,
-                    "hydra.output_subdir=null",
-                    "hydra.run.dir=.",
-                    f"seed={self.seed}",
-                    f"policy={ckpt_path}",
-                    f"eval.num_eval={self.eval_num_tasks}",
-                    f"output.dir={eval_out_dir}",
-                    *self.eval_overrides,
-                ]
-                with open(log_path, "w") as lf:
-                    proc = subprocess.Popen(
-                        e_cmd, cwd=self.repo_dir / "h_jepa", env=e_env, stdout=lf, stderr=subprocess.STDOUT
-                    )
-                    while proc.poll() is None:
-                        time.sleep(10)
-                        done_chunks = len(list((eval_out_dir / "chunks").glob("tasks_*.json")))
-                        print(f"Eval progress: {done_chunks}/{self.eval_num_tasks} chunk(s) completed...")
-                if self.run_dir.exists() and log_path.resolve() != (self.run_dir / log_path.name).resolve():
-                    shutil.copy2(log_path, self.run_dir / log_path.name)
-                if proc.returncode != 0:
-                    print(f"=== Eval failed (rc={proc.returncode}) ===")
-                    print("\n".join(log_path.read_text().splitlines()[-40:]))
-                    raise RuntimeError("Eval failed!")
-            else:
-                procs = []
-                for shard_idx in range(num_shards):
-                    s_env = os.environ.copy()
-                    s_env["HJEPA_HOME"] = str(self.data_dir)
-                    s_env["CUDA_VISIBLE_DEVICES"] = str(shard_idx)
-                    s_cmd = [
-                        str(self.venv_py),
-                        "eval.py",
-                        "--config-name",
-                        self.spec.eval_cfg,
-                        "hydra.output_subdir=null",
-                        "hydra.run.dir=.",
-                        f"seed={self.seed}",
-                        f"policy={ckpt_path}",
-                        f"eval.num_eval={self.eval_num_tasks}",
-                        f"+eval.num_shards={num_shards}",
-                        f"+eval.shard_idx={shard_idx}",
-                        f"output.dir={eval_out_dir}",
-                        *self.eval_overrides,
-                    ]
-                    log_path = self.log_dir / f"eval_shard{shard_idx}.log"
-                    lf = open(log_path, "w")
-                    procs.append(
-                        (
-                            shard_idx,
-                            log_path,
-                            lf,
-                            subprocess.Popen(
-                                s_cmd,
-                                cwd=self.repo_dir / "h_jepa",
-                                env=s_env,
-                                stdout=lf,
-                                stderr=subprocess.STDOUT,
-                            ),
-                        )
-                    )
-
-                while any(p.poll() is None for _, _, _, p in procs):
-                    time.sleep(10)
-                    done_chunks = len(list((eval_out_dir / "chunks").glob("tasks_*.json")))
-                    print(f"Eval progress: {done_chunks}/{self.eval_num_tasks} chunk(s) completed...")
-
-                for shard_idx, log_path, lf, p in procs:
-                    lf.close()
-                    if self.run_dir.exists() and log_path.resolve() != (self.run_dir / log_path.name).resolve():
-                        shutil.copy2(log_path, self.run_dir / log_path.name)
-                    if p.returncode != 0:
-                        print(f"=== Shard {shard_idx} failed (rc={p.returncode}) ===")
-                        print("\n".join(log_path.read_text().splitlines()[-40:]))
-                        raise RuntimeError(f"Eval shard {shard_idx} failed!")
-
-                if not (eval_out_dir / "metrics.yaml").exists():
-                    agg_env = os.environ.copy()
-                    agg_env["HJEPA_HOME"] = str(self.data_dir)
-                    agg_env["CUDA_VISIBLE_DEVICES"] = "0"
-                    _run(
-                        [
-                            str(self.venv_py),
-                            "eval.py",
-                            "--config-name",
-                            self.spec.eval_cfg,
-                            "hydra.output_subdir=null",
-                            "hydra.run.dir=.",
-                            f"seed={self.seed}",
-                            f"policy={ckpt_path}",
-                            f"eval.num_eval={self.eval_num_tasks}",
-                            f"output.dir={eval_out_dir}",
-                            *self.eval_overrides,
-                        ],
-                        cwd=self.repo_dir / "h_jepa",
-                        env=agg_env,
-                    )
-
-            if (eval_out_dir / "metrics.yaml").exists():
-                print(f"\n=== {self.env.upper()} Planning Metrics ===")
-                print((eval_out_dir / "metrics.yaml").read_text())
-
+    def run_xray(
+        self,
+        *,
+        ckpt_path: Path | None = None,
+        eval_out_dir: Path | None = None,
+    ) -> Path | None:
+        """Run Offline 3-in-1 Latent X-Ray (`probe_latents.py`) on the final completed checkpoint."""
+        with self.cell_timer("Offline Latent X-Ray"):
+            if self.is_training_paused():
+                st = self._read_train_status(self.run_dir) or {}
+                print(
+                    f"⏸️  Skipping final Latent X-Ray: training paused cleanly at "
+                    f"epoch {st.get('epoch')}/{st.get('max_epochs')} (step {st.get('global_step')}) "
+                    f"[see {self.run_dir / 'train_status.json'}]."
+                )
+                return None
+            ckpt = ckpt_path if ckpt_path is not None else self.locate_final_ckpt()
+            eval_tag = self._eval_tag()
+            if eval_out_dir is None:
+                candidate = self.run_dir / f"planning_eval_{eval_tag}n{self.eval_num_tasks}"
+                eval_out_dir = candidate if candidate.is_dir() else None
             xray_out = self.run_dir / f"probe_xray_{eval_tag}n{self.eval_num_tasks}.json"
-            probe_cmd = [
-                str(self.venv_py),
-                str(self.repo_dir / "scripts/probe_latents.py"),
-                "--ckpt",
-                str(ckpt_path),
-                "--h5",
-                str(self.data_dir / self.val_h5_name),
-                "--device",
-                "auto",
-                "--max-episodes",
-                str(self.probe_max_episodes),
-                "--out",
-                str(xray_out),
-            ]
-            pc_json = eval_out_dir / "planning_compute.json"
-            if pc_json.exists():
-                probe_cmd.extend(["--planning-compute", str(pc_json)])
-            _run(probe_cmd, cwd=self.repo_dir)
+            self._run_probe_latents_for_ckpt(
+                ckpt_path=ckpt,
+                xray_out=xray_out,
+                max_episodes=self.probe_max_episodes,
+                eval_out_dir=eval_out_dir,
+            )
+            return xray_out
 
-            xray = json.loads(xray_out.read_text())
-            print("\n=== Latent X-Ray Summary ===")
-            print("Open-loop rollout mean NMSE:", xray["open_loop_rollout"]["mean_nmse"])
-            print("GD Landscape Audit:", json.dumps(xray["gd_landscape_audit"], indent=2))
-            print("NadiJEPA Boundaries:", json.dumps(xray["nadijepa_boundaries"], indent=2))
-            return ckpt_path, eval_out_dir, xray_out
+    def eval_and_xray(self) -> tuple[Path | None, Path | None, Path | None]:
+        """Backward-compatible wrapper calling `run_eval()` followed by `run_xray()`."""
+        ckpt_path, eval_out_dir = self.run_eval()
+        if ckpt_path is None:
+            return None, None, None
+        xray_out = self.run_xray(ckpt_path=ckpt_path, eval_out_dir=eval_out_dir)
+        return ckpt_path, eval_out_dir, xray_out
 
     def summarize_train_session(
         self,
@@ -1426,6 +1884,7 @@ class ExperimentRunner:
                             rel.startswith("lightning_resume/")
                             or rel.endswith("/checkpoints/last.ckpt")
                             or p.name == "last.ckpt"
+                            or (rel.startswith("session_diagnostics/") and p.suffix == ".ckpt")
                         ):
                             continue
                         zf.write(p, arcname=rel)

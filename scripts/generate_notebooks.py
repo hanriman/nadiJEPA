@@ -96,11 +96,13 @@ def _colab_config_source(spec: ArmSpec) -> str:
                 "CLIP_START_STRIDE = 1          # 1 (exact original H-JEPA T1=7 paper setting)",
                 "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (keep 128 for SIGReg parity)",
                 "",
-                "# Multi-Session Resume Controls (strict same-GPU lock, validated BEFORE downloading data)",
+                "# Multi-Session Resume & Post-Session Diagnostics (validated BEFORE pre-flight tests & data download)",
                 'RESUME_MODE = "fresh"          # "fresh" (Session 1; fails if ckpt exists) | "require" (Session 2+; fails if missing/wrong GPU)',
                 "RESUME_EVERY_N_MINUTES = 15    # Background Drive safety checkpoint interval in minutes",
                 "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (e.g. 2 for ~6.4h L4 chunks; keeps MAX_EPOCHS LR curve)",
                 "MAX_SESSION_MINUTES = None     # Optional wall-clock pause cap in minutes (e.g. 360)",
+                "SESSION_XRAY_EPISODES = 16     # Tier A fast Latent X-Ray on paused session checkpoints (0 = off)",
+                "SESSION_EVAL_TASKS = 2         # Tier B mini planning eval on paused session checkpoints (0 = off)",
             ]
         )
     elif spec.arm_kind == "trainable":
@@ -115,11 +117,13 @@ def _colab_config_source(spec: ArmSpec) -> str:
                 "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (keep 128 for SIGReg parity)",
                 "SKIP_TRAINING = False          # True to skip training and evaluate an existing checkpoint on Drive",
                 "",
-                "# Multi-Session Resume Controls (strict same-GPU lock, validated BEFORE downloading data)",
+                "# Multi-Session Resume & Post-Session Diagnostics (validated BEFORE pre-flight tests & data download)",
                 'RESUME_MODE = "fresh"          # "fresh" (Session 1; fails if ckpt exists) | "require" (Session 2+; fails if missing/wrong GPU)',
                 "RESUME_EVERY_N_MINUTES = 15    # Background Drive safety checkpoint interval in minutes",
                 "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (e.g. 2 for ~6.4h L4 chunks; keeps MAX_EPOCHS LR curve)",
                 "MAX_SESSION_MINUTES = None     # Optional wall-clock pause cap in minutes (e.g. 360)",
+                "SESSION_XRAY_EPISODES = 16     # Tier A fast Latent X-Ray on paused session checkpoints (0 = off)",
+                "SESSION_EVAL_TASKS = 2         # Tier B mini planning eval on paused session checkpoints (0 = off)",
             ]
         )
 
@@ -195,6 +199,8 @@ def _colab_setup_source(spec: ArmSpec) -> str:
                 "    resume_every_n_minutes=RESUME_EVERY_N_MINUTES,",
                 "    max_session_epochs=MAX_SESSION_EPOCHS,",
                 "    max_session_minutes=MAX_SESSION_MINUTES,",
+                "    session_xray_episodes=SESSION_XRAY_EPISODES,",
+                "    session_eval_tasks=SESSION_EVAL_TASKS,",
             ]
         )
     elif spec.arm_kind == "trainable":
@@ -210,6 +216,8 @@ def _colab_setup_source(spec: ArmSpec) -> str:
                 "    resume_every_n_minutes=RESUME_EVERY_N_MINUTES,",
                 "    max_session_epochs=MAX_SESSION_EPOCHS,",
                 "    max_session_minutes=MAX_SESSION_MINUTES,",
+                "    session_xray_episodes=SESSION_XRAY_EPISODES,",
+                "    session_eval_tasks=SESSION_EVAL_TASKS,",
             ]
         )
     runner_kwargs.append("    eval_num_tasks=EVAL_NUM_TASKS,")
@@ -244,7 +252,7 @@ def _colab_setup_source(spec: ArmSpec) -> str:
         ]
     )
     kwargs_block = "\n".join(runner_kwargs)
-    return f'''# === Cell 3: Clone Repo, Setup `uv`, Initialize Runner & Pre-Flight Tests ===
+    return f'''# === Cell 3: Clone Repo, Setup `uv` & Initialize Runner ===
 import subprocess
 import sys
 
@@ -267,8 +275,7 @@ from scripts.notebook_runner import ExperimentRunner
 runner = ExperimentRunner(
 {kwargs_block}
 )
-runner.setup_env()
-runner.run_preflight_tests()'''
+runner.setup_env()'''
 
 
 def build_colab_notebook(spec: ArmSpec) -> nbf.NotebookNode:
@@ -287,10 +294,13 @@ def build_colab_notebook(spec: ArmSpec) -> nbf.NotebookNode:
         flow_steps = (
             "1. **Cell 1:** Session start timestamp, GPU check, and Google Drive mount.\n"
             "2. **Cell 2 *(Edit Here)*:** Seed, dataset mode, and eval settings.\n"
-            "3. **Cell 3:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.\n"
-            "4. **Cell 4:** Download Push-T validation & eval trajectories (skips training HDF5).\n"
-            "5. **Cell 5:** Every-step Push-T planning eval + Offline Latent X-Ray (`probe_latents.py`).\n"
-            "6. **Cell 6:** Package lean artifact `.zip` to Google Drive and print timing summary."
+            "3. **Cell 3:** Clone/update repo & `uv` Python 3.11 environment setup.\n"
+            "4. **Cell 4:** Fail-loud checkpoint validation (`runner.validate_resume_state()`).\n"
+            "5. **Cell 5:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).\n"
+            "6. **Cell 6:** Download Push-T validation & eval trajectories (skips training HDF5).\n"
+            "7. **Cell 7:** Every-step Push-T Planning Eval (`runner.run_eval()`).\n"
+            "8. **Cell 8:** Offline Latent X-Ray (`runner.run_xray()`).\n"
+            "9. **Cell 9:** Package lean artifact `.zip` to Google Drive and print timing summary."
         )
     elif spec.arm_kind == "official_1a":
         quick_tip = (
@@ -302,28 +312,35 @@ def build_colab_notebook(spec: ArmSpec) -> nbf.NotebookNode:
         flow_steps = (
             "1. **Cell 1:** Session start timestamp, GPU check, and Google Drive mount.\n"
             "2. **Cell 2 *(Edit Here)*:** Seed, dataset mode, official vs. scratch toggle, and eval settings.\n"
-            "3. **Cell 3:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.\n"
-            "4. **Cell 4:** Download official pretrained checkpoint (or training HDF5 if `TRAIN_FROM_SCRATCH=True`) + eval tasks.\n"
-            "5. **Cell 5:** Train (auto-skipped when `TRAIN_FROM_SCRATCH=False`).\n"
-            "6. **Cell 6:** Push-T planning eval + Offline Latent X-Ray (`probe_latents.py`).\n"
-            "7. **Cell 7:** Package lean artifact `.zip` to Google Drive and print timing summary."
+            "3. **Cell 3:** Clone/update repo & `uv` Python 3.11 environment setup.\n"
+            "4. **Cell 4:** Fail-loud resume & hardware lock validation (`runner.validate_resume_state()`).\n"
+            "5. **Cell 5:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).\n"
+            "6. **Cell 6:** Download official pretrained checkpoint (or training HDF5 if `TRAIN_FROM_SCRATCH=True`) + eval tasks.\n"
+            "7. **Cell 7:** Train (auto-skipped when `TRAIN_FROM_SCRATCH=False`).\n"
+            "8. **Cell 8:** Post-session diagnostics — Tier B 2-task eval + Tier A Latent X-Ray on paused runs.\n"
+            "9. **Cell 9:** Push-T Planning Eval (`runner.run_eval()`).\n"
+            "10. **Cell 10:** Offline Latent X-Ray (`runner.run_xray()`).\n"
+            "11. **Cell 11:** Package lean artifact `.zip` to Google Drive and print timing summary."
         )
     else:
         quick_tip = (
             "**Multi-Session Resume (No GPU Mixing):** Keep `MAX_EPOCHS` fixed across all sessions (for exact cosine LR) "
             "and optionally set `MAX_SESSION_EPOCHS = 2` (~6.4h/session on L4). Use `RESUME_MODE = \"fresh\"` on Session 1, "
-            "then switch to `RESUME_MODE = \"require\"` on Session 2+ (validates Drive checkpoint & exact same GPU **before** "
-            "downloading data). For a ~2-minute smoke test, use `DATASET_MODE = \"pusht5k\"`, `MAX_EPOCHS = 1`, "
-            "`TRAIN_STEPS_PER_EPOCH = 100`, `VAL_STEPS_PER_EPOCH = 10`, `EVAL_NUM_TASKS = 2`, `PROBE_MAX_EPISODES = 8`."
+            "then switch to `RESUME_MODE = \"require\"` on Session 2+ (validated in **Cell 4** before pytest & data download). "
+            "Each paused session runs Tier A (16-ep X-Ray) + Tier B (2-task eval) health checks automatically."
         )
         flow_steps = (
             "1. **Cell 1:** Session start timestamp, GPU check, and Google Drive mount.\n"
-            "2. **Cell 2 *(Edit Here)*:** Seed, dataset mode, epochs/resume settings, and eval settings.\n"
-            "3. **Cell 3:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.\n"
-            "4. **Cell 4:** Fail-loud resume/GPU check → download public Push-T dataset & 50-task eval suite to local SSD.\n"
-            "5. **Cell 5:** Train model (15-min atomic resume checkpoints & epoch checkpoints saved directly to Google Drive).\n"
-            "6. **Cell 6:** Push-T planning eval + Offline Latent X-Ray (`probe_latents.py`, skipped cleanly if session paused).\n"
-            "7. **Cell 7:** Package lean artifact `.zip` to Google Drive and print timing summary."
+            "2. **Cell 2 *(Edit Here)*:** Seed, dataset mode, epochs/resume/diagnostic settings, and eval settings.\n"
+            "3. **Cell 3:** Clone/update repo & `uv` Python 3.11 environment setup.\n"
+            "4. **Cell 4:** Fail-loud resume & same-GPU fingerprint validation (`runner.validate_resume_state()`).\n"
+            "5. **Cell 5:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).\n"
+            "6. **Cell 6:** Download public Push-T dataset & 50-task eval suite to local SSD (`runner.download_data()`).\n"
+            "7. **Cell 7:** Train model with live scalar polling, epoch summary table, and 15-min Drive checkpoints.\n"
+            "8. **Cell 8:** Post-session diagnostics — Tier B 2-task mini eval + Tier A 16-ep Latent X-Ray + health flags (paused runs).\n"
+            "9. **Cell 9:** Final Push-T Planning Eval (`runner.run_eval()`, skipped cleanly if paused).\n"
+            "10. **Cell 10:** Final Offline Latent X-Ray (`runner.run_xray()`, skipped cleanly if paused).\n"
+            "11. **Cell 11:** Package lean artifact `.zip` (incl. `session_diagnostics/`) and print timing summary."
         )
 
     prefix = f"colab_pusht_{spec.arm}"
@@ -344,24 +361,47 @@ def build_colab_notebook(spec: ArmSpec) -> nbf.NotebookNode:
         _colab_startup_cell(f"{prefix}_c1"),
         _code_cell(f"{prefix}_c2", _colab_config_source(spec)),
         _code_cell(f"{prefix}_c3", _colab_setup_source(spec)),
-        _code_cell(f"{prefix}_c4", "# === Cell 4: Download Public Push-T Dataset & Eval Trajectories ===\nrunner.download_data()"),
+        _code_cell(
+            f"{prefix}_c4_validate",
+            "# === Cell 4: Validate Resume State & Hardware Lock (Fail Loud Before Pre-Flight & Download) ===\nrunner.validate_resume_state()",
+        ),
+        _code_cell(
+            f"{prefix}_c5_pytest",
+            "# === Cell 5: Pre-Flight pytest Gate ===\nrunner.run_preflight_tests()",
+        ),
+        _code_cell(
+            f"{prefix}_c6_download",
+            "# === Cell 6: Download Public Push-T Dataset & Eval Trajectories ===\nrunner.download_data()",
+        ),
     ]
 
     if spec.arm_kind != "eval_only_arm5":
         cells.append(
             _code_cell(
-                f"{prefix}_c5_train",
-                "# === Cell 5: Train ===\nrunner.train(fraction_train_times=FRACTION_TRAIN_TIMES)",
+                f"{prefix}_c7_train",
+                "# === Cell 7: Train ===\nrunner.train(fraction_train_times=FRACTION_TRAIN_TIMES)",
             )
         )
-        eval_num, zip_num = 6, 7
+        cells.append(
+            _code_cell(
+                f"{prefix}_c8_diag",
+                "# === Cell 8: Post-Session Diagnostics (Tier B Mini Eval + Tier A Latent X-Ray) ===\nSESSION_DIAG = runner.run_session_diagnostics()",
+            )
+        )
+        eval_num, xray_num, zip_num = 9, 10, 11
     else:
-        eval_num, zip_num = 5, 6
+        eval_num, xray_num, zip_num = 7, 8, 9
 
     cells.append(
         _code_cell(
             f"{prefix}_c{eval_num}_eval",
-            f"# === Cell {eval_num}: Push-T Planning Eval & Offline Latent X-Ray ===\nCKPT_PATH, EVAL_OUT_DIR, XRAY_OUT = runner.eval_and_xray()",
+            f"# === Cell {eval_num}: Push-T Planning Eval ===\nCKPT_PATH, EVAL_OUT_DIR = runner.run_eval()",
+        )
+    )
+    cells.append(
+        _code_cell(
+            f"{prefix}_c{xray_num}_xray",
+            f"# === Cell {xray_num}: Offline Latent X-Ray ===\nXRAY_OUT = runner.run_xray(ckpt_path=CKPT_PATH, eval_out_dir=EVAL_OUT_DIR)",
         )
     )
     cells.append(
@@ -409,12 +449,16 @@ def _kaggle_train_config_source(spec: ArmSpec) -> str:
         f"CLIP_START_STRIDE = {default_stride}          # {stride_comment}",
         "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (64/GPU x 2 T4s = 128)",
         "",
-        "# Multi-Session Kaggle 'Save & Run All (Commit)' Controls (validated BEFORE downloading data)",
+        "# Multi-Session Kaggle 'Save & Run All (Commit)' Controls (validated in Cell 3 BEFORE pytest & download)",
         'RESUME_MODE = "fresh"          # "fresh" (Session 1) | "require" (Session 2+; fails loud if missing/mismatch)',
         'RESUME_FROM_KAGGLE_INPUT = None  # Session 2+: "/kaggle/input/<prev-train-notebook-slug>"',
         "RESUME_EVERY_N_MINUTES = 15    # Periodic full-state resume checkpoint interval in minutes",
         "MAX_SESSION_MINUTES = 660      # 11h clean pause margin before Kaggle's 12h hard timeout",
         "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (keeps MAX_EPOCHS LR curve intact)",
+        "",
+        "# Post-Session Diagnostics (~2-3 min inside Kaggle's 60-min safety margin)",
+        "SESSION_XRAY_EPISODES = 16     # Tier A fast Latent X-Ray (0 = off)",
+        "SESSION_EVAL_TASKS = 2         # Tier B mini planning eval (0 = off)",
         "",
         "RUN_PREFLIGHT_TESTS = True     # Run pytest suite before downloading data",
         "USE_WANDB = False",
@@ -445,13 +489,15 @@ def _kaggle_train_setup_source(spec: ArmSpec) -> str:
             "    resume_every_n_minutes=RESUME_EVERY_N_MINUTES,",
             "    max_session_minutes=MAX_SESSION_MINUTES,",
             "    max_session_epochs=MAX_SESSION_EPOCHS,",
+            "    session_xray_episodes=SESSION_XRAY_EPISODES,",
+            "    session_eval_tasks=SESSION_EVAL_TASKS,",
             "    run_preflight_tests=RUN_PREFLIGHT_TESTS,",
             "    resume_from_kaggle_input=RESUME_FROM_KAGGLE_INPUT,",
             "    use_wandb=USE_WANDB,",
         ]
     )
     kwargs_block = "\n".join(runner_kwargs)
-    return f'''# === Cell 2: Clone Repo, Setup `uv`, Initialize Runner & Pre-Flight Tests ===
+    return f'''# === Cell 2: Clone Repo, Setup `uv` & Initialize Runner ===
 import subprocess
 import sys
 
@@ -475,8 +521,7 @@ from scripts.notebook_runner import ExperimentRunner
 runner = ExperimentRunner(
 {kwargs_block}
 )
-runner.setup_env()
-runner.run_preflight_tests()'''
+runner.setup_env()'''
 
 
 def build_kaggle_train_notebook(spec: ArmSpec) -> nbf.NotebookNode:
@@ -496,26 +541,42 @@ def build_kaggle_train_notebook(spec: ArmSpec) -> nbf.NotebookNode:
 
 > **Kaggle Commit Workflow ("Save & Run All"):** Select **Accelerator: GPU T4 x2** and **Internet: On** (zero tokens or secrets required).
 > - **Session 1:** Keep `RESUME_MODE = "fresh"` and `RESUME_FROM_KAGGLE_INPUT = None`, then click **Save & Run All**. If training does not finish within `MAX_SESSION_MINUTES = 660` (11h), it pauses cleanly before Kaggle's 12h timeout and commits `lightning_resume/last.ckpt` + `resume_fingerprint.json`.
-> - **Session 2+:** Attach the previous version's output under **Add Input**, set `RESUME_MODE = "require"` and `RESUME_FROM_KAGGLE_INPUT = "/kaggle/input/<prev-slug>"`, and click **Save & Run All**. Validation runs **before** downloading the dataset and fails loud on any missing checkpoint or hardware mismatch.
-> - **When Complete:** Attach this notebook's output to `notebooks/kaggle/fourroom/eval/{spec.notebook_filename}` to run 2-GPU Planning Eval, Latent X-Ray, and `.zip` packaging.
+> - **Session 2+:** Attach the previous version's output under **Add Input**, set `RESUME_MODE = "require"` and `RESUME_FROM_KAGGLE_INPUT = "/kaggle/input/<prev-slug>"`, and click **Save & Run All**. **Cell 3** validates resume state & hardware lock *before* pytest and dataset download.
+> - **Diagnostics Included:** Cell 7 runs fast Tier B (2-task eval) + Tier A (16-ep Latent X-Ray) + `OK`/`WARNING` health flags right before commit.
+> - **When Complete:** Attach this notebook's output to `notebooks/kaggle/fourroom/eval/{spec.notebook_filename}` to run full 50-task 2-GPU Planning Eval, 40-ep Latent X-Ray, and `.zip` packaging.
 
 ### Notebook Flow
-1. **Cell 1 *(Edit Here)*:** Seed, epochs/stride, `RESUME_MODE` (`"fresh"` vs `"require"`), and `RESUME_FROM_KAGGLE_INPUT`.
-2. **Cell 2:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.
-3. **Cell 3:** Fail-loud resume/fingerprint check → restore Kaggle input → download official FourRoom Distractors dataset (4.06 GB).
-4. **Cell 4:** Train on `T4 x2` DDP (`GLOBAL_BATCH_SIZE=128`, `16-mixed`, 15-min resume saves, 11h clean pause cap).
-5. **Cell 5:** Print commit status (`PAUSED` vs `COMPLETED`) and session timing summary.""",
+1. **Cell 1 *(Edit Here)*:** Seed, epochs/stride, `RESUME_MODE`, `RESUME_FROM_KAGGLE_INPUT`, and diagnostic settings.
+2. **Cell 2:** Clone/update repo & `uv` Python 3.11 environment setup (`runner.setup_env()`).
+3. **Cell 3:** Fail-loud resume/hardware check & explicit Kaggle input restore (`validate_resume_state()` + `restore_kaggle_input()`).
+4. **Cell 4:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).
+5. **Cell 5:** Download official FourRoom Distractors dataset (4.06 GB, `runner.download_data()`).
+6. **Cell 6:** Train on `T4 x2` DDP with live scalar polling, epoch summary table, and 15-min resume saves.
+7. **Cell 7:** Post-session diagnostics — Tier B 2-task eval + Tier A 16-ep X-Ray + health report (`runner.run_session_diagnostics()`).
+8. **Cell 8:** Print commit status (`PAUSED` vs `COMPLETED`) and session timing summary.""",
         ),
         _code_cell(f"{prefix}_c1", _kaggle_train_config_source(spec)),
         _code_cell(f"{prefix}_c2", _kaggle_train_setup_source(spec)),
         _code_cell(
-            f"{prefix}_c3",
-            "# === Cell 3: Validate Resume State, Restore Kaggle Input & Download FourRoom Dataset ===\nrunner.download_data()",
+            f"{prefix}_c3_validate",
+            "# === Cell 3: Validate Resume State & Restore Kaggle Input ===\nrunner.validate_resume_state()\nrunner.restore_kaggle_input()",
         ),
-        _code_cell(f"{prefix}_c4_train", "# === Cell 4: Train on T4 x2 DDP ===\nrunner.train()"),
         _code_cell(
-            f"{prefix}_c5_summary",
-            """# === Cell 5: Training Commit & Resume Summary ===
+            f"{prefix}_c4_pytest",
+            "# === Cell 4: Pre-Flight pytest Gate ===\nrunner.run_preflight_tests()",
+        ),
+        _code_cell(
+            f"{prefix}_c5_download",
+            "# === Cell 5: Download Official FourRoom Distractors Dataset ===\nrunner.download_data()",
+        ),
+        _code_cell(f"{prefix}_c6_train", "# === Cell 6: Train on T4 x2 DDP ===\nrunner.train()"),
+        _code_cell(
+            f"{prefix}_c7_diag",
+            "# === Cell 7: Post-Session Diagnostics (Tier B Mini Eval + Tier A Latent X-Ray) ===\nSESSION_DIAG = runner.run_session_diagnostics()",
+        ),
+        _code_cell(
+            f"{prefix}_c8_summary",
+            """# === Cell 8: Training Commit & Resume Summary ===
 runner.summarize_train_session(
     session_start_time=NOTEBOOK_START_TIME,
     session_start_str=NOTEBOOK_START_STR,
@@ -552,7 +613,7 @@ def _kaggle_eval_config_source(spec: ArmSpec) -> str:
         "",
         "SEED = 42                      # 42 | 43 | 44 (official FourRoom checkpoints exist for 42, 43, 44)",
         "",
-        "# Checkpoint Input (validated BEFORE downloading val HDF5)",
+        "# Checkpoint Input (validated in Cell 3 BEFORE pytest & val HDF5 download)",
         f'RESUME_FROM_KAGGLE_INPUT = None  # {input_comment}',
         "",
         "# Evaluation & Probing",
@@ -592,7 +653,7 @@ def _kaggle_eval_setup_source(spec: ArmSpec) -> str:
         ]
     )
     kwargs_block = "\n".join(runner_kwargs)
-    return f'''# === Cell 2: Clone Repo, Setup `uv`, Initialize Runner & Pre-Flight Tests ===
+    return f'''# === Cell 2: Clone Repo, Setup `uv` & Initialize Runner ===
 import subprocess
 import sys
 
@@ -616,8 +677,7 @@ from scripts.notebook_runner import ExperimentRunner
 runner = ExperimentRunner(
 {kwargs_block}
 )
-runner.setup_env()
-runner.run_preflight_tests()'''
+runner.setup_env()'''
 
 
 def build_kaggle_eval_notebook(spec: ArmSpec) -> nbf.NotebookNode:
@@ -629,8 +689,8 @@ def build_kaggle_eval_notebook(spec: ArmSpec) -> nbf.NotebookNode:
     if spec.arm_kind == "official_1a":
         eval_note = (
             "Leave `RESUME_FROM_KAGGLE_INPUT = None` to automatically download and evaluate the official pretrained "
-            "FourRoom checkpoint from `jepa-world-models/h-jepa` (0 training compute), or point it to your "
-            "`train/` notebook output to evaluate a from-scratch checkpoint."
+            "FourRoom checkpoint from `jepa-world-models/h-jepa` (0 training compute), or point it to a custom "
+            "checkpoint directory."
         )
     elif spec.arm_kind == "eval_only_arm5":
         eval_note = (
@@ -640,7 +700,7 @@ def build_kaggle_eval_notebook(spec: ArmSpec) -> nbf.NotebookNode:
     else:
         eval_note = (
             f"Attach your finished `train/{spec.notebook_filename}` output under **Add Input** and set "
-            "`RESUME_FROM_KAGGLE_INPUT` (validated **before** downloading the validation HDF5). Skips the 4.06 GB training HDF5."
+            "`RESUME_FROM_KAGGLE_INPUT` (verified in **Cell 3** before pytest & val HDF5 download). Skips the 4.06 GB training HDF5."
         )
 
     prefix = f"kaggle_fourroom_eval_{spec.arm}"
@@ -656,24 +716,39 @@ def build_kaggle_eval_notebook(spec: ArmSpec) -> nbf.NotebookNode:
 
 ### Notebook Flow
 1. **Cell 1 *(Edit Here)*:** Seed, `RESUME_FROM_KAGGLE_INPUT`, and eval/X-Ray settings.
-2. **Cell 2:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.
-3. **Cell 3:** Verify trained checkpoint → download FourRoom val HDF5 + 50-task eval suite (skips training HDF5).
-4. **Cell 4:** Sharded 2-GPU FourRoom Planning Eval + Offline Latent X-Ray (`probe_latents.py`).
-5. **Cell 5:** Package lean artifact `.zip` and print timing summary.""",
+2. **Cell 2:** Clone/update repo & `uv` Python 3.11 environment setup (`runner.setup_env()`).
+3. **Cell 3:** Verify trained checkpoint & restore Kaggle input (`validate_resume_state()` + `restore_kaggle_input()`).
+4. **Cell 4:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).
+5. **Cell 5:** Download FourRoom val HDF5 + 50-task eval suite (skips training HDF5, `runner.download_data()`).
+6. **Cell 6:** Sharded 2-GPU FourRoom Planning Eval (`runner.run_eval()`).
+7. **Cell 7:** Offline Latent X-Ray (`runner.run_xray()`).
+8. **Cell 8:** Package lean artifact `.zip` and print timing summary.""",
         ),
         _code_cell(f"{prefix}_c1", _kaggle_eval_config_source(spec)),
         _code_cell(f"{prefix}_c2", _kaggle_eval_setup_source(spec)),
         _code_cell(
-            f"{prefix}_c3",
-            "# === Cell 3: Verify Checkpoint & Download FourRoom Val HDF5 + Eval Suite ===\nrunner.download_data()",
+            f"{prefix}_c3_validate",
+            "# === Cell 3: Verify Checkpoint & Restore Kaggle Input ===\nrunner.validate_resume_state()\nrunner.restore_kaggle_input()",
         ),
         _code_cell(
-            f"{prefix}_c4_eval",
-            "# === Cell 4: Sharded 2-GPU FourRoom Eval & Offline Latent X-Ray ===\nCKPT_PATH, EVAL_OUT_DIR, XRAY_OUT = runner.eval_and_xray()",
+            f"{prefix}_c4_pytest",
+            "# === Cell 4: Pre-Flight pytest Gate ===\nrunner.run_preflight_tests()",
         ),
         _code_cell(
-            f"{prefix}_c5_zip",
-            """# === Cell 5: Package Lean Artifact `.zip` & Timing Summary ===
+            f"{prefix}_c5_download",
+            "# === Cell 5: Download FourRoom Val HDF5 & Eval Suite ===\nrunner.download_data()",
+        ),
+        _code_cell(
+            f"{prefix}_c6_eval",
+            "# === Cell 6: Sharded 2-GPU FourRoom Planning Eval ===\nCKPT_PATH, EVAL_OUT_DIR = runner.run_eval()",
+        ),
+        _code_cell(
+            f"{prefix}_c7_xray",
+            "# === Cell 7: Offline Latent X-Ray ===\nXRAY_OUT = runner.run_xray(ckpt_path=CKPT_PATH, eval_out_dir=EVAL_OUT_DIR)",
+        ),
+        _code_cell(
+            f"{prefix}_c8_zip",
+            """# === Cell 8: Package Lean Artifact `.zip` & Timing Summary ===
 ZIP_PATH = runner.package_and_summarize(
     session_start_time=NOTEBOOK_START_TIME,
     session_start_str=NOTEBOOK_START_STR,

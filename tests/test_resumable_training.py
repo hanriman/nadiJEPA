@@ -23,7 +23,13 @@ if str(ROOT / "h_jepa") not in sys.path:
     sys.path.insert(0, str(ROOT / "h_jepa"))
 
 from main_hjepa import GradClipModule, ResumableManager  # noqa: E402
-from scripts.notebook_runner import ExperimentRunner  # noqa: E402
+from scripts.notebook_runner import (  # noqa: E402
+    ExperimentRunner,
+    evaluate_diagnostic_health,
+    format_epoch_summary_table,
+    format_live_metrics_snippet,
+    parse_training_metrics_csv,
+)
 from utils import (  # noqa: E402
     GracefulSessionStop,
     ModelObjectCallBack,
@@ -242,8 +248,10 @@ def test_runner_rejects_auto_and_validates_fresh_vs_require_before_download(tmp_
     res_ok = r_req.validate_resume_state(hardware_info=hw_l4)
     assert res_ok["action"] == "resume"
 
-    # Paused Colab run skips eval_and_xray and package_and_summarize cleanly without crashing
+    # Paused Colab run skips run_eval, run_xray, and package_and_summarize cleanly without crashing
     assert r_req.is_training_paused() is True
+    assert r_req.run_eval() == (None, None)
+    assert r_req.run_xray() is None
     assert r_req.eval_and_xray() == (None, None, None)
     assert r_req.package_and_summarize(session_start_time=time.time(), session_start_str="2026-12-08 00:00:00") is None
 
@@ -253,6 +261,11 @@ def test_runner_rejects_auto_and_validates_fresh_vs_require_before_download(tmp_
     res_done = r_req.validate_resume_state(hardware_info=hw_l4)
     assert res_done["action"] == "completed"
     assert r_req.is_training_paused() is False
+
+    # Real subprocess probe (_probe_runtime_hardware) must execute cleanly with zero SyntaxError
+    probed = r_req._probe_runtime_hardware()
+    assert set(probed.keys()) == {"gpu_name", "gpu_count", "precision", "mamba_backend"}
+    assert probed["mamba_backend"] in ("pytorch", "cuda")
 
 
 def test_kaggle_train_and_eval_split_restore_and_pre_download_checks(tmp_path: Path):
@@ -299,7 +312,9 @@ def test_kaggle_train_and_eval_split_restore_and_pre_download_checks(tmp_path: P
     with pytest.raises(RuntimeError, match="requires RESUME_FROM_KAGGLE_INPUT"):
         r_missing.validate_resume_state(hardware_info=hw_kag)
 
-    # 3) Require with dataset root auto-resolves nested ckpts/fourroom/.../seed42 & copies lightning_resume/last.ckpt
+    # 3) Require with dataset root auto-resolves nested ckpts/fourroom/.../seed42 & copies lightning_resume/last.ckpt + session_diagnostics
+    (seed_dir / "session_diagnostics").mkdir(parents=True, exist_ok=True)
+    (seed_dir / "session_diagnostics" / "probe_xray_epoch_4.json").write_text('{"ok": true}')
     r_train_s2 = ExperimentRunner(
         platform="kaggle",
         mode="train",
@@ -313,11 +328,14 @@ def test_kaggle_train_and_eval_split_restore_and_pre_download_checks(tmp_path: P
     )
     chk = r_train_s2.validate_resume_state(hardware_info=hw_kag)
     assert chk["action"] == "resume"
-    r_train_s2._copy_kaggle_input_artifacts()
+    copied = r_train_s2.restore_kaggle_input()
+    assert "lightning_resume/last.ckpt" in copied
+    assert "session_diagnostics/probe_xray_epoch_4.json" in copied
     assert (r_train_s2.run_dir / "lightning_resume" / "last.ckpt").read_bytes() == b"kag-last-ckpt"
     assert (r_train_s2.run_dir / RESUME_FINGERPRINT_FILENAME).is_file()
     assert (r_train_s2.run_dir / "normalizer.pt").is_file()
     assert (r_train_s2.run_dir / TRAIN_STATUS_FILENAME).is_file()
+    assert (r_train_s2.run_dir / "session_diagnostics" / "probe_xray_epoch_4.json").is_file()
     cmd, _ = r_train_s2.build_train_command(n_gpus=2)
     assert "resume_mode=require" in cmd
     assert "max_session_minutes=660.0" in cmd
@@ -586,3 +604,155 @@ def test_router_calibration_callback_skips_recalibration_on_resume():
     cb_late.on_train_start(SimpleNamespace(global_step=5), dummy_mod)
     cb_late.on_train_batch_end(SimpleNamespace(global_step=6), dummy_mod, None, None, 5)
     assert calls == ["init", "recal"]
+
+
+def test_live_csv_parsing_health_flags_and_session_diagnostics_routing(tmp_path: Path, monkeypatch):
+    # 1) CSVLogger parsing, live scalar snippet, and epoch summary table
+    run_dir = tmp_path / "run"
+    csv_path = run_dir / "lightning_logs" / "version_0" / "metrics.csv"
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    csv_path.write_text(
+        "epoch,step,fit/loss,fit/pred_loss_level1,fit/pred_loss_level2,fit/erank_min,"
+        "fit/dim_std_loss_level1,fit/boundary_rate_level2,fit/mean_chunk_len_level2,fit/router_tau_level2,"
+        "validate/loss,validate/teacher_forcing_loss_level1,validate/teacher_forcing_loss_level2\n"
+        "0,50,0.45,0.20,0.12,35.4,1.02,0.26,3.8,0.44,,,\n"
+        "0,100,,,,,,, , ,0.31,0.15,0.09\n"
+        "1,200,0.30,0.13,0.08,41.2,0.98,0.25,4.0,0.43,0.24,0.11,0.07\n",
+        encoding="utf-8",
+    )
+    latest, ep_rows = parse_training_metrics_csv(run_dir)
+    assert len(ep_rows) == 2
+    assert latest["fit/erank_min"] == pytest.approx(41.2)
+    snippet = format_live_metrics_snippet(latest)
+    for tok in ("loss=0.300", "pred1=0.130", "erank=41.2", "F2=0.25", "clen=4.0", "tau2=0.43"):
+        assert tok in snippet
+    table = format_epoch_summary_table(ep_rows)
+    assert "Training Epoch Diagnostics" in table and "F_l2" in table and "0.2400" in table
+
+    # 2) Health flag evaluation (healthy vs collapsed/red-flag)
+    healthy_xray = {
+        "ridge_probes": {"level1": {"post_proj": {"agent_xy": {"r2": 0.82}, "block_xy": {"r2": 0.74}}}},
+        "open_loop_rollout": {"mean_nmse": 0.42},
+        "goal_monotonicity": {"level1": {"spearman_rho": 0.78}},
+        "gd_landscape_audit": {"init_grad_norm_mean": 0.15, "gd_final_mean": 0.08, "cost_gt_mean": 0.09, "gt_planned_cosine_mean": 0.6},
+        "nadijepa_boundaries": {"enabled": True, "levels": {"level2": {"mean_boundary_rate": 0.25, "mean_chunk_dt": 4.0, "tau": 0.44}}},
+    }
+    ok_checks = evaluate_diagnostic_health(healthy_xray, {"success_rate": 0.5}, latest, epoch=2)
+    assert ok_checks and all(lvl == "OK" for lvl, _, _ in ok_checks)
+
+    bad_xray = {
+        "ridge_probes": {"level1": {"post_proj": {"agent_xy": {"r2": 0.05}}}},
+        "open_loop_rollout": {"mean_nmse": 4.1},
+        "goal_monotonicity": {"level1": {"spearman_rho": -0.1}},
+        "gd_landscape_audit": {"init_grad_norm_mean": 0.0, "gd_final_mean": 1.0, "cost_gt_mean": 0.5, "gt_planned_cosine_mean": 0.0},
+        "nadijepa_boundaries": {"enabled": True, "levels": {"level2": {"mean_boundary_rate": 0.01, "mean_chunk_dt": 32.0, "tau": 0.75}}},
+    }
+    bad_csv = {"fit/erank_min": 2.1, "fit/dim_std_loss_level1": 0.02}
+    bad_checks = evaluate_diagnostic_health(bad_xray, None, bad_csv, epoch=2)
+    assert {name for lvl, name, _ in bad_checks if lvl == "WARNING"} == {
+        "erank_min",
+        "dim_std",
+        "router_level2",
+        "state_probe_r2",
+        "open_loop_nmse",
+        "goal_monotonicity",
+        "gd_landscape",
+    }
+
+    # 3) _locate_latest_epoch_ckpt numeric sort (epoch_10 > epoch_2) + run_session_diagnostics routing
+    r_colab = ExperimentRunner(
+        platform="colab",
+        env="pusht",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        max_epochs=10,
+        session_xray_episodes=16,
+        session_eval_tasks=2,
+        work_root=tmp_path / "cw",
+        project_out_dir=tmp_path / "cd",
+    )
+    r_colab.run_dir.mkdir(parents=True, exist_ok=True)
+    # No epoch checkpoint yet -> skips cleanly
+    assert r_colab.run_session_diagnostics() is None
+
+    (r_colab.run_dir / f"{r_colab.model_name}_epoch_2_object.ckpt").write_bytes(b"e2")
+    (r_colab.run_dir / f"{r_colab.model_name}_epoch_10_object.ckpt").write_bytes(b"e10")
+    ep_num, ep_path = r_colab._locate_latest_epoch_ckpt()
+    assert ep_num == 10 and ep_path.name.endswith("_epoch_10_object.ckpt")
+
+    # Mock Tier B and Tier A execution on paused Colab session
+    write_train_status(r_colab.run_dir, status="paused", epoch=2, global_step=8000, max_epochs=10, reason="max_session_epochs", boundary="epoch_end")
+    calls_made: list[tuple[str, str]] = []
+
+    def fake_eval(*, ckpt_path, eval_out_dir, num_tasks, log_prefix="eval"):
+        calls_made.append(("eval", f"{ckpt_path.name}:{num_tasks}"))
+        eval_out_dir.mkdir(parents=True, exist_ok=True)
+        (eval_out_dir / "metrics.yaml").write_text("success_rate: 0.5\n")
+        return eval_out_dir
+
+    def fake_xray(*, ckpt_path, xray_out, max_episodes, eval_out_dir=None):
+        calls_made.append(("xray", f"{ckpt_path.name}:{max_episodes}"))
+        xray_out.parent.mkdir(parents=True, exist_ok=True)
+        xray_out.write_text(json.dumps(healthy_xray))
+        return healthy_xray
+
+    monkeypatch.setattr(r_colab, "_run_planning_eval_for_ckpt", fake_eval)
+    monkeypatch.setattr(r_colab, "_run_probe_latents_for_ckpt", fake_xray)
+
+    res1 = r_colab.run_session_diagnostics()
+    assert res1 is not None and res1["tag"] == "epoch_10"
+    assert calls_made == [
+        ("eval", f"{r_colab.model_name}_epoch_10_object.ckpt:2"),
+        ("xray", f"{r_colab.model_name}_epoch_10_object.ckpt:16"),
+    ]
+    # Re-running on same epoch reuses cache (0 duplicate calls!)
+    res2 = r_colab.run_session_diagnostics()
+    assert res2 is not None and len(calls_made) == 2
+
+    # Completed Colab run skips interim diagnostics (full run_eval + run_xray run next)
+    (r_colab.run_dir / f"{r_colab.model_name}_object.ckpt").write_bytes(b"final")
+    write_train_status(r_colab.run_dir, status="completed", epoch=10, global_step=40000, max_epochs=10, boundary="completed")
+    assert r_colab.run_session_diagnostics() is None
+
+    # Completed Kaggle train/ run DOES diagnose final *_object.ckpt
+    r_kag_train = ExperimentRunner(
+        platform="kaggle",
+        mode="train",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        max_epochs=7,
+        session_xray_episodes=16,
+        session_eval_tasks=2,
+        work_root=tmp_path / "kw",
+    )
+    r_kag_train.run_dir.mkdir(parents=True, exist_ok=True)
+    (r_kag_train.run_dir / f"{r_kag_train.model_name}_object.ckpt").write_bytes(b"kag-final")
+    write_train_status(r_kag_train.run_dir, status="completed", epoch=7, global_step=10000, max_epochs=7, boundary="completed")
+    kag_calls: list[str] = []
+    monkeypatch.setattr(
+        r_kag_train,
+        "_run_planning_eval_for_ckpt",
+        lambda *, ckpt_path, eval_out_dir, num_tasks, log_prefix="eval": (
+            kag_calls.append(f"eval:{ckpt_path.name}:{num_tasks}"),
+            eval_out_dir.mkdir(parents=True, exist_ok=True),
+            (eval_out_dir / "metrics.yaml").write_text("success_rate: 1.0\n"),
+            eval_out_dir,
+        )[-1],
+    )
+    monkeypatch.setattr(
+        r_kag_train,
+        "_run_probe_latents_for_ckpt",
+        lambda *, ckpt_path, xray_out, max_episodes, eval_out_dir=None: (
+            kag_calls.append(f"xray:{ckpt_path.name}:{max_episodes}"),
+            xray_out.parent.mkdir(parents=True, exist_ok=True),
+            xray_out.write_text(json.dumps(healthy_xray)),
+            healthy_xray,
+        )[-1],
+    )
+    res_kag = r_kag_train.run_session_diagnostics()
+    assert res_kag is not None and res_kag["tag"] == "final"
+    assert kag_calls == [
+        f"eval:{r_kag_train.model_name}_object.ckpt:2",
+        f"xray:{r_kag_train.model_name}_object.ckpt:16",
+    ]
