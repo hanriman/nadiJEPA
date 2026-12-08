@@ -108,141 +108,236 @@ def test_probe_latents_end_to_end_nadijepa(tmp_path: Path):
 
 
 def test_kaggle_notebook_schema_syntax_and_guardrails():
+    from scripts.generate_notebooks import generate_all_notebooks
+    from scripts.notebook_runner import ARM_ORDER, ARM_SPECS
+
     assert not (ROOT / "notebooks" / "kaggle_pusht5k_nadijepa.ipynb").exists()
     assert not (ROOT / "notebooks" / "kaggle" / "kaggle_pusht5k_nadijepa.ipynb").exists()
-    nb_path = ROOT / "notebooks" / "kaggle" / "kaggle_fourroom_nadijepa.ipynb"
-    assert nb_path.is_file()
-    nb = nbformat.read(nb_path, as_version=4)
-    nbformat.validate(nb)
+    assert not (ROOT / "notebooks" / "kaggle" / "kaggle_fourroom_nadijepa.ipynb").exists()
 
-    code_cells = [c for c in nb.cells if c.cell_type == "code"]
-    assert len(code_cells) >= 9
+    # Zero drift between generator and all 24 checked-in notebooks
+    generate_all_notebooks(check=True)
 
-    full_source = "\n".join(c.source for c in code_cells)
-    for idx, cell in enumerate(code_cells):
-        ast.parse(cell.source, filename=f"kaggle_cell_{idx}")
+    # Shared runner module operational guardrails
+    runner_src = (ROOT / "scripts" / "notebook_runner.py").read_text()
+    for forbidden in ("HF_TOKEN", "UserSecretsClient", "userdata", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
+        assert forbidden not in runner_src, f"Forbidden HF token/upload symbol in notebook_runner.py: {forbidden}"
+    assert re.search(r"hf_[A-Za-z0-9]{20,}", runner_src) is None
+    assert 'env.pop("PYTORCH_CUDA_ALLOC_CONF", None)' in runner_src
+    assert "if not os.path.exists(self.venv_py):" in runner_src
+    assert "scripts/data/download_dataset.py" in runner_src
+    assert "probe_latents.py" in runner_src
+    assert "lightning_resume/" in runner_src
+    assert "TCPStore.cpp" in runner_src
+    assert "memory.used,memory.total" in runner_src
+    assert "_host_ram_gib" in runner_src and "_host_mem_status" in runner_src
+    assert "loader.pin_memory=" in runner_src
+    assert "zipfile.ZipFile" in runner_src
 
-    # Official FourRoom Distractors dataset & operational guardrails
-    assert "scripts/data/download_dataset.py" in full_source
-    assert "dl_script" not in full_source
-    assert '"fourroom_full"' in full_source
-    assert "fourroom_tp35_d1_val.h5" in full_source
-    assert "fourroom_nadijepa_l2" in full_source
-    assert "USE_OFFICIAL_HJEPA_CKPT = True" in full_source
-    assert "MAX_EPOCHS = 7" in full_source
-    assert "EVAL_NUM_TASKS = 50" in full_source
-    assert "THRESHOLD_MULTIPLIER = 1.0" in full_source
-    assert "https://github.com/hanriman/nadiJEPA.git" in full_source
-    assert "if not os.path.exists(VENV_PY):" in full_source
-    assert "uv" in full_source
-    for forbidden in ("HF_TOKEN", "UserSecretsClient", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
-        assert forbidden not in full_source, f"Forbidden HF token/upload symbol found in Kaggle notebook: {forbidden}"
-    assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None  # never hardcode a Hugging Face token!
-    assert 'env.pop("PYTORCH_CUDA_ALLOC_CONF", None)' in full_source
-    assert "GLOBAL_BATCH_SIZE = 128" in full_source
-    assert "CLIP_START_STRIDE = 5" in full_source
-    assert "probe_latents.py" in full_source
-    assert "lightning_resume/" in full_source
-    assert "TCPStore.cpp" in full_source
-    assert "memory.used,memory.total" in full_source
+    # All 12 Kaggle FourRoom per-arm notebooks
+    for arm in ARM_ORDER:
+        spec = ARM_SPECS["fourroom"][arm]
+        nb_path = ROOT / "notebooks" / "kaggle" / "fourroom" / f"{arm}.ipynb"
+        assert nb_path.is_file(), f"Missing Kaggle FourRoom notebook: {nb_path}"
+        nb = nbformat.read(nb_path, as_version=4)
+        nbformat.validate(nb)
 
-    # Separated pre-run test gate vs. full training cells, per-cell + notebook timing, and final zip cell
-    assert "NOTEBOOK_T0" in code_cells[0].source
-    assert "cell_timer" in code_cells[0].source
-    assert "CELL_TIMINGS" in code_cells[0].source
-    assert "LIMIT_TRAIN_BATCHES = None" in code_cells[0].source
-    assert "LIMIT_VAL_BATCHES = None" in code_cells[0].source
-    assert "RUN_SMOKE_TEST" not in code_cells[0].source
-    test_cells = [c for c in code_cells if "TEST_MODEL_NAME" in c.source and "run_training(" in c.source]
-    train_cells = [c for c in code_cells if "MODEL_NAME," in c.source and "TEST_MODEL_NAME" not in c.source and "run_training(" in c.source]
-    assert len(test_cells) == 1 and len(train_cells) == 1
-    assert test_cells[0] is not train_cells[0]
-    assert "zipfile.ZipFile" in code_cells[-1].source
-    assert "CELL_TIMINGS" in code_cells[-1].source
-    assert "NOTEBOOK_END_UTC" in code_cells[-1].source
+        code_cells = [c for c in nb.cells if c.cell_type == "code"]
+        expected_code_cells = 5 if spec.arm_kind == "eval_only_arm5" else 6
+        assert len(code_cells) == expected_code_cells, f"{arm}: expected {expected_code_cells} code cells"
+
+        full_source = "\n".join(c.source for c in code_cells)
+        for idx, cell in enumerate(code_cells):
+            ast.parse(cell.source, filename=f"kaggle_{arm}_cell_{idx}")
+
+        for forbidden in ("HF_TOKEN", "UserSecretsClient", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
+            assert forbidden not in full_source
+        assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None
+        for clutter in ("RUN_SMOKE_TEST", "SMOKE_DATASET_MODE", "LIMIT_TRAIN_BATCHES", "dl_script"):
+            assert clutter not in full_source, f"Unexpected legacy clutter {clutter} in {nb_path}"
+
+        assert "ExperimentRunner" in full_source
+        assert f'arm="{arm}"' in full_source
+        assert 'env="fourroom"' in full_source
+        assert "runner.setup_env()" in full_source
+        assert "runner.download_data()" in full_source
+        assert "runner.eval_and_xray()" in full_source
+        assert "runner.package_and_summarize(" in full_source
+
+        if spec.arm_kind == "eval_only_arm5":
+            assert "runner.train(" not in full_source
+        else:
+            assert "runner.train(" in full_source
+            assert 'TRAIN_STEPS_PER_EPOCH = "all"' in code_cells[0].source
+            assert 'VAL_STEPS_PER_EPOCH = "all"' in code_cells[0].source
+            assert "GLOBAL_BATCH_SIZE = 128" in code_cells[0].source
+        if spec.arm_kind == "official_1a":
+            assert "TRAIN_FROM_SCRATCH = False" in code_cells[0].source
 
 
 def test_colab_notebook_schema_syntax_and_guardrails():
-    nb_path = ROOT / "notebooks" / "colab" / "colab_pusht_nadijepa.ipynb"
-    assert nb_path.is_file()
-    nb = nbformat.read(nb_path, as_version=4)
-    nbformat.validate(nb)
+    from scripts.notebook_runner import ARM_ORDER, ARM_SPECS
 
-    code_cells = [c for c in nb.cells if c.cell_type == "code"]
-    assert len(code_cells) >= 11
+    assert not (ROOT / "notebooks" / "colab" / "colab_pusht_nadijepa.ipynb").exists()
 
-    full_source = "\n".join(c.source for c in code_cells)
-    for idx, cell in enumerate(code_cells):
-        ast.parse(cell.source, filename=f"colab_cell_{idx}")
+    for arm in ARM_ORDER:
+        spec = ARM_SPECS["pusht"][arm]
+        nb_path = ROOT / "notebooks" / "colab" / "pusht" / f"{arm}.ipynb"
+        assert nb_path.is_file(), f"Missing Colab Push-T notebook: {nb_path}"
+        nb = nbformat.read(nb_path, as_version=4)
+        nbformat.validate(nb)
 
-    # Cell 1 exact user startup, GPU check, and Google Drive mount
-    c1 = code_cells[0].source
-    for expected in (
-        "NOTEBOOK_START_TIME",
-        "NOTEBOOK_START_STR",
-        "FRACTION_TRAIN_TIMES",
-        "torch.cuda.get_device_name(0)",
-        "from google.colab import drive",
-        "drive.mount('/content/drive', force_remount=False)",
-    ):
-        assert expected in c1, f"Missing expected startup check in Colab Cell 1: {expected}"
+        code_cells = [c for c in nb.cells if c.cell_type == "code"]
+        expected_code_cells = 6 if spec.arm_kind == "eval_only_arm5" else 7
+        assert len(code_cells) == expected_code_cells, f"{arm}: expected {expected_code_cells} code cells"
 
-    # Cell 2 dedicated user configuration cell (pure assignments + comments, no helper defs)
-    c2 = code_cells[1].source
-    assert "def " not in c2
-    for expected in (
-        'ARM = "6_nadijepa_l2"',
-        'DATASET_MODE = "pusht_full"',
-        "USE_OFFICIAL_HJEPA_CKPT = True",
-        "CLIP_START_STRIDE = 1",
-        "LIMIT_TRAIN_BATCHES = None",
-        "LIMIT_VAL_BATCHES = None",
-        "EVAL_NUM_TASKS = 50",
-        'DRIVE_OUTPUT_SUBDIR = "Document/research/nadiJEPA"',
-        'PRECISION = "auto"',
-        'NUM_WORKERS = "auto"',
-    ):
-        assert expected in c2, f"Missing expected config knob in Colab Cell 2: {expected}"
-    for clutter in ("RUN_SMOKE_TEST", "SMOKE_DATASET_MODE", "SMOKE_TRAIN_BATCHES", "SMOKE_VAL_BATCHES"):
-        assert clutter not in c2, f"Unexpected smoke config clutter in Colab Cell 2: {clutter}"
+        full_source = "\n".join(c.source for c in code_cells)
+        for idx, cell in enumerate(code_cells):
+            ast.parse(cell.source, filename=f"colab_{arm}_cell_{idx}")
 
-    # Google Drive project output directory (nadiJEPA, never foveaJEPA)
-    assert "Document" in full_source and "research" in full_source and "nadiJEPA" in full_source
-    assert "foveaJEPA" not in full_source
+        # Cell 1 exact user startup, GPU check, and Google Drive mount
+        c1 = code_cells[0].source
+        for expected in (
+            "NOTEBOOK_START_TIME",
+            "NOTEBOOK_START_STR",
+            "FRACTION_TRAIN_TIMES",
+            "torch.cuda.get_device_name(0)",
+            "from google.colab import drive",
+            "drive.mount('/content/drive', force_remount=False)",
+        ):
+            assert expected in c1, f"Missing expected startup check in Colab {arm} Cell 1: {expected}"
 
-    # Strictly zero HF token or HF Hub upload logic
-    for forbidden in ("HF_TOKEN", "UserSecretsClient", "userdata", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
-        assert forbidden not in full_source, f"Forbidden HF token/upload symbol found in Colab notebook: {forbidden}"
-    assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None
+        # Cell 2 dedicated user configuration cell (pure assignments + comments, no helper defs)
+        c2 = code_cells[1].source
+        assert "def " not in c2
+        for expected in (
+            'DATASET_MODE = "pusht_full"',
+            "EVAL_NUM_TASKS = 50",
+            'DRIVE_OUTPUT_SUBDIR = "Document/research/nadiJEPA"',
+        ):
+            assert expected in c2, f"Missing expected config knob in Colab {arm} Cell 2: {expected}"
+        for clutter in ("RUN_SMOKE_TEST", "SMOKE_DATASET_MODE", "SMOKE_TRAIN_BATCHES", "LIMIT_TRAIN_BATCHES", "dl_script"):
+            assert clutter not in full_source, f"Unexpected clutter {clutter} in Colab {arm}"
 
-    # Operational guardrails
-    assert "scripts/data/download_dataset.py" in full_source
-    assert "dl_script" not in full_source
-    assert "jepa-world-models/h-jepa" in full_source
-    assert "https://github.com/hanriman/nadiJEPA.git" in full_source
-    assert "if not os.path.exists(VENV_PY):" in full_source
-    assert 'env.pop("PYTORCH_CUDA_ALLOC_CONF", None)' in full_source
-    assert "GLOBAL_BATCH_SIZE = 128" in full_source
-    assert 'DATASET_MODE = "pusht_full"' in full_source
-    assert 'hjepa_data_{DATASET_MODE}' in full_source
-    assert "USE_OFFICIAL_HJEPA_CKPT = True" in full_source
-    assert "CLIP_START_STRIDE = 1" in full_source
-    assert "EVAL_NUM_TASKS = 50" in full_source
-    assert '"1a_lewm"' in full_source and '"1a_baseline_l3"' in full_source
-    assert "probe_latents.py" in full_source
-    assert "lightning_resume/" in full_source
-    assert "TCPStore.cpp" in full_source
-    assert "memory.used,memory.total" in full_source
-    assert "_host_ram_gib" in full_source and "_host_mem_status" in full_source
-    assert "loader.pin_memory=" in full_source
+        # Google Drive output path (nadiJEPA, never foveaJEPA) & zero HF tokens
+        assert "Document/research/nadiJEPA" in full_source
+        assert "foveaJEPA" not in full_source
+        for forbidden in ("HF_TOKEN", "UserSecretsClient", "userdata", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
+            assert forbidden not in full_source
+        assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None
 
-    test_cells = [c for c in code_cells if "TEST_MODEL_NAME" in c.source and "run_training(" in c.source]
-    train_cells = [c for c in code_cells if "MODEL_NAME," in c.source and "TEST_MODEL_NAME" not in c.source and "run_training(" in c.source]
-    assert len(test_cells) == 1 and len(train_cells) == 1
-    assert test_cells[0] is not train_cells[0]
-    assert "zipfile.ZipFile" in code_cells[-1].source
-    assert "CELL_TIMINGS" in code_cells[-1].source
-    assert "FRACTION_TRAIN_TIMES" in code_cells[-1].source
+        assert "ExperimentRunner" in full_source
+        assert f'arm="{arm}"' in full_source
+        assert 'env="pusht"' in full_source
+        assert "runner.download_data()" in full_source
+        assert "runner.eval_and_xray()" in full_source
+        assert "runner.package_and_summarize(" in full_source
+
+        if spec.arm_kind == "eval_only_arm5":
+            assert "runner.train(" not in full_source
+            assert "TRAIN_STEPS_PER_EPOCH" not in c2
+        else:
+            assert "runner.train(" in full_source
+            assert 'TRAIN_STEPS_PER_EPOCH = "all"' in c2
+            assert 'VAL_STEPS_PER_EPOCH = "all"' in c2
+            assert "GLOBAL_BATCH_SIZE = 128" in c2
+            assert 'PRECISION = "auto"' in c2
+            assert 'NUM_WORKERS = "auto"' in c2
+        if spec.arm_kind == "official_1a":
+            assert "TRAIN_FROM_SCRATCH = False" in c2
+        if spec.is_nadi:
+            assert "THRESHOLD_MULTIPLIER = 1.0" in c2
+
+
+def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
+    from scripts.notebook_runner import ExperimentRunner, parse_step_limit
+
+    assert parse_step_limit("all") is None
+    assert parse_step_limit(None) is None
+    assert parse_step_limit(100) == 100
+    assert parse_step_limit("50") == 50
+    for bad in (0, -5, True, "invalid"):
+        with pytest.raises(ValueError):
+            parse_step_limit(bad)
+
+    # 1. Colab Push-T full run vs partial step-capped test run isolation
+    r_full = ExperimentRunner(
+        platform="colab",
+        env="pusht",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="pusht_full",
+        train_steps_per_epoch="all",
+        val_steps_per_epoch="all",
+        threshold_multiplier=1.25,
+        work_root=tmp_path / "colab_work",
+        project_out_dir=tmp_path / "colab_drive",
+    )
+    assert r_full.data_dir.name == "hjepa_data_pusht_full"
+    assert r_full.model_name == "pushtfull_6_nadijepa_l2"
+    assert any("nadi_plan.threshold_multiplier=1.25" in x for x in r_full.eval_overrides)
+    assert any("nadi_plan.eval_calibration_dataset=" in x and "pusht_expert_val.h5" in x for x in r_full.eval_overrides)
+    cmd_1gpu, env_1gpu = r_full.build_train_command(n_gpus=1)
+    assert "loader.batch_size=128" in cmd_1gpu
+    assert "+trainer.limit_train_batches=" not in " ".join(cmd_1gpu)
+    assert "NCCL_P2P_DISABLE" not in env_1gpu
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in env_1gpu
+
+    r_test = ExperimentRunner(
+        platform="colab",
+        env="pusht",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="pusht5k",
+        max_epochs=1,
+        train_steps_per_epoch=100,
+        val_steps_per_epoch=10,
+        work_root=tmp_path / "colab_work",
+        project_out_dir=tmp_path / "colab_drive",
+    )
+    assert r_test.data_dir.name == "hjepa_data_pusht5k"
+    assert r_test.model_name == "pusht5k_6_nadijepa_l2_s100"
+    cmd_test, _ = r_test.build_train_command(n_gpus=1)
+    assert "+trainer.limit_train_batches=100" in cmd_test
+    assert "+trainer.limit_val_batches=10" in cmd_test
+    assert "resume_every_n_steps=0" in cmd_test
+
+    # 2. Kaggle FourRoom 2-GPU DDP command & Arm 5 / Arm 1a behavior
+    r_kag = ExperimentRunner(
+        platform="kaggle",
+        env="fourroom",
+        arm="4b_uncalibrated_l2",
+        repo_dir=ROOT,
+        work_root=tmp_path / "kag_work",
+    )
+    cmd_2gpu, env_2gpu = r_kag.build_train_command(n_gpus=2)
+    assert "loader.batch_size=64" in cmd_2gpu
+    assert "+trainer.strategy=ddp" in cmd_2gpu
+    assert env_2gpu["NCCL_P2P_DISABLE"] == "1"
+    assert "nadijepa.calibrate_thresholds=false" in cmd_2gpu
+    assert "nadijepa.use_split_temp_sigmoid=false" in cmd_2gpu
+
+    r_arm5 = ExperimentRunner(
+        platform="kaggle",
+        env="fourroom",
+        arm="5_every_step_replan_l2",
+        repo_dir=ROOT,
+        work_root=tmp_path / "kag_work",
+    )
+    assert r_arm5.skip_training is True
+    assert r_arm5.model_name == "fourroom_6_nadijepa_l2"
+    assert "nadi_plan.every_step_replan=true" in r_arm5.eval_overrides
+
+    r_1a = ExperimentRunner(
+        platform="kaggle",
+        env="fourroom",
+        arm="1a_baseline_l2",
+        repo_dir=ROOT,
+        train_from_scratch=False,
+        work_root=tmp_path / "kag_work",
+    )
+    assert r_1a.is_official_1a is True and r_1a.skip_training is True
+    assert r_1a.model_name == "fourroom_hjepa_l2"
 
 
 @pytest.mark.parametrize(

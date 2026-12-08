@@ -88,7 +88,7 @@ uv run python scripts/probe_latents.py \
   --out "$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/probe_xray.json"
 ```
 
-*(Note: [`notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb`](../notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb) and [`notebooks/colab/colab_pusht_nadijepa.ipynb`](../notebooks/colab/colab_pusht_nadijepa.ipynb) automatically write tagged filenames `probe_xray_{eval_tag}n{num_eval}.json`, e.g. `probe_xray_n50.json` and `probe_xray_everystep_n50.json`.)*
+*(Note: All per-arm notebooks under [`notebooks/kaggle/fourroom/`](../notebooks/kaggle/fourroom/) and [`notebooks/colab/pusht/`](../notebooks/colab/pusht/) automatically write tagged filenames `probe_xray_{eval_tag}n{num_eval}.json`, e.g. `probe_xray_n50.json` and `probe_xray_everystep_n50.json`.)*
 
 ### Report Schema (`probe_xray.json`)
 1. **`ridge_probes`:** Episode-disjoint closed-form `RidgeCV` (per-column variance `R²`, `NMSE`, `macro_nmse`, optimal `alpha`, finite-row filtered) on `pre_proj` and `post_proj` features across all levels for Push-T (`agent_xy`, `block_xy`, `block_ori`, `agent_vel`, `state`) or FourRoom Distractors (`xy`, `distractor0_xy`, `min_distractor_dist`, `state`).

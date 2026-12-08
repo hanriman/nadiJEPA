@@ -32,9 +32,9 @@ uv sync --python 3.11 --extra train --extra env --group dev
 uv run pytest tests/ -v
 ```
 
-### Turnkey Cloud Notebooks
-- **Kaggle `T4 x2` (Official FourRoom Distractors):** [`notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb`](notebooks/kaggle/kaggle_fourroom_nadijepa.ipynb)
-- **Google Colab (`T4` / `L4` / `A100` + Drive, Official Push-T or `pusht5k`):** [`notebooks/colab/colab_pusht_nadijepa.ipynb`](notebooks/colab/colab_pusht_nadijepa.ipynb)
+### Turnkey Per-Arm Cloud Notebooks (Powered by `scripts/notebook_runner.py`)
+- **Kaggle `T4 x2` — Official FourRoom Distractors (12 per-arm notebooks):** [`notebooks/kaggle/fourroom/`](notebooks/kaggle/fourroom/) (start with [`6_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/6_nadijepa_l2.ipynb), [`1b_varclip_l2.ipynb`](notebooks/kaggle/fourroom/1b_varclip_l2.ipynb), [`5_every_step_replan_l2.ipynb`](notebooks/kaggle/fourroom/5_every_step_replan_l2.ipynb), or official pretrained [`1a_baseline_l2.ipynb`](notebooks/kaggle/fourroom/1a_baseline_l2.ipynb))
+- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (12 per-arm notebooks):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (start with [`6_nadijepa_l2.ipynb`](notebooks/colab/pusht/6_nadijepa_l2.ipynb), [`1b_varclip_l2.ipynb`](notebooks/colab/pusht/1b_varclip_l2.ipynb), [`5_every_step_replan_l2.ipynb`](notebooks/colab/pusht/5_every_step_replan_l2.ipynb), or official pretrained [`1a_baseline_l2.ipynb`](notebooks/colab/pusht/1a_baseline_l2.ipynb))
 
 ---
 
