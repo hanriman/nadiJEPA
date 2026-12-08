@@ -32,9 +32,9 @@ uv sync --python 3.11 --extra train --extra env --group dev
 uv run pytest tests/ -v
 ```
 
-### Turnkey Per-Arm Cloud Notebooks (Powered by `scripts/notebook_runner.py`)
-- **Kaggle `T4 x2` — Official FourRoom Distractors (12 per-arm notebooks):** [`notebooks/kaggle/fourroom/`](notebooks/kaggle/fourroom/) (start with [`6_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/6_nadijepa_l2.ipynb), [`1b_varclip_l2.ipynb`](notebooks/kaggle/fourroom/1b_varclip_l2.ipynb), [`5_every_step_replan_l2.ipynb`](notebooks/kaggle/fourroom/5_every_step_replan_l2.ipynb), or official pretrained [`1a_baseline_l2.ipynb`](notebooks/kaggle/fourroom/1a_baseline_l2.ipynb))
-- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (12 per-arm notebooks):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (start with [`6_nadijepa_l2.ipynb`](notebooks/colab/pusht/6_nadijepa_l2.ipynb), [`1b_varclip_l2.ipynb`](notebooks/colab/pusht/1b_varclip_l2.ipynb), [`5_every_step_replan_l2.ipynb`](notebooks/colab/pusht/5_every_step_replan_l2.ipynb), or official pretrained [`1a_baseline_l2.ipynb`](notebooks/colab/pusht/1a_baseline_l2.ipynb))
+### Turnkey Per-Arm Cloud Notebooks (Numbered `01`–`12` in Run Order)
+- **Kaggle `T4 x2` — Official FourRoom Distractors (`01`–`12`):** [`notebooks/kaggle/fourroom/`](notebooks/kaggle/fourroom/) (start top-to-bottom: [`01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/kaggle/fourroom/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/kaggle/fourroom/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/kaggle/fourroom/04_baseline_l2.ipynb))
+- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (`01`–`12`):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (start top-to-bottom: [`01_nadijepa_l2.ipynb`](notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/colab/pusht/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/colab/pusht/04_baseline_l2.ipynb))
 
 ---
 

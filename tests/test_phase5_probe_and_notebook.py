@@ -134,10 +134,13 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert "loader.pin_memory=" in runner_src
     assert "zipfile.ZipFile" in runner_src
 
-    # All 12 Kaggle FourRoom per-arm notebooks
+    # All 12 Kaggle FourRoom per-arm notebooks (strict 01..12 execution order)
+    expected_kaggle_files = {ARM_SPECS["fourroom"][a].notebook_filename for a in ARM_ORDER}
+    actual_kaggle_files = {p.name for p in (ROOT / "notebooks" / "kaggle" / "fourroom").glob("*.ipynb")}
+    assert actual_kaggle_files == expected_kaggle_files
     for arm in ARM_ORDER:
         spec = ARM_SPECS["fourroom"][arm]
-        nb_path = ROOT / "notebooks" / "kaggle" / "fourroom" / f"{arm}.ipynb"
+        nb_path = ROOT / "notebooks" / "kaggle" / "fourroom" / spec.notebook_filename
         assert nb_path.is_file(), f"Missing Kaggle FourRoom notebook: {nb_path}"
         nb = nbformat.read(nb_path, as_version=4)
         nbformat.validate(nb)
@@ -180,9 +183,12 @@ def test_colab_notebook_schema_syntax_and_guardrails():
 
     assert not (ROOT / "notebooks" / "colab" / "colab_pusht_nadijepa.ipynb").exists()
 
+    expected_colab_files = {ARM_SPECS["pusht"][a].notebook_filename for a in ARM_ORDER}
+    actual_colab_files = {p.name for p in (ROOT / "notebooks" / "colab" / "pusht").glob("*.ipynb")}
+    assert actual_colab_files == expected_colab_files
     for arm in ARM_ORDER:
         spec = ARM_SPECS["pusht"][arm]
-        nb_path = ROOT / "notebooks" / "colab" / "pusht" / f"{arm}.ipynb"
+        nb_path = ROOT / "notebooks" / "colab" / "pusht" / spec.notebook_filename
         assert nb_path.is_file(), f"Missing Colab Push-T notebook: {nb_path}"
         nb = nbformat.read(nb_path, as_version=4)
         nbformat.validate(nb)

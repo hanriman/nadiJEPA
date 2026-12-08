@@ -35,6 +35,6 @@ cd h_jepa
 uv run python main_hjepa.py --config-name pusht_nadijepa_l2 seed=42
 ```
 
-For zero-setup GPU experimentation (24 modular per-arm notebooks backed by `scripts/notebook_runner.py`):
-- **Kaggle `T4 x2` (Official FourRoom Distractors, 12 arms):** [`notebooks/kaggle/fourroom/`](../notebooks/kaggle/fourroom/) (e.g. [`6_nadijepa_l2.ipynb`](../notebooks/kaggle/fourroom/6_nadijepa_l2.ipynb))
-- **Google Colab (Official Push-T or `pusht5k`, 12 arms, Google Drive output):** [`notebooks/colab/pusht/`](../notebooks/colab/pusht/) (e.g. [`6_nadijepa_l2.ipynb`](../notebooks/colab/pusht/6_nadijepa_l2.ipynb))
+For zero-setup GPU experimentation (24 modular per-arm notebooks numbered `01`–`12` in run order, backed by `scripts/notebook_runner.py`):
+- **Kaggle `T4 x2` (Official FourRoom Distractors, `01`–`12`):** [`notebooks/kaggle/fourroom/`](../notebooks/kaggle/fourroom/) (start with [`01_nadijepa_l2.ipynb`](../notebooks/kaggle/fourroom/01_nadijepa_l2.ipynb))
+- **Google Colab (Official Push-T or `pusht5k`, `01`–`12`, Google Drive output):** [`notebooks/colab/pusht/`](../notebooks/colab/pusht/) (start with [`01_nadijepa_l2.ipynb`](../notebooks/colab/pusht/01_nadijepa_l2.ipynb))

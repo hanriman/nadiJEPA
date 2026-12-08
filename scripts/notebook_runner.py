@@ -29,6 +29,8 @@ import zipfile
 class ArmSpec:
     arm: str
     env: str
+    run_order: int
+    notebook_filename: str
     title: str
     description: str
     train_cfg: str
@@ -49,55 +51,47 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
     ):
         lewm_epochs = 10 if env == "fourroom" else default_epochs
         specs[env] = {
-            "1a_lewm": ArmSpec(
-                arm="1a_lewm",
+            "6_nadijepa_l2": ArmSpec(
+                arm="6_nadijepa_l2",
                 env=env,
-                title=f"{env_label} — Arm 1a: Flat LeWM Baseline (L=1)",
+                run_order=1,
+                notebook_filename="01_nadijepa_l2.ipynb",
+                title=f"Run 01/12 — {env_label} — Arm 6: Full NadiJEPA (L=2)",
                 description=(
-                    f"Evaluate (or optionally train from scratch) the flat L=1 LeWM baseline on {env_label}. "
-                    "Defaults to downloading the official pretrained checkpoint from `jepa-world-models/h-jepa`."
+                    f"Full 2-level NadiJEPA on {env_label}: calibrated split-temp Mamba-2 Dynamic Chunking, "
+                    "Causal Segment-Masked action pooler, residual dechunker AdaLN feedback, and DDP ratio-loss sync."
                 ),
-                train_cfg=f"{env}_lewm",
-                eval_cfg=f"{env}_flat",
-                arm_kind="official_1a",
-                is_nadi=False,
-                is_varclip_or_nadi=False,
-                default_epochs=lewm_epochs,
-            ),
-            "1a_baseline_l2": ArmSpec(
-                arm="1a_baseline_l2",
-                env=env,
-                title=f"{env_label} — Arm 1a: Standard H-JEPA Baseline (L=2)",
-                description=(
-                    f"Evaluate (or optionally train from scratch) the unmodified fixed-stride L=2 H-JEPA baseline on {env_label}. "
-                    "Defaults to downloading the official pretrained checkpoint from `jepa-world-models/h-jepa`."
-                ),
-                train_cfg=f"{env}_hjepa_l2",
-                eval_cfg=f"{env}_l2",
-                arm_kind="official_1a",
-                is_nadi=False,
-                is_varclip_or_nadi=False,
+                train_cfg=f"{env}_nadijepa_l2",
+                eval_cfg=f"{env}_nadijepa_l2",
+                arm_kind="trainable",
+                is_nadi=True,
+                is_varclip_or_nadi=True,
                 default_epochs=default_epochs,
             ),
-            "1a_baseline_l3": ArmSpec(
-                arm="1a_baseline_l3",
+            "5_every_step_replan_l2": ArmSpec(
+                arm="5_every_step_replan_l2",
                 env=env,
-                title=f"{env_label} — Arm 1a: Standard H-JEPA Baseline (L=3)",
+                run_order=2,
+                notebook_filename="02_every_step_replan_l2.ipynb",
+                title=f"Run 02/12 — {env_label} — Arm 5: Every-Step Replanning (Eval-Only on Run 01 Ckpt)",
                 description=(
-                    f"Evaluate (or optionally train from scratch) the unmodified fixed-stride L=3 H-JEPA baseline on {env_label}. "
-                    "Defaults to downloading the official pretrained checkpoint from `jepa-world-models/h-jepa`."
+                    f"Zero-training eval ablation on {env_label}: loads the trained `6_nadijepa_l2` (Run 01) checkpoint "
+                    "and evaluates with `nadi_plan.every_step_replan=true` to quantify cascading wakeup FLOP savings."
                 ),
-                train_cfg=f"{env}_hjepa_l3",
-                eval_cfg=f"{env}_l3",
-                arm_kind="official_1a",
-                is_nadi=False,
-                is_varclip_or_nadi=False,
+                train_cfg=f"{env}_nadijepa_l2",
+                eval_cfg=f"{env}_nadijepa_l2",
+                eval_overrides=("nadi_plan.every_step_replan=true",),
+                arm_kind="eval_only_arm5",
+                is_nadi=True,
+                is_varclip_or_nadi=True,
                 default_epochs=default_epochs,
             ),
             "1b_varclip_l2": ArmSpec(
                 arm="1b_varclip_l2",
                 env=env,
-                title=f"{env_label} — Arm 1b: Fixed-Stride Variable-Clip Control (L=2)",
+                run_order=3,
+                notebook_filename="03_varclip_l2.ipynb",
+                title=f"Run 03/12 — {env_label} — Arm 1b: Fixed-Stride Variable-Clip Control (L=2)",
                 description=(
                     f"Mandatory unconfounded control on {env_label}: fixed stride s2=2 + variable-length T1=32 loader "
                     "(0% episode rejection) + RoPE + 1% warmup, isolating dynamic chunking gains."
@@ -109,10 +103,46 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 is_varclip_or_nadi=True,
                 default_epochs=default_epochs,
             ),
+            "1a_baseline_l2": ArmSpec(
+                arm="1a_baseline_l2",
+                env=env,
+                run_order=4,
+                notebook_filename="04_baseline_l2.ipynb",
+                title=f"Run 04/12 — {env_label} — Arm 1a: Official H-JEPA Baseline (L=2)",
+                description=(
+                    f"Evaluate (or optionally train from scratch) the unmodified fixed-stride L=2 H-JEPA baseline on {env_label}. "
+                    "Defaults to downloading the official pretrained checkpoint from `jepa-world-models/h-jepa`."
+                ),
+                train_cfg=f"{env}_hjepa_l2",
+                eval_cfg=f"{env}_l2",
+                arm_kind="official_1a",
+                is_nadi=False,
+                is_varclip_or_nadi=False,
+                default_epochs=default_epochs,
+            ),
+            "6_nadijepa_l3": ArmSpec(
+                arm="6_nadijepa_l3",
+                env=env,
+                run_order=5,
+                notebook_filename="05_nadijepa_l3.ipynb",
+                title=f"Run 05/12 — {env_label} — Arm 6: Full NadiJEPA (L=3)",
+                description=(
+                    f"Full 3-level recursive NadiJEPA on {env_label}: 2-stage Mamba-2 Dynamic Chunking "
+                    "and top-down AdaLN cascade across levels 3 -> 2 -> 1."
+                ),
+                train_cfg=f"{env}_nadijepa_l3",
+                eval_cfg=f"{env}_nadijepa_l3",
+                arm_kind="trainable",
+                is_nadi=True,
+                is_varclip_or_nadi=True,
+                default_epochs=default_epochs,
+            ),
             "1b_varclip_l3": ArmSpec(
                 arm="1b_varclip_l3",
                 env=env,
-                title=f"{env_label} — Arm 1b: Fixed-Stride Variable-Clip Control (L=3)",
+                run_order=6,
+                notebook_filename="06_varclip_l3.ipynb",
+                title=f"Run 06/12 — {env_label} — Arm 1b: Fixed-Stride Variable-Clip Control (L=3)",
                 description=(
                     f"Mandatory 3-level control on {env_label}: fixed stride s2=s3=2 + variable-length T1=32 loader "
                     "(0% episode rejection) + RoPE + 1% warmup."
@@ -124,58 +154,29 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 is_varclip_or_nadi=True,
                 default_epochs=default_epochs,
             ),
-            "2_no_adaln_l2": ArmSpec(
-                arm="2_no_adaln_l2",
+            "1a_baseline_l3": ArmSpec(
+                arm="1a_baseline_l3",
                 env=env,
-                title=f"{env_label} — Arm 2 Ablation: NadiJEPA L=2 without Top-Down AdaLN",
+                run_order=7,
+                notebook_filename="07_baseline_l3.ipynb",
+                title=f"Run 07/12 — {env_label} — Arm 1a: Official H-JEPA Baseline (L=3)",
                 description=(
-                    f"Ablation on {env_label}: keeps Mamba-2 dynamic chunking and L_dechunk bottleneck, "
-                    "but disables slow-to-fast AdaLN conditioning (`nadijepa.use_topdown_adaln=false`)."
+                    f"Evaluate (or optionally train from scratch) the unmodified fixed-stride L=3 H-JEPA baseline on {env_label}. "
+                    "Defaults to downloading the official pretrained checkpoint from `jepa-world-models/h-jepa`."
                 ),
-                train_cfg=f"{env}_nadijepa_l2",
-                eval_cfg=f"{env}_nadijepa_l2",
-                train_overrides=("nadijepa.use_topdown_adaln=false",),
-                arm_kind="trainable",
-                is_nadi=True,
-                is_varclip_or_nadi=True,
-                default_epochs=default_epochs,
-            ),
-            "3_no_dechunk_loss_l2": ArmSpec(
-                arm="3_no_dechunk_loss_l2",
-                env=env,
-                title=f"{env_label} — Arm 3 Ablation: NadiJEPA L=2 without L_dechunk Loss",
-                description=(
-                    f"Ablation on {env_label}: sets `nadijepa.dechunk_weight=0.0` to test whether "
-                    "the bottleneck dechunker loss prevents lazy router collapse."
-                ),
-                train_cfg=f"{env}_nadijepa_l2",
-                eval_cfg=f"{env}_nadijepa_l2",
-                train_overrides=("nadijepa.dechunk_weight=0.0",),
-                arm_kind="trainable",
-                is_nadi=True,
-                is_varclip_or_nadi=True,
-                default_epochs=default_epochs,
-            ),
-            "4_pointwise_only_l2": ArmSpec(
-                arm="4_pointwise_only_l2",
-                env=env,
-                title=f"{env_label} — Arm 4 Ablation: NadiJEPA L=2 Pointwise-Only Upper Input",
-                description=(
-                    f"Ablation on {env_label}: disables the dual-stream `zero_proj_in(H_chk)` context residual "
-                    "(`nadijepa.use_chunk_context_residual=false`)."
-                ),
-                train_cfg=f"{env}_nadijepa_l2",
-                eval_cfg=f"{env}_nadijepa_l2",
-                train_overrides=("nadijepa.use_chunk_context_residual=false",),
-                arm_kind="trainable",
-                is_nadi=True,
-                is_varclip_or_nadi=True,
+                train_cfg=f"{env}_hjepa_l3",
+                eval_cfg=f"{env}_l3",
+                arm_kind="official_1a",
+                is_nadi=False,
+                is_varclip_or_nadi=False,
                 default_epochs=default_epochs,
             ),
             "4b_uncalibrated_l2": ArmSpec(
                 arm="4b_uncalibrated_l2",
                 env=env,
-                title=f"{env_label} — Arm 4b Ablation: NadiJEPA L=2 Uncalibrated Fixed tau=0.5",
+                run_order=8,
+                notebook_filename="08_ablation_uncalibrated_l2.ipynb",
+                title=f"Run 08/12 — {env_label} — Arm 4b Ablation: Uncalibrated Fixed tau=0.5 (L=2)",
                 description=(
                     f"Ablation on {env_label}: disables sequential threshold calibration and split-temperature sigmoids "
                     "(`nadijepa.calibrate_thresholds=false`, `nadijepa.use_split_temp_sigmoid=false`)."
@@ -191,51 +192,76 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 is_varclip_or_nadi=True,
                 default_epochs=default_epochs,
             ),
-            "5_every_step_replan_l2": ArmSpec(
-                arm="5_every_step_replan_l2",
+            "2_no_adaln_l2": ArmSpec(
+                arm="2_no_adaln_l2",
                 env=env,
-                title=f"{env_label} — Arm 5 Ablation: Every-Step Replanning (Eval-Only on Arm 6 Ckpt)",
+                run_order=9,
+                notebook_filename="09_ablation_no_adaln_l2.ipynb",
+                title=f"Run 09/12 — {env_label} — Arm 2 Ablation: No Top-Down AdaLN (L=2)",
                 description=(
-                    f"Zero-training eval ablation on {env_label}: loads the trained `6_nadijepa_l2` checkpoint "
-                    "and evaluates with `nadi_plan.every_step_replan=true` to quantify cascading wakeup FLOP savings."
+                    f"Ablation on {env_label}: keeps Mamba-2 dynamic chunking and L_dechunk bottleneck, "
+                    "but disables slow-to-fast AdaLN conditioning (`nadijepa.use_topdown_adaln=false`)."
                 ),
                 train_cfg=f"{env}_nadijepa_l2",
                 eval_cfg=f"{env}_nadijepa_l2",
-                eval_overrides=("nadi_plan.every_step_replan=true",),
-                arm_kind="eval_only_arm5",
-                is_nadi=True,
-                is_varclip_or_nadi=True,
-                default_epochs=default_epochs,
-            ),
-            "6_nadijepa_l2": ArmSpec(
-                arm="6_nadijepa_l2",
-                env=env,
-                title=f"{env_label} — Arm 6: Full NadiJEPA (L=2)",
-                description=(
-                    f"Full 2-level NadiJEPA on {env_label}: calibrated split-temp Mamba-2 Dynamic Chunking, "
-                    "Causal Segment-Masked action pooler, residual dechunker AdaLN feedback, and DDP ratio-loss sync."
-                ),
-                train_cfg=f"{env}_nadijepa_l2",
-                eval_cfg=f"{env}_nadijepa_l2",
+                train_overrides=("nadijepa.use_topdown_adaln=false",),
                 arm_kind="trainable",
                 is_nadi=True,
                 is_varclip_or_nadi=True,
                 default_epochs=default_epochs,
             ),
-            "6_nadijepa_l3": ArmSpec(
-                arm="6_nadijepa_l3",
+            "3_no_dechunk_loss_l2": ArmSpec(
+                arm="3_no_dechunk_loss_l2",
                 env=env,
-                title=f"{env_label} — Arm 6: Full NadiJEPA (L=3)",
+                run_order=10,
+                notebook_filename="10_ablation_no_dechunk_loss_l2.ipynb",
+                title=f"Run 10/12 — {env_label} — Arm 3 Ablation: No L_dechunk Loss (L=2)",
                 description=(
-                    f"Full 3-level recursive NadiJEPA on {env_label}: 2-stage Mamba-2 Dynamic Chunking "
-                    "and top-down AdaLN cascade across levels 3 -> 2 -> 1."
+                    f"Ablation on {env_label}: sets `nadijepa.dechunk_weight=0.0` to test whether "
+                    "the bottleneck dechunker loss prevents lazy router collapse."
                 ),
-                train_cfg=f"{env}_nadijepa_l3",
-                eval_cfg=f"{env}_nadijepa_l3",
+                train_cfg=f"{env}_nadijepa_l2",
+                eval_cfg=f"{env}_nadijepa_l2",
+                train_overrides=("nadijepa.dechunk_weight=0.0",),
                 arm_kind="trainable",
                 is_nadi=True,
                 is_varclip_or_nadi=True,
                 default_epochs=default_epochs,
+            ),
+            "4_pointwise_only_l2": ArmSpec(
+                arm="4_pointwise_only_l2",
+                env=env,
+                run_order=11,
+                notebook_filename="11_ablation_pointwise_only_l2.ipynb",
+                title=f"Run 11/12 — {env_label} — Arm 4 Ablation: Pointwise-Only Upper Input (L=2)",
+                description=(
+                    f"Ablation on {env_label}: disables the dual-stream `zero_proj_in(H_chk)` context residual "
+                    "(`nadijepa.use_chunk_context_residual=false`)."
+                ),
+                train_cfg=f"{env}_nadijepa_l2",
+                eval_cfg=f"{env}_nadijepa_l2",
+                train_overrides=("nadijepa.use_chunk_context_residual=false",),
+                arm_kind="trainable",
+                is_nadi=True,
+                is_varclip_or_nadi=True,
+                default_epochs=default_epochs,
+            ),
+            "1a_lewm": ArmSpec(
+                arm="1a_lewm",
+                env=env,
+                run_order=12,
+                notebook_filename="12_baseline_lewm_l1.ipynb",
+                title=f"Run 12/12 — {env_label} — Arm 1a: Official Flat LeWM Baseline (L=1)",
+                description=(
+                    f"Evaluate (or optionally train from scratch) the flat L=1 LeWM baseline on {env_label}. "
+                    "Defaults to downloading the official pretrained checkpoint from `jepa-world-models/h-jepa`."
+                ),
+                train_cfg=f"{env}_lewm",
+                eval_cfg=f"{env}_flat",
+                arm_kind="official_1a",
+                is_nadi=False,
+                is_varclip_or_nadi=False,
+                default_epochs=lewm_epochs,
             ),
         }
     return specs
@@ -243,18 +269,18 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
 
 ARM_SPECS: dict[str, dict[str, ArmSpec]] = _build_arm_specs()
 ARM_ORDER: tuple[str, ...] = (
-    "1a_lewm",
-    "1a_baseline_l2",
-    "1a_baseline_l3",
+    "6_nadijepa_l2",
+    "5_every_step_replan_l2",
     "1b_varclip_l2",
+    "1a_baseline_l2",
+    "6_nadijepa_l3",
     "1b_varclip_l3",
+    "1a_baseline_l3",
+    "4b_uncalibrated_l2",
     "2_no_adaln_l2",
     "3_no_dechunk_loss_l2",
     "4_pointwise_only_l2",
-    "4b_uncalibrated_l2",
-    "5_every_step_replan_l2",
-    "6_nadijepa_l2",
-    "6_nadijepa_l3",
+    "1a_lewm",
 )
 
 

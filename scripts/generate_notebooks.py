@@ -597,13 +597,15 @@ ZIP_PATH = runner.package_and_summarize(
 def generate_all_notebooks(*, check: bool = False) -> list[Path]:
     targets: list[tuple[Path, nbf.NotebookNode]] = []
     for arm in ARM_ORDER:
-        colab_nb = build_colab_notebook(ARM_SPECS["pusht"][arm])
+        colab_spec = ARM_SPECS["pusht"][arm]
+        colab_nb = build_colab_notebook(colab_spec)
         nbf.validate(colab_nb)
-        targets.append((REPO_ROOT / "notebooks" / "colab" / "pusht" / f"{arm}.ipynb", colab_nb))
+        targets.append((REPO_ROOT / "notebooks" / "colab" / "pusht" / colab_spec.notebook_filename, colab_nb))
 
-        kaggle_nb = build_kaggle_notebook(ARM_SPECS["fourroom"][arm])
+        kaggle_spec = ARM_SPECS["fourroom"][arm]
+        kaggle_nb = build_kaggle_notebook(kaggle_spec)
         nbf.validate(kaggle_nb)
-        targets.append((REPO_ROOT / "notebooks" / "kaggle" / "fourroom" / f"{arm}.ipynb", kaggle_nb))
+        targets.append((REPO_ROOT / "notebooks" / "kaggle" / "fourroom" / kaggle_spec.notebook_filename, kaggle_nb))
 
     mismatches: list[Path] = []
     written: list[Path] = []

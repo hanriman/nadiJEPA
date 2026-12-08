@@ -14,11 +14,11 @@ NadiJEPA is 100% runtime-agnostic: the exact same codebase and checkpoint format
 
 ---
 
-## 2. Running on Kaggle `T4 x2` with Official FourRoom Distractors (12 Per-Arm Notebooks)
+## 2. Running on Kaggle `T4 x2` with Official FourRoom Distractors (12 Per-Arm Notebooks, Ordered `01`–`12`)
 
-Pick the exact arm you want from **[`notebooks/kaggle/fourroom/`](../notebooks/kaggle/fourroom/)** (`1a_lewm`, `1a_baseline_l2`, `1a_baseline_l3`, `1b_varclip_l2`, `1b_varclip_l3`, `2_no_adaln_l2`, `3_no_dechunk_loss_l2`, `4_pointwise_only_l2`, `4b_uncalibrated_l2`, `5_every_step_replan_l2`, `6_nadijepa_l2`, `6_nadijepa_l3`) — all backed by the shared stdlib-only runner [`scripts/notebook_runner.py`](../scripts/notebook_runner.py):
+Run notebooks top-to-bottom from **[`notebooks/kaggle/fourroom/`](../notebooks/kaggle/fourroom/)** (`01_nadijepa_l2.ipynb` through `12_baseline_lewm_l1.ipynb`) — all backed by the shared stdlib-only runner [`scripts/notebook_runner.py`](../scripts/notebook_runner.py):
 
-1. **Create / import notebook on Kaggle:** Upload e.g. `notebooks/kaggle/fourroom/6_nadijepa_l2.ipynb`.
+1. **Create / import notebook on Kaggle:** Upload `notebooks/kaggle/fourroom/01_nadijepa_l2.ipynb` first.
 2. **Notebook Settings:**
    - **Accelerator:** `GPU T4 x2`
    - **Internet:** `On` (no tokens or secrets required; public downloads from `jepa-world-models/h-jepa` proceed anonymously)
@@ -40,21 +40,22 @@ Pick the exact arm you want from **[`notebooks/kaggle/fourroom/`](../notebooks/k
    - **T4 VRAM & `BatchNorm1d` parity hardening:** Under `grad_checkpointing=auto` on `< 60 GB` GPUs, `ProjectedEncoder` chunks the ViT backbone across `128` valid frames at a time with outer `use_reentrant=False` checkpointing while still running the MLP/`BatchNorm1d` projector once over the full batch, `_finalize_fit_output` drops raw `pixels*` and detaches non-`loss` tensors, and `GradClipModule.on_train_batch_start` invokes `gc.collect()` if residual allocated CUDA memory exceeds `2 GiB`—keeping `GLOBAL_BATCH_SIZE=128` (`64 / GPU`) invariant without cyclic-GC VRAM buildup.
    - **Lean artifact zipping:** Excludes `*_epoch_*_object.ckpt`, `*/checkpoints/last.ckpt`, and `*/lightning_resume/*`.
 
-> **Recommended 3-Arm Kaggle Order (FourRoom Distractors):**
-> 1. Run `notebooks/kaggle/fourroom/6_nadijepa_l2.ipynb` (first a quick `MAX_EPOCHS=1, TRAIN_STEPS_PER_EPOCH=100, VAL_STEPS_PER_EPOCH=10, EVAL_NUM_TASKS=2` **Run All**, then full `MAX_EPOCHS=7, TRAIN_STEPS_PER_EPOCH="all", EVAL_NUM_TASKS=50`).
-> 2. Run `notebooks/kaggle/fourroom/5_every_step_replan_l2.ipynb` (eval-only; reuses Arm 6's trained checkpoint for zero-training eval/compute comparison).
-> 3. Run `notebooks/kaggle/fourroom/1b_varclip_l2.ipynb` (mandatory fixed-stride control) and `notebooks/kaggle/fourroom/1a_baseline_l2.ipynb` (`TRAIN_FROM_SCRATCH = False`, official pretrained checkpoint). Download each `.zip` archive before the 12-hour session expires.
+> **Recommended Run Order (Matches Filenames `01` → `12`):**
+> 1. `01_nadijepa_l2.ipynb` (first a quick `MAX_EPOCHS=1, TRAIN_STEPS_PER_EPOCH=100, VAL_STEPS_PER_EPOCH=10, EVAL_NUM_TASKS=2` **Run All**, then full `MAX_EPOCHS=7, TRAIN_STEPS_PER_EPOCH="all", EVAL_NUM_TASKS=50`).
+> 2. `02_every_step_replan_l2.ipynb` (eval-only; reuses `01`'s trained checkpoint for zero-training eval/compute comparison).
+> 3. `03_varclip_l2.ipynb` (mandatory fixed-stride control) and `04_baseline_l2.ipynb` (`TRAIN_FROM_SCRATCH = False`, official pretrained checkpoint).
+> 4. Continue sequentially through `05`–`07` (L=3 depth scaling) and `08`–`12` (ablations + LeWM L=1 anchor). Download each `.zip` archive before the 12-hour session expires.
 
 ---
 
-## 3. Running on Google Colab (`T4` / `L4` / `A100`) for Push-T (12 Per-Arm Notebooks)
+## 3. Running on Google Colab (`T4` / `L4` / `A100`) for Push-T (12 Per-Arm Notebooks, Ordered `01`–`12`)
 
-Pick the exact arm you want from **[`notebooks/colab/pusht/`](../notebooks/colab/pusht/)** (same 12 arm filenames as Kaggle, powered by [`scripts/notebook_runner.py`](../scripts/notebook_runner.py), zero tokens required):
+Run notebooks top-to-bottom from **[`notebooks/colab/pusht/`](../notebooks/colab/pusht/)** (same `01`–`12` filenames as Kaggle, powered by [`scripts/notebook_runner.py`](../scripts/notebook_runner.py), zero tokens required):
 
 - Mounts Google Drive in Cell 1 and stores all persistent checkpoints, eval metrics, Latent X-Ray reports, logs, and lean `.zip` archives under `/content/drive/MyDrive/Document/research/nadiJEPA` (`ckpts/` and `artifacts/`), while keeping `.h5` datasets on fast local Colab SSD (`/content/hjepa_data_{DATASET_MODE}`).
 - Single clean `DATASET_MODE` selector: defaults to `"pusht_full"` (original 18,487-episode `quentinll/lewm-pusht` + `jepa-world-models/h-jepa`, `CLIP_START_STRIDE = 1`, `EVAL_NUM_TASKS = 50`) for full training; switch to `"pusht5k"` (`Hanifanrn/pusht-5k`) for a fast 5,000-episode test/prototype run (stored in a separate SSD folder so switching modes never collides).
 - Full training runs 100% of steps per epoch by default (`TRAIN_STEPS_PER_EPOCH = "all"`, `VAL_STEPS_PER_EPOCH = "all"`). To verify end-to-end before a long run, set `MAX_EPOCHS = 1`, `TRAIN_STEPS_PER_EPOCH = 100`, `VAL_STEPS_PER_EPOCH = 10`, `EVAL_NUM_TASKS = 2`, `PROBE_MAX_EPISODES = 8` and click **Run All** (auto-isolated into `*_s100/`).
-- Arm 1a notebooks (`1a_lewm.ipynb`, `1a_baseline_l2.ipynb`, `1a_baseline_l3.ipynb`) default to `TRAIN_FROM_SCRATCH = False` (downloads official pretrained checkpoint + `normalizer.pt` from `jepa-world-models/h-jepa`, 0 training compute). Arm 5 (`5_every_step_replan_l2.ipynb`) omits the training cell entirely and reuses Arm 6's checkpoint on Google Drive.
+- Official Arm 1a notebooks (`04_baseline_l2.ipynb`, `07_baseline_l3.ipynb`, `12_baseline_lewm_l1.ipynb`) default to `TRAIN_FROM_SCRATCH = False` (downloads official pretrained checkpoint + `normalizer.pt` from `jepa-world-models/h-jepa`, 0 training compute). `02_every_step_replan_l2.ipynb` omits the training cell entirely and reuses `01_nadijepa_l2.ipynb`'s checkpoint on Google Drive.
 - Regenerate or check notebook sync at any time with `uv run python scripts/generate_notebooks.py --check`.
 
 For manual CLI runs on Colab:
