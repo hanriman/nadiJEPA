@@ -1,0 +1,588 @@
+"""Unit & integration tests for strict fail-loud resumable training and split Kaggle train/eval workflows."""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import lightning as pl
+import pytest
+import stable_pretraining as spt
+import torch
+import torch.nn as nn
+from lightning.pytorch.callbacks import Callback
+from torch.utils.data import DataLoader
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(ROOT / "h_jepa") not in sys.path:
+    sys.path.insert(0, str(ROOT / "h_jepa"))
+
+from main_hjepa import GradClipModule, ResumableManager  # noqa: E402
+from scripts.notebook_runner import ExperimentRunner  # noqa: E402
+from utils import (  # noqa: E402
+    GracefulSessionStop,
+    ModelObjectCallBack,
+    RESUME_FINGERPRINT_FILENAME,
+    ResumeCheckpoint,
+    RouterThresholdCalibrationCallback,
+    TRAIN_STATUS_FILENAME,
+    peek_resume_checkpoint_meta,
+    validate_resume_fingerprint,
+    write_resume_fingerprint,
+    write_train_status,
+)
+
+
+class _ToyDataset(torch.utils.data.Dataset):
+    def __init__(self, n: int = 40, seed: int = 0):
+        gen = torch.Generator().manual_seed(seed)
+        self.x = torch.randn(n, 4, generator=gen)
+        self.y = torch.randn(n, 2, generator=gen)
+
+    def __len__(self):
+        return len(self.x)
+
+    def __getitem__(self, i):
+        return {"x": self.x[i], "y": self.y[i]}
+
+
+def _make_toy_module():
+    torch.manual_seed(123)
+    model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+
+    def fwd(self, batch, stage):
+        pred = self.model(batch["x"])
+        return {"loss": ((pred - batch["y"]) ** 2).mean()}
+
+    def sched(optimizer, module):
+        total = int(module.trainer.estimated_stepping_batches)
+        return spt.optim.create_scheduler(
+            optimizer,
+            {
+                "type": "LinearWarmupCosineAnnealingLR",
+                "warmup_steps": max(1, round(0.1 * total)),
+                "max_steps": total,
+            },
+            module,
+        )
+
+    opt = {
+        "model_opt": {
+            "modules": "model",
+            "optimizer": {"type": "AdamW", "lr": 1e-2},
+            "scheduler": sched,
+            "interval": "step",
+        }
+    }
+    return GradClipModule(model=model, forward=fwd, optim=opt)
+
+
+class _TraceCallback(Callback):
+    def __init__(self):
+        self.events: list[tuple] = []
+
+    def on_train_start(self, trainer, pl_module):
+        self.events.append(("start", int(trainer.current_epoch), int(trainer.global_step)))
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        lr = float(trainer.optimizers[0].param_groups[0]["lr"])
+        self.events.append(("batch", int(trainer.current_epoch), int(batch_idx), int(trainer.global_step), round(lr, 6)))
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        self.events.append(("ep_end", int(trainer.current_epoch), int(trainer.global_step)))
+
+
+class _HardKillAfterStep(Exception):
+    pass
+
+
+class _HardKillCallback(Callback):
+    def __init__(self, target_step: int):
+        self.target_step = target_step
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        if int(trainer.global_step) >= self.target_step:
+            raise _HardKillAfterStep("simulated disconnect")
+
+
+def _make_fp(
+    *,
+    gpu_name: str = "NVIDIA L4",
+    gpu_count: int = 1,
+    precision: str = "bf16-mixed",
+    mamba_backend: str = "pytorch",
+    global_batch_size: int = 128,
+    clip_start_stride: int = 5,
+    max_epochs: int = 10,
+    seed: int = 42,
+) -> dict:
+    return {
+        "gpu_name": gpu_name,
+        "gpu_count": gpu_count,
+        "precision": precision,
+        "mamba_backend": mamba_backend,
+        "global_batch_size": global_batch_size,
+        "clip_start_stride": clip_start_stride,
+        "max_epochs": max_epochs,
+        "seed": seed,
+    }
+
+
+def test_fingerprint_validation_fails_loud_on_gpu_or_schedule_mismatch():
+    base = _make_fp()
+    # Exact match passes
+    validate_resume_fingerprint(base, dict(base))
+
+    # GPU mismatch (L4 -> T4) fails loud
+    with pytest.raises(RuntimeError, match="GPU/precision mixing on resume is disabled"):
+        validate_resume_fingerprint(base, _make_fp(gpu_name="Tesla T4", precision="16-mixed"))
+
+    # Device count mismatch fails loud
+    with pytest.raises(RuntimeError, match="gpu_count"):
+        validate_resume_fingerprint(base, _make_fp(gpu_count=2))
+
+    # max_epochs mismatch fails loud with cosine LR hint
+    with pytest.raises(RuntimeError, match="LinearWarmupCosineAnnealingLR"):
+        validate_resume_fingerprint(base, _make_fp(max_epochs=6))
+
+    # clip_start_stride / global_batch_size / seed mismatch fails loud
+    with pytest.raises(RuntimeError, match="clip_start_stride"):
+        validate_resume_fingerprint(base, _make_fp(clip_start_stride=1))
+    with pytest.raises(RuntimeError, match="global_batch_size"):
+        validate_resume_fingerprint(base, _make_fp(global_batch_size=64))
+    with pytest.raises(RuntimeError, match="seed"):
+        validate_resume_fingerprint(base, _make_fp(seed=43))
+
+
+def test_runner_rejects_auto_and_validates_fresh_vs_require_before_download(tmp_path: Path):
+    # "auto" is strictly forbidden
+    for bad_mode in ("auto", "overwrite", "invalid"):
+        with pytest.raises(ValueError, match="auto is disabled"):
+            ExperimentRunner(
+                platform="colab",
+                env="pusht",
+                arm="6_nadijepa_l2",
+                repo_dir=ROOT,
+                resume_mode=bad_mode,
+                work_root=tmp_path / "work",
+                project_out_dir=tmp_path / "drive",
+            )
+
+    hw_l4 = {"gpu_name": "NVIDIA L4", "gpu_count": 1, "precision": "bf16-mixed", "mamba_backend": "pytorch"}
+    hw_t4 = {"gpu_name": "Tesla T4", "gpu_count": 1, "precision": "16-mixed", "mamba_backend": "pytorch"}
+
+    # 1) Fresh mode on clean dir passes
+    r_fresh = ExperimentRunner(
+        platform="colab",
+        env="pusht",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="pusht_full",
+        max_epochs=10,
+        resume_mode="fresh",
+        work_root=tmp_path / "work",
+        project_out_dir=tmp_path / "drive",
+    )
+    res_fresh = r_fresh.validate_resume_state(hardware_info=hw_l4)
+    assert res_fresh["action"] == "fresh"
+
+    # 2) Require mode on empty dir fails loud BEFORE download
+    r_req = ExperimentRunner(
+        platform="colab",
+        env="pusht",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="pusht_full",
+        max_epochs=10,
+        resume_mode="require",
+        work_root=tmp_path / "work",
+        project_out_dir=tmp_path / "drive",
+    )
+    with pytest.raises(RuntimeError, match="no resume checkpoint was found"):
+        r_req.validate_resume_state(hardware_info=hw_l4)
+
+    # Create last.ckpt without fingerprint -> require fails loud
+    last_ckpt = r_req.run_dir / "lightning_resume" / "last.ckpt"
+    last_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    last_ckpt.write_bytes(b"dummy-ckpt")
+    with pytest.raises(RuntimeError, match="resume_fingerprint.json is missing"):
+        r_req.validate_resume_state(hardware_info=hw_l4)
+
+    # Write L4 fingerprint -> fresh now fails loud (protects against accidental overwrite!)
+    write_resume_fingerprint(r_req.run_dir, _make_fp(max_epochs=10))
+    write_train_status(r_req.run_dir, status="paused", epoch=2, global_step=8520, max_epochs=10, reason="max_session_epochs", boundary="epoch_end")
+    with pytest.raises(RuntimeError, match="Refusing to overwrite prior training progress"):
+        r_fresh.validate_resume_state(hardware_info=hw_l4)
+
+    # Require on T4 fails loud (no GPU mixing!)
+    with pytest.raises(RuntimeError, match="Mixing GPUs/precisions on resume is disabled"):
+        r_req.validate_resume_state(hardware_info=hw_t4)
+
+    # Require on L4 with changed max_epochs fails loud
+    r_bad_ep = ExperimentRunner(
+        platform="colab",
+        env="pusht",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="pusht_full",
+        max_epochs=6,
+        resume_mode="require",
+        work_root=tmp_path / "work",
+        project_out_dir=tmp_path / "drive",
+    )
+    with pytest.raises(RuntimeError, match="Keep MAX_EPOCHS fixed to 10"):
+        r_bad_ep.validate_resume_state(hardware_info=hw_l4)
+
+    # Require on matching L4 succeeds!
+    res_ok = r_req.validate_resume_state(hardware_info=hw_l4)
+    assert res_ok["action"] == "resume"
+
+    # Paused Colab run skips eval_and_xray and package_and_summarize cleanly without crashing
+    assert r_req.is_training_paused() is True
+    assert r_req.eval_and_xray() == (None, None, None)
+    assert r_req.package_and_summarize(session_start_time=time.time(), session_start_str="2026-12-08 00:00:00") is None
+
+    # Once completed with final *_object.ckpt, validate_resume_state reports "completed"
+    (r_req.run_dir / f"{r_req.model_name}_object.ckpt").write_bytes(b"final-model")
+    write_train_status(r_req.run_dir, status="completed", epoch=10, global_step=42600, max_epochs=10, boundary="completed")
+    res_done = r_req.validate_resume_state(hardware_info=hw_l4)
+    assert res_done["action"] == "completed"
+    assert r_req.is_training_paused() is False
+
+
+def test_kaggle_train_and_eval_split_restore_and_pre_download_checks(tmp_path: Path):
+    hw_kag = {"gpu_name": "Tesla T4", "gpu_count": 2, "precision": "16-mixed", "mamba_backend": "pytorch"}
+
+    # Build a simulated Kaggle Version 1 output dataset root
+    kaggle_ds_root = tmp_path / "kaggle_input" / "nadijepa-fourroom-train-v1"
+    seed_dir = kaggle_ds_root / "ckpts" / "fourroom" / "fourroom_6_nadijepa_l2" / "seed42"
+    (seed_dir / "lightning_resume").mkdir(parents=True, exist_ok=True)
+    (seed_dir / "lightning_resume" / "last.ckpt").write_bytes(b"kag-last-ckpt")
+    (seed_dir / "normalizer.pt").write_bytes(b"norm")
+    (seed_dir / "config.yaml").write_text("seed: 42\n")
+    write_resume_fingerprint(
+        seed_dir,
+        _make_fp(gpu_name="Tesla T4", gpu_count=2, precision="16-mixed", max_epochs=7, clip_start_stride=5),
+    )
+    write_train_status(seed_dir, status="paused", epoch=4, global_step=6120, max_epochs=7, reason="max_session_minutes", boundary="mid_epoch")
+
+    # 1) Fresh + RESUME_FROM_KAGGLE_INPUT fails loud
+    r_bad = ExperimentRunner(
+        platform="kaggle",
+        mode="train",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        resume_mode="fresh",
+        resume_from_kaggle_input=str(kaggle_ds_root),
+        work_root=tmp_path / "kag_work_bad",
+    )
+    with pytest.raises(RuntimeError, match="cannot be used with RESUME_FROM_KAGGLE_INPUT"):
+        r_bad.validate_resume_state(hardware_info=hw_kag)
+
+    # 2) Require without RESUME_FROM_KAGGLE_INPUT fails loud
+    r_missing = ExperimentRunner(
+        platform="kaggle",
+        mode="train",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        resume_mode="require",
+        resume_from_kaggle_input=None,
+        work_root=tmp_path / "kag_work_missing",
+    )
+    with pytest.raises(RuntimeError, match="requires RESUME_FROM_KAGGLE_INPUT"):
+        r_missing.validate_resume_state(hardware_info=hw_kag)
+
+    # 3) Require with dataset root auto-resolves nested ckpts/fourroom/.../seed42 & copies lightning_resume/last.ckpt
+    r_train_s2 = ExperimentRunner(
+        platform="kaggle",
+        mode="train",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        resume_mode="require",
+        max_session_minutes=660,
+        resume_from_kaggle_input=str(kaggle_ds_root),
+        work_root=tmp_path / "kag_work_s2",
+    )
+    chk = r_train_s2.validate_resume_state(hardware_info=hw_kag)
+    assert chk["action"] == "resume"
+    r_train_s2._copy_kaggle_input_artifacts()
+    assert (r_train_s2.run_dir / "lightning_resume" / "last.ckpt").read_bytes() == b"kag-last-ckpt"
+    assert (r_train_s2.run_dir / RESUME_FINGERPRINT_FILENAME).is_file()
+    assert (r_train_s2.run_dir / "normalizer.pt").is_file()
+    assert (r_train_s2.run_dir / TRAIN_STATUS_FILENAME).is_file()
+    cmd, _ = r_train_s2.build_train_command(n_gpus=2)
+    assert "resume_mode=require" in cmd
+    assert "max_session_minutes=660.0" in cmd
+
+    # 4) Kaggle eval notebook fails loud if input only has paused last.ckpt (no final *_object.ckpt)
+    r_eval = ExperimentRunner(
+        platform="kaggle",
+        mode="eval",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        resume_from_kaggle_input=str(kaggle_ds_root),
+        work_root=tmp_path / "kag_eval_work",
+    )
+    with pytest.raises(RuntimeError, match="No final \\*_object.ckpt found"):
+        r_eval.validate_resume_state(hardware_info=hw_kag)
+
+    # Add final *_object.ckpt -> eval validation passes & copies final ckpt (works for Arm 5 too!)
+    (seed_dir / "fourroom_6_nadijepa_l2_object.ckpt").write_bytes(b"final-fourroom-model")
+    ev_chk = r_eval.validate_resume_state(hardware_info=hw_kag)
+    assert ev_chk["action"] == "eval_restore"
+    r_eval._copy_kaggle_input_artifacts()
+    assert (r_eval.run_dir / "fourroom_6_nadijepa_l2_object.ckpt").read_bytes() == b"final-fourroom-model"
+
+    r_eval_arm5 = ExperimentRunner(
+        platform="kaggle",
+        mode="eval",
+        env="fourroom",
+        arm="5_every_step_replan_l2",
+        repo_dir=ROOT,
+        resume_from_kaggle_input=str(kaggle_ds_root),
+        work_root=tmp_path / "kag_eval_arm5",
+    )
+    assert r_eval_arm5.validate_resume_state(hardware_info=hw_kag)["action"] == "eval_restore"
+
+    # Official 1a eval without input uses official pretrained ckpt; with input evaluates scratch ckpt
+    r_eval_1a_off = ExperimentRunner(
+        platform="kaggle",
+        mode="eval",
+        env="fourroom",
+        arm="1a_baseline_l2",
+        repo_dir=ROOT,
+        work_root=tmp_path / "kag_eval_1a_off",
+    )
+    assert r_eval_1a_off.is_official_1a is True
+    assert r_eval_1a_off.validate_resume_state()["action"] == "eval_official"
+
+
+def test_mid_epoch_hard_kill_and_resume_exact_lr_continuity(tmp_path: Path):
+    run_dir = tmp_path / "mid_epoch_run"
+    rf = run_dir / "lightning_resume" / "last.ckpt"
+    spt.set(cache_dir=str(run_dir / "spt"), requeue_checkpoint=False)
+
+    # Session 1: hard kill right after step 3 of 5 in epoch 0 (max_epochs=2 -> 10 total steps)
+    tr1 = _TraceCallback()
+    t1 = pl.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        callbacks=[
+            ModelObjectCallBack(run_dir, "toy", epoch_interval=1),
+            ResumeCheckpoint(rf, every_n=3, every_n_minutes=0),
+            _HardKillCallback(3),
+            tr1,
+        ],
+    )
+    dm1 = spt.data.DataModule(
+        train=DataLoader(_ToyDataset(), batch_size=8, shuffle=False),
+        val=DataLoader(_ToyDataset(), batch_size=8, shuffle=False),
+    )
+    with pytest.raises(_HardKillAfterStep):
+        ResumableManager(resume_file=None, trainer=t1, module=_make_toy_module(), data=dm1, seed=42)()
+
+    assert rf.is_file()
+    assert not (run_dir / "toy_object.ckpt").exists()  # No premature final ckpt!
+    meta = peek_resume_checkpoint_meta(rf)
+    assert meta["epoch"] == 0 and meta["global_step"] == 3 and meta["current_batch_processed"] == 3
+
+    # Session 2: resume from mid-epoch last.ckpt to completion
+    tr2 = _TraceCallback()
+    t2 = pl.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        callbacks=[
+            ModelObjectCallBack(run_dir, "toy", epoch_interval=1),
+            ResumeCheckpoint(rf, every_n=3, every_n_minutes=0),
+            tr2,
+        ],
+    )
+    dm2 = spt.data.DataModule(
+        train=DataLoader(_ToyDataset(), batch_size=8, shuffle=False),
+        val=DataLoader(_ToyDataset(), batch_size=8, shuffle=False),
+    )
+    ResumableManager(resume_file=rf, trainer=t2, module=_make_toy_module(), data=dm2, seed=42)()
+
+    # Exact continuation: epoch 0 batches 3, 4 (steps 4, 5) then epoch 1 batches 0..4 (steps 6..10)
+    batches_s2 = [e for e in tr2.events if e[0] == "batch"]
+    assert [(b[1], b[2], b[3]) for b in batches_s2] == [
+        (0, 3, 4),
+        (0, 4, 5),
+        (1, 0, 6),
+        (1, 1, 7),
+        (1, 2, 8),
+        (1, 3, 9),
+        (1, 4, 10),
+    ]
+    # Monotonic cosine LR decay across the resume seam
+    lrs_s1 = [e[4] for e in tr1.events if e[0] == "batch"]
+    lrs_s2 = [e[4] for e in batches_s2]
+    assert lrs_s2[0] < lrs_s1[-1]
+    assert lrs_s2[-1] == pytest.approx(0.0, abs=1e-6)
+    assert (run_dir / "toy_epoch_1_object.ckpt").is_file()
+    assert (run_dir / "toy_epoch_2_object.ckpt").is_file()
+    assert (run_dir / "toy_object.ckpt").is_file()
+
+    # Session 3: re-running after completion executes 0 batches
+    tr3 = _TraceCallback()
+    t3 = pl.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        callbacks=[
+            ModelObjectCallBack(run_dir, "toy", epoch_interval=1),
+            ResumeCheckpoint(rf, every_n=3, every_n_minutes=0),
+            tr3,
+        ],
+    )
+    dm3 = spt.data.DataModule(
+        train=DataLoader(_ToyDataset(), batch_size=8, shuffle=False),
+        val=DataLoader(_ToyDataset(), batch_size=8, shuffle=False),
+    )
+    ResumableManager(resume_file=rf, trainer=t3, module=_make_toy_module(), data=dm3, seed=42)()
+    assert [e for e in tr3.events if e[0] == "batch"] == []
+
+
+def test_per_session_max_session_epochs_and_max_session_minutes_pause_resume(tmp_path: Path):
+    # 1) Per-session MAX_SESSION_EPOCHS = 2 across MAX_EPOCHS = 4 (unchanged across sessions!)
+    run_dir = tmp_path / "epoch_budget_run"
+    rf = run_dir / "lightning_resume" / "last.ckpt"
+    spt.set(cache_dir=str(run_dir / "spt"), requeue_checkpoint=False)
+
+    tr1 = _TraceCallback()
+    t1 = pl.Trainer(
+        max_epochs=4,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        callbacks=[
+            ModelObjectCallBack(run_dir, "m", epoch_interval=1),
+            ResumeCheckpoint(rf, every_n=0, every_n_minutes=0, max_session_epochs=2),
+            tr1,
+        ],
+    )
+    with pytest.raises(GracefulSessionStop) as exc1:
+        ResumableManager(
+            resume_file=None,
+            trainer=t1,
+            module=_make_toy_module(),
+            data=spt.data.DataModule(train=DataLoader(_ToyDataset(), batch_size=8), val=DataLoader(_ToyDataset(), batch_size=8)),
+            seed=42,
+        )()
+    assert exc1.value.reason == "max_session_epochs"
+    assert exc1.value.boundary == "epoch_end"
+    assert exc1.value.epoch == 2
+    assert (run_dir / "m_epoch_1_object.ckpt").is_file()
+    assert (run_dir / "m_epoch_2_object.ckpt").is_file()
+    assert not (run_dir / "m_object.ckpt").exists()  # Must NOT save premature final ckpt!
+
+    # Session 2: keep max_session_epochs=2 unchanged -> finishes epochs 2 & 3 (4/4 total) and saves final ckpt!
+    tr2 = _TraceCallback()
+    t2 = pl.Trainer(
+        max_epochs=4,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        callbacks=[
+            ModelObjectCallBack(run_dir, "m", epoch_interval=1),
+            ResumeCheckpoint(rf, every_n=0, every_n_minutes=0, max_session_epochs=2),
+            tr2,
+        ],
+    )
+    ResumableManager(
+        resume_file=rf,
+        trainer=t2,
+        module=_make_toy_module(),
+        data=spt.data.DataModule(train=DataLoader(_ToyDataset(), batch_size=8), val=DataLoader(_ToyDataset(), batch_size=8)),
+        seed=42,
+    )()
+    epochs_s2 = sorted({e[1] for e in tr2.events if e[0] == "batch"})
+    assert epochs_s2 == [2, 3]
+    assert (run_dir / "m_epoch_4_object.ckpt").is_file()
+    assert (run_dir / "m_object.ckpt").is_file()
+
+    # 2) Wall-clock MAX_SESSION_MINUTES mid-epoch graceful pause
+    run_dir_min = tmp_path / "min_budget_run"
+    rf_min = run_dir_min / "lightning_resume" / "last.ckpt"
+    spt.set(cache_dir=str(run_dir_min / "spt"), requeue_checkpoint=False)
+    cb_min = ResumeCheckpoint(rf_min, every_n=0, every_n_minutes=0, max_session_minutes=1e-9)
+    t_min = pl.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        callbacks=[ModelObjectCallBack(run_dir_min, "tm", epoch_interval=1), cb_min],
+    )
+    with pytest.raises(GracefulSessionStop) as exc_min:
+        ResumableManager(
+            resume_file=None,
+            trainer=t_min,
+            module=_make_toy_module(),
+            data=spt.data.DataModule(train=DataLoader(_ToyDataset(), batch_size=8), val=DataLoader(_ToyDataset(), batch_size=8)),
+            seed=42,
+        )()
+    assert exc_min.value.reason == "max_session_minutes"
+    assert exc_min.value.boundary == "mid_epoch"
+    assert exc_min.value.global_step == 1
+    assert rf_min.is_file()
+    assert not (run_dir_min / "tm_object.ckpt").exists()
+
+
+def test_router_calibration_callback_skips_recalibration_on_resume():
+    # Minimal mock verifying on_train_start skips init calibration when global_step > 0 or state restored
+    calls: list[str] = []
+
+    class _CountingCal(RouterThresholdCalibrationCallback):
+        def _run_calibration(self, trainer, pl_module, tag: str):
+            calls.append(tag)
+            self.calibration_count += 1
+            return {2: 0.42}
+
+    cb = _CountingCal(train_dataset=_ToyDataset(16), batch_size=4, recalibrate_step=3)
+    dummy_mod = SimpleNamespace(model=SimpleNamespace(dynamic_chunking=True))
+
+    # Fresh start at step 0 -> runs init calibration once
+    cb.on_train_start(SimpleNamespace(global_step=0), dummy_mod)
+    assert calls == ["init"]
+    saved = cb.state_dict()
+    assert saved["initial_done"] is True and saved["recal_done"] is False
+
+    # Resume at step 2 (< recalibrate_step=3): must NOT re-run init, then runs recal at step 3
+    cb_resumed = _CountingCal(train_dataset=_ToyDataset(16), batch_size=4, recalibrate_step=3)
+    cb_resumed.load_state_dict(saved)
+    cb_resumed.on_train_start(SimpleNamespace(global_step=2), dummy_mod)
+    assert calls == ["init"]  # No duplicate init!
+    cb_resumed.on_train_batch_end(SimpleNamespace(global_step=3), dummy_mod, None, None, 2)
+    assert calls == ["init", "recal"]
+
+    # Resume at step 5 (>= recalibrate_step=3): skips BOTH init and recal
+    cb_late = _CountingCal(train_dataset=_ToyDataset(16), batch_size=4, recalibrate_step=3)
+    cb_late.on_train_start(SimpleNamespace(global_step=5), dummy_mod)
+    cb_late.on_train_batch_end(SimpleNamespace(global_step=6), dummy_mod, None, None, 5)
+    assert calls == ["init", "recal"]

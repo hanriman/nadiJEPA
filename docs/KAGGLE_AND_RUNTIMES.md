@@ -14,23 +14,30 @@ NadiJEPA is 100% runtime-agnostic: the exact same codebase and checkpoint format
 
 ---
 
-## 2. Running on Kaggle `T4 x2` with Official FourRoom Distractors (12 Per-Arm Notebooks, Ordered `01`–`12`)
+## 2. Running on Kaggle `T4 x2` with Official FourRoom Distractors (Split `train/` & `eval/` Notebooks)
 
-Run notebooks top-to-bottom from **[`notebooks/kaggle/fourroom/`](../notebooks/kaggle/fourroom/)** (`01_nadijepa_l2.ipynb` through `12_baseline_lewm_l1.ipynb`) — all backed by the shared stdlib-only runner [`scripts/notebook_runner.py`](../scripts/notebook_runner.py):
+Kaggle notebooks are split into dedicated training and evaluation folders under **[`notebooks/kaggle/fourroom/`](../notebooks/kaggle/fourroom/)** — **11 training notebooks** (`train/01_nadijepa_l2.ipynb` through `train/12_baseline_lewm_l1.ipynb`, excluding eval-only `02`) and **12 evaluation notebooks** (`eval/01_nadijepa_l2.ipynb` through `eval/12_baseline_lewm_l1.ipynb`) — all powered by [`scripts/notebook_runner.py`](../scripts/notebook_runner.py):
 
-1. **Create / import notebook on Kaggle:** Upload `notebooks/kaggle/fourroom/01_nadijepa_l2.ipynb` first.
-2. **Notebook Settings:**
+1. **Notebook Settings (both `train/` and `eval/`):**
    - **Accelerator:** `GPU T4 x2`
-   - **Internet:** `On` (no tokens or secrets required; public downloads from `jepa-world-models/h-jepa` proceed anonymously)
-3. **Why FourRoom Distractors on Kaggle:**
-   - The official full FourRoom Distractors dataset (`fourroom_tp35_d1.h5` **4.06 GB** + `fourroom_tp35_d1_val.h5` **0.16 GB** + `fourroom_tp35_cross2_goal75_n50_d1.pt` **0.57 GB**) fits natively inside Kaggle's fast local `/tmp` storage with zero subsetting and requires no MuJoCo/JAX dependencies.
-4. **Simple "Run All" Notebook Flow (5–6 Short Cells):**
-   - **Cell 1 (Edit Settings Here):** Clean per-arm config (`SEED`, `MAX_EPOCHS = 7`, `TRAIN_STEPS_PER_EPOCH = "all"`, `VAL_STEPS_PER_EPOCH = "all"`, `CLIP_START_STRIDE = 5`, `GLOBAL_BATCH_SIZE = 128`, `EVAL_NUM_TASKS = 50`, `THRESHOLD_MULTIPLIER = 1.0`, `PROBE_MAX_EPISODES = 40`). To run a ~2-minute end-to-end test, simply set `MAX_EPOCHS = 1`, `TRAIN_STEPS_PER_EPOCH = 100`, `VAL_STEPS_PER_EPOCH = 10`, `EVAL_NUM_TASKS = 2`, `PROBE_MAX_EPISODES = 8` and click **Run All** (partial step-capped runs auto-save into an isolated `*_s100` folder with `resume_every_n_steps=0` so they never overwrite full runs).
-   - **Cell 2 (Setup & Pre-Flight):** Clones/pulls repo, initializes `ExperimentRunner`, installs `uv`/`.venv`, and runs `uv run pytest tests/ -v`.
-   - **Cell 3 (Download Data):** Calls `runner.download_data()` → [`scripts/data/download_dataset.py`](../scripts/data/download_dataset.py) (verifies SHA-256; skips `fourroom_tp35_d1.h5` automatically on official Arm 1a / Arm 5).
-   - **Cell 4 (Train — omitted on Arm 5):** Calls `runner.train()` (`T4 x2` DDP, `GLOBAL_BATCH_SIZE = 128`, `16-mixed`, 30s VRAM polling). Official Arm 1a notebooks default `TRAIN_FROM_SCRATCH = False` (auto-skipped; 0 training compute).
-   - **Cell 5 (Eval & X-Ray):** Calls `runner.eval_and_xray()` (sharded 2-GPU FourRoom planning eval + `probe_latents.py` with `xy`/`distractor0_xy`/`min_distractor_dist` probes & distractor-teleport boundary immunity).
-   - **Cell 6 (Zip & Summary):** Calls `runner.package_and_summarize(...)` (lean `.zip` excluding `*_epoch_*_object.ckpt`, `last.ckpt`, `lightning_resume/*` + per-cell timing table).
+   - **Internet:** `On` (zero tokens or secrets required; public downloads from `jepa-world-models/h-jepa` proceed anonymously)
+2. **Why Split `train/` & `eval/` for Kaggle "Save & Run All (Commit)":**
+   - Kaggle commits have a hard **12-hour** wall-clock timeout. Every `train/` notebook sets **`MAX_SESSION_MINUTES = 660` (11h)** and **`RESUME_EVERY_N_MINUTES = 15`** so if a run exceeds 11h (e.g., dense `CLIP_START_STRIDE = 1`), it pauses cleanly before the 12h kill and commits `/kaggle/working/ckpts/.../lightning_resume/last.ckpt` + `resume_fingerprint.json` + `train_status.json`.
+   - **Session 1 (`train/`):** Keep `RESUME_MODE = "fresh"`, `RESUME_FROM_KAGGLE_INPUT = None`, and click **Save & Run All**.
+   - **Session 2+ (`train/`, if paused):** Attach the previous version's output under **Add Input**, set `RESUME_MODE = "require"` and `RESUME_FROM_KAGGLE_INPUT = "/kaggle/input/<prev-train-slug>"`, and click **Save & Run All**. Validation runs **before** downloading the 4.06 GB FourRoom HDF5 and fails loud if `last.ckpt` is missing or hardware/schedule parameters changed.
+   - **Evaluation (`eval/`):** Once `train/` reports `TRAINING COMPLETE`, attach its output to the matching `eval/<arm>.ipynb` notebook (skips downloading the 4.06 GB training HDF5, verifies `*_object.ckpt` **before** downloading val data, runs 2-GPU sharded Planning Eval + Offline Latent X-Ray, and writes the lean artifact `.zip`). For official pretrained Arm 1a baselines (`eval/04_baseline_l2.ipynb`, `eval/07_baseline_l3.ipynb`, `eval/12_baseline_lewm_l1.ipynb`), leave `RESUME_FROM_KAGGLE_INPUT = None` to download the official checkpoint directly (0 training compute).
+3. **Training Notebook Flow (`train/`, 5 Short Cells):**
+   - **Cell 1 (Edit Settings Here):** `SEED`, `MAX_EPOCHS = 7` (keep fixed across resumed sessions for exact cosine LR), `TRAIN_STEPS_PER_EPOCH = "all"`, `VAL_STEPS_PER_EPOCH = "all"`, `CLIP_START_STRIDE = 5`, `GLOBAL_BATCH_SIZE = 128`, `RESUME_MODE = "fresh" | "require"`, `RESUME_FROM_KAGGLE_INPUT`, `RESUME_EVERY_N_MINUTES = 15`, `MAX_SESSION_MINUTES = 660`, `MAX_SESSION_EPOCHS = None`.
+   - **Cell 2 (Setup & Pre-Flight):** Clones/pulls repo, initializes `ExperimentRunner(mode="train")`, sets up `uv`/`.venv`, and runs `uv run pytest tests/ -v`.
+   - **Cell 3 (Validate & Download Data):** Calls `runner.download_data()` → runs fail-loud pre-download resume/GPU check, restores Kaggle input artifacts (`lightning_resume/last.ckpt`, `resume_fingerprint.json`, `normalizer.pt`), and downloads official FourRoom Distractors (`fourroom_tp35_d1.h5` 4.06 GB).
+   - **Cell 4 (Train):** Calls `runner.train()` (`T4 x2` DDP, `GLOBAL_BATCH_SIZE = 128`, `16-mixed`, 15-min atomic resume saves, 30s VRAM polling).
+   - **Cell 5 (Commit Summary):** Calls `runner.summarize_train_session(...)` printing exact next-step instructions (`PAUSED` vs `COMPLETED`) and session timings.
+4. **Evaluation Notebook Flow (`eval/`, 5 Short Cells):**
+   - **Cell 1 (Edit Settings Here):** `SEED`, `RESUME_FROM_KAGGLE_INPUT`, `EVAL_NUM_TASKS = 50`, `THRESHOLD_MULTIPLIER = 1.0`, `PROBE_MAX_EPISODES = 40`.
+   - **Cell 2 (Setup & Pre-Flight):** Clones/pulls repo, initializes `ExperimentRunner(mode="eval")`, sets up `uv`/`.venv`, and runs `uv run pytest tests/ -v`.
+   - **Cell 3 (Verify & Download Val Data):** Verifies `*_object.ckpt` *before* downloading FourRoom val HDF5 + 50-task eval suite (skips training HDF5).
+   - **Cell 4 (Eval & X-Ray):** Sharded 2-GPU FourRoom planning eval + `probe_latents.py`.
+   - **Cell 5 (Zip & Summary):** Lean artifact `.zip` + per-cell timing summary.
 5. **What `ExperimentRunner` & the training loop enforce automatically:**
    - **`16-mixed` AMP gradient clipping parity:** `GradClipModule` in `h_jepa/main_hjepa.py` defers `clip_gradients()` into `on_before_optimizer_step()` whenever `GradScaler` is active so gradients are clipped *after* `scaler.unscale_()` rather than while scaled by `65536x`.
    - **Idempotent `uv` setup:** Guards `.venv` creation with `if not os.path.exists(self.venv_py):`.
@@ -52,13 +59,17 @@ Run notebooks top-to-bottom from **[`notebooks/kaggle/fourroom/`](../notebooks/k
 
 Run notebooks top-to-bottom from **[`notebooks/colab/pusht/`](../notebooks/colab/pusht/)** (same `01`–`12` filenames as Kaggle, powered by [`scripts/notebook_runner.py`](../scripts/notebook_runner.py), zero tokens required):
 
-- Mounts Google Drive in Cell 1 and stores all persistent checkpoints, eval metrics, Latent X-Ray reports, logs, and lean `.zip` archives under `/content/drive/MyDrive/Document/research/nadiJEPA` (`ckpts/` and `artifacts/`), while keeping `.h5` datasets on fast local Colab SSD (`/content/hjepa_data_{DATASET_MODE}`).
-- Single clean `DATASET_MODE` selector: defaults to `"pusht_full"` (original 18,487-episode `quentinll/lewm-pusht` + `jepa-world-models/h-jepa`, `EVAL_NUM_TASKS = 50`) for full training; switch to `"pusht5k"` (`Hanifanrn/pusht-5k`) for a fast 5,000-episode test/prototype run (stored in a separate SSD folder so switching modes never collides).
-- Compute-fair `CLIP_START_STRIDE` defaults: all `T1 = 32` arms (`01, 03, 05, 06, 08–11`) default to **`CLIP_START_STRIDE = 5`** (with `ep % 5` phase rotation in `HDF5Dataset`, giving `32/5 = 6.4` ViT frame-passes/raw frame/epoch vs. original H-JEPA's `7/1 = 7.0`—**5× faster** and ~6–9.5h on `A100 80 GB`), while Arm 1a (`04, 07, 12`, `T1 = 7`) defaults to `CLIP_START_STRIDE = 1`.
-- **Lean Push-T Colab Matrix:** You only need **2 paid A100 training runs** (`01_nadijepa_l2.ipynb` + `03_varclip_l2.ipynb`) plus **free evals** (`02_every_step_replan_l2.ipynb`, `04_baseline_l2.ipynb`, `12_baseline_lewm_l1.ipynb`, and `THRESHOLD_MULTIPLIER = 0.8, 1.25` slider sweeps); run `L=3` depth scaling and 1-seed ablations (`05`–`11`) on FourRoom using free Kaggle `T4 x2`.
-- Full training runs 100% of steps per epoch by default (`TRAIN_STEPS_PER_EPOCH = "all"`, `VAL_STEPS_PER_EPOCH = "all"`). To verify end-to-end before a long run, set `MAX_EPOCHS = 1`, `TRAIN_STEPS_PER_EPOCH = 100`, `VAL_STEPS_PER_EPOCH = 10`, `EVAL_NUM_TASKS = 2`, `PROBE_MAX_EPISODES = 8` and click **Run All** (auto-isolated into `*_s100/`).
+- Mounts Google Drive in Cell 1 (fails loud if `/content/drive/MyDrive` is not mounted) and stores all persistent checkpoints, eval metrics, Latent X-Ray reports, session logs, and lean `.zip` archives under `/content/drive/MyDrive/Document/research/nadiJEPA` (`ckpts/` and `artifacts/`), while keeping `.h5` datasets on fast local Colab SSD (`/content/hjepa_data_{DATASET_MODE}`).
+- **Strict Same-GPU Multi-Session Resume (No GPU Mixing, Validated Before Download):**
+  - Keep `MAX_EPOCHS` fixed to the final target (`10` for Push-T NadiJEPA/VarClip, `9` for Push-T H-JEPA) across every session to preserve the exact `LinearWarmupCosineAnnealingLR` schedule.
+  - Control per-session duration with `MAX_SESSION_EPOCHS` (per-session count, e.g. `MAX_SESSION_EPOCHS = 2` for ~6.4h `L4` chunks — leave it as `2` every session!) and/or `MAX_SESSION_MINUTES`; `RESUME_EVERY_N_MINUTES = 15` saves atomic Drive checkpoints in the background so unexpected disconnects lose ≤15 min.
+  - **Session 1:** `RESUME_MODE = "fresh"` (fails loud *before* downloading data if checkpoints already exist in `RUN_DIR`, preventing accidental overwrite).
+  - **Session 2+:** Switch to `RESUME_MODE = "require"` and reconnect to the **same GPU type** (`L4` → `L4`, `T4` → `T4`). Pre-download validation checks `lightning_resume/last.ckpt` and `resume_fingerprint.json` (`gpu_name`, `gpu_count`, `precision`, `mamba_backend`, `global_batch_size`, `clip_start_stride`, `max_epochs`, `seed`) and fails loud before downloading Push-T on any mismatch.
+  - When a session pauses cleanly (`MAX_SESSION_EPOCHS` / `MAX_SESSION_MINUTES`), Cells 6–7 automatically skip Eval/Zip without error; once the final epoch finishes (`10/10`), it writes `{model_name}_object.ckpt` and runs Eval + X-Ray + Zip automatically (and re-running with `RESUME_MODE = "require"` after completion skips both training HDF5 download and training to resume chunked Eval directly).
+- Single clean `DATASET_MODE` selector: defaults to `"pusht_full"` (original 18,487-episode `quentinll/lewm-pusht` + `jepa-world-models/h-jepa`, `EVAL_NUM_TASKS = 50`) for full training; switch to `"pusht5k"` (`Hanifanrn/pusht-5k`) only for quick code smoke tests (stored in a separate SSD folder and isolated `*_s100` Drive folder so smoke runs never collide with full runs).
+- Compute-fair `CLIP_START_STRIDE` defaults: all `T1 = 32` arms (`01, 03, 05, 06, 08–11`) default to **`CLIP_START_STRIDE = 5`** (with `ep % 5` phase rotation in `HDF5Dataset`, giving `32/5 = 6.4` ViT frame-passes/raw frame/epoch vs. original H-JEPA's `7/1 = 7.0`—**5× faster**), while Arm 1a (`04, 07, 12`, `T1 = 7`) defaults to `CLIP_START_STRIDE = 1`.
 - Official Arm 1a notebooks (`04_baseline_l2.ipynb`, `07_baseline_l3.ipynb`, `12_baseline_lewm_l1.ipynb`) default to `TRAIN_FROM_SCRATCH = False` (downloads official pretrained checkpoint + `normalizer.pt` from `jepa-world-models/h-jepa`, 0 training compute). `02_every_step_replan_l2.ipynb` omits the training cell entirely and reuses `01_nadijepa_l2.ipynb`'s checkpoint on Google Drive.
-- Regenerate or check notebook sync at any time with `uv run python scripts/generate_notebooks.py --check`.
+- Regenerate or check sync across all 35 notebooks at any time with `uv run python scripts/generate_notebooks.py --check`.
 
 For manual CLI runs on Colab:
 

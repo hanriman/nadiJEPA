@@ -195,7 +195,7 @@ def test_calibration_clamp_recalibrate_and_checkpoint_roundtrip():
     trainer = SimpleNamespace(global_step=0, is_global_zero=True, logger=None, precision="32-true")
     opt = torch.optim.SGD(model.parameters(), lr=1e-2)
 
-    cb.on_fit_start(trainer, module)
+    cb.on_train_start(trainer, module)
     assert cb.calibration_count == 1
     tau_after_init = {lvl: float(model.get_dc_stage(lvl).tau.item()) for lvl in (2, 3)}
 

@@ -34,7 +34,11 @@ patch_size: 14
 encoder_scale: tiny
 dump_object: true
 save_every_n_epochs: 1
-resume_every_n_steps: 2000  # full-state resume checkpoint (0 = off), see utils.ResumeCheckpoint
+resume_mode: fresh              # fresh | require (strict fail-loud; no auto)
+resume_every_n_steps: 500       # full-state resume checkpoint step interval (0 = off)
+resume_every_n_minutes: 15      # full-state resume checkpoint wall-clock interval in min (0 = off)
+max_session_minutes: null       # optional graceful mid-epoch pause before timeout
+max_session_epochs: null        # optional clean epoch-boundary pause (keeps MAX_EPOCHS LR curve intact)
 trainer:
   max_epochs: 7
   devices: auto

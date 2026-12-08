@@ -384,7 +384,18 @@ def _run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = N
 
 
 class ExperimentRunner:
-    """Unified runner for all 12 Push-T (Colab) and 12 FourRoom (Kaggle) arm notebooks."""
+    """Unified runner for all Colab Push-T (12) and Kaggle FourRoom train/eval (11 + 12) notebooks."""
+
+    LOCKED_FINGERPRINT_KEYS = (
+        "gpu_name",
+        "gpu_count",
+        "precision",
+        "mamba_backend",
+        "global_batch_size",
+        "clip_start_stride",
+        "max_epochs",
+        "seed",
+    )
 
     def __init__(
         self,
@@ -402,6 +413,12 @@ class ExperimentRunner:
         clip_start_stride: int | None = None,
         global_batch_size: int = 128,
         skip_training: bool = False,
+        mode: str = "full",
+        resume_mode: str = "fresh",
+        resume_every_n_minutes: float = 15.0,
+        resume_every_n_steps: int = 500,
+        max_session_minutes: float | None = None,
+        max_session_epochs: int | None = None,
         eval_num_tasks: int = 50,
         threshold_multiplier: float = 1.0,
         probe_max_episodes: int = 40,
@@ -424,14 +441,39 @@ class ExperimentRunner:
             raise ValueError(f"Unsupported env={env!r}; expected one of {list(ARM_SPECS)}.")
         if arm not in ARM_SPECS[env]:
             raise ValueError(f"Unknown arm={arm!r} for env={env!r}.")
+        if mode not in ("full", "train", "eval"):
+            raise ValueError(f"Unsupported mode={mode!r}; expected 'full', 'train', or 'eval'.")
+        resume_mode_norm = str(resume_mode).strip().lower()
+        if resume_mode_norm not in ("fresh", "require"):
+            raise ValueError(
+                f"Unsupported RESUME_MODE={resume_mode!r}; expected 'fresh' or 'require' (auto is disabled)."
+            )
 
         self.platform = platform
         self.env = env
         self.arm = arm
+        self.mode = mode
         self.spec = ARM_SPECS[env][arm]
+        if self.mode == "train" and self.spec.arm_kind == "eval_only_arm5":
+            raise ValueError(
+                f"Arm {arm!r} is eval-only and cannot be run in mode='train'; use the eval notebook instead."
+            )
         self.repo_dir = Path(repo_dir)
         self.venv_py = self.repo_dir / ".venv" / "bin" / "python"
         self.seed = int(seed)
+        self.resume_mode = resume_mode_norm
+        self.resume_every_n_minutes = float(resume_every_n_minutes)
+        self.resume_every_n_steps = int(resume_every_n_steps)
+        self.max_session_minutes = (
+            None
+            if max_session_minutes is None or float(max_session_minutes) <= 0
+            else float(max_session_minutes)
+        )
+        self.max_session_epochs = (
+            None
+            if max_session_epochs is None or int(max_session_epochs) <= 0
+            else int(max_session_epochs)
+        )
 
         if env == "pusht":
             self.dataset_mode = dataset_mode or "pusht_full"
@@ -445,7 +487,12 @@ class ExperimentRunner:
             self.val_h5_name = "fourroom_tp35_d1_val.h5"
 
         self.train_from_scratch = bool(train_from_scratch)
-        self.is_official_1a = self.spec.arm_kind == "official_1a" and not self.train_from_scratch
+        self.resume_from_kaggle_input = resume_from_kaggle_input
+        self.is_official_1a = (
+            self.spec.arm_kind == "official_1a"
+            and not self.train_from_scratch
+            and not (self.mode == "eval" and bool(self.resume_from_kaggle_input))
+        )
         if self.is_official_1a and self.seed not in (42, 43, 44):
             raise ValueError(
                 f"Official H-JEPA checkpoints exist for seeds (42, 43, 44), got SEED={self.seed}."
@@ -471,25 +518,29 @@ class ExperimentRunner:
         self.prefetch_factor = prefetch_factor
         self.pin_memory = pin_memory
         self.drive_output_subdir = str(drive_output_subdir)
-        self.resume_from_kaggle_input = resume_from_kaggle_input
         self.use_wandb = bool(use_wandb)
         self.cell_timings: list[tuple[str, float]] = []
 
         # Resolve platform storage layout
         if platform == "colab":
             drive_root = Path("/content/drive/MyDrive")
-            is_colab = drive_root.exists()
+            is_colab_runtime = Path("/content").exists()
+            if project_out_dir is None and is_colab_runtime and not drive_root.exists():
+                raise RuntimeError(
+                    "Google Drive is not mounted at /content/drive/MyDrive! "
+                    "Run Cell 1 to mount Google Drive before continuing so checkpoints persist across sessions."
+                )
             self.work_root = (
                 Path(work_root)
                 if work_root is not None
-                else (Path("/content") if Path("/content").exists() else Path.cwd() / "_colab_local")
+                else (Path("/content") if is_colab_runtime else Path.cwd() / "_colab_local")
             )
             self.project_out_dir = (
                 Path(project_out_dir)
                 if project_out_dir is not None
                 else (
                     drive_root / self.drive_output_subdir
-                    if is_colab
+                    if drive_root.exists()
                     else Path.cwd() / "_colab_local" / self.drive_output_subdir
                 )
             )
@@ -532,7 +583,9 @@ class ExperimentRunner:
             if self.spec.arm_kind != "eval_only_arm5" and self.train_step_limit is not None:
                 base_name = f"{base_name}_s{self.train_step_limit}"
             self.model_name = base_name
-            self.skip_training = bool(skip_training or self.spec.arm_kind == "eval_only_arm5")
+            self.skip_training = bool(
+                skip_training or self.mode == "eval" or self.spec.arm_kind == "eval_only_arm5"
+            )
 
         self.run_dir = self.ckpt_store / self.env / self.model_name / f"seed{self.seed}"
 
@@ -547,12 +600,13 @@ class ExperimentRunner:
 
         print(f"=== {self.spec.title} ===")
         print(
-            f"platform={self.platform} | env={self.env} | arm={self.arm} | "
+            f"platform={self.platform} | mode={self.mode} | env={self.env} | arm={self.arm} | "
             f"dataset_mode={self.dataset_mode} | seed={self.seed}"
         )
         print(
             f"train_cfg={self.spec.train_cfg} | eval_cfg={self.spec.eval_cfg} | "
-            f"skip_training={self.skip_training} | official_1a={self.is_official_1a}"
+            f"skip_training={self.skip_training} | official_1a={self.is_official_1a} | "
+            f"resume_mode={self.resume_mode}"
         )
         print(f"DATA_DIR={self.data_dir}")
         print(f"RUN_DIR ={self.run_dir}")
@@ -618,9 +672,273 @@ class ExperimentRunner:
                 return
             _run(["uv", "run", "pytest", "tests/", "-v"], cwd=self.repo_dir)
 
+    def _probe_runtime_hardware(self) -> dict:
+        """Query GPU name, count, resolved precision, and resolved mamba backend via `.venv`."""
+        script = (
+            "import json, sys, torch; "
+            f"sys.path.insert(0, {str(self.repo_dir / 'h_jepa')!r}); "
+            f"prec = {self.precision!r}; "
+            "if prec.lower() == 'auto': "
+            "  if not torch.cuda.is_available(): prec = '32-true'\n"
+            "  else:\n"
+            "    maj, _ = torch.cuda.get_device_capability(0)\n"
+            "    prec = 'bf16-mixed' if (maj >= 8 and torch.cuda.is_bf16_supported(including_emulation=False)) else '16-mixed'\n"
+            f"is_nadi = {bool(self.spec.is_nadi)!r}; "
+            "if is_nadi:\n"
+            "  from models.mamba2_wrapper import resolve_mamba_backend\n"
+            f"  mb = resolve_mamba_backend({self.mamba_backend!r})\n"
+            "else:\n"
+            "  mb = 'none'\n"
+            "n = torch.cuda.device_count() if torch.cuda.is_available() else 0; "
+            "name = str(torch.cuda.get_device_name(0)) if n > 0 else 'cpu'; "
+            "print(json.dumps({'gpu_name': name, 'gpu_count': n, 'precision': prec, 'mamba_backend': mb}))"
+        )
+        out = subprocess.check_output([str(self.venv_py), "-c", script], text=True).strip()
+        return json.loads(out.splitlines()[-1])
+
+    def _resolve_kaggle_input_dir(self) -> Path:
+        assert self.resume_from_kaggle_input
+        src = Path(self.resume_from_kaggle_input)
+        if not src.exists():
+            raise FileNotFoundError(
+                f"RESUME_FROM_KAGGLE_INPUT path does not exist: {src}. "
+                "Attach your previous Kaggle notebook output under 'Add Input' and verify the path."
+            )
+        rel_seed = Path(self.env) / self.model_name / f"seed{self.seed}"
+        for candidate in (src / "ckpts" / rel_seed, src / rel_seed, src):
+            if candidate.is_dir():
+                if candidate != src or (candidate / "lightning_resume" / "last.ckpt").is_file() or any(
+                    candidate.glob("*_object.ckpt")
+                ):
+                    return candidate
+        return src
+
+    def _read_train_status(self, directory: Path | None = None) -> dict | None:
+        base = self.run_dir if directory is None else Path(directory)
+        p = base / "train_status.json"
+        if not p.is_file():
+            return None
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def _final_ckpt_candidates(self, directory: Path | None = None) -> list[Path]:
+        base = self.run_dir if directory is None else Path(directory)
+        if not base.is_dir():
+            return []
+        return sorted(p for p in base.glob("*_object.ckpt") if "_epoch_" not in p.name)
+
+    def _is_training_completed(self, directory: Path | None = None) -> bool:
+        base = self.run_dir if directory is None else Path(directory)
+        if not self._final_ckpt_candidates(base):
+            return False
+        st = self._read_train_status(base)
+        if st is not None:
+            return st.get("status") == "completed" and int(st.get("max_epochs", self.max_epochs)) == self.max_epochs
+        # Fallback if final *_object.ckpt exists without train_status.json (e.g. legacy/official ckpt)
+        return not (base / "lightning_resume" / "last.ckpt").is_file()
+
+    def is_training_paused(self) -> bool:
+        if self.skip_training:
+            return False
+        st = self._read_train_status(self.run_dir)
+        return bool(
+            st is not None
+            and st.get("status") == "paused"
+            and not self._final_ckpt_candidates(self.run_dir)
+        )
+
+    def _compare_fingerprints(self, saved_fp: dict, current_fp: dict, source_dir: Path) -> None:
+        mismatches: list[str] = []
+        for key in self.LOCKED_FINGERPRINT_KEYS:
+            if key not in saved_fp:
+                continue
+            if saved_fp[key] != current_fp.get(key):
+                mismatches.append(f"  - {key}: expected={saved_fp[key]!r}, current={current_fp.get(key)!r}")
+        if not mismatches:
+            return
+        hints: list[str] = []
+        hw_keys = ("gpu_name", "gpu_count", "precision", "mamba_backend")
+        if any(saved_fp.get(k) != current_fp.get(k) for k in hw_keys if k in saved_fp):
+            hints.append(
+                f"Mixing GPUs/precisions on resume is disabled. Reconnect to "
+                f"{saved_fp.get('gpu_name', '?')} ({saved_fp.get('gpu_count', '?')} device(s), "
+                f"precision={saved_fp.get('precision', '?')}) to resume this run."
+            )
+        if "max_epochs" in saved_fp and saved_fp.get("max_epochs") != current_fp.get("max_epochs"):
+            hints.append(
+                f"Keep MAX_EPOCHS fixed to {saved_fp['max_epochs']} to preserve the cosine LR schedule; "
+                "use MAX_SESSION_EPOCHS or MAX_SESSION_MINUTES to control per-session length."
+            )
+        hint_block = ("\n" + "\n".join(hints)) if hints else ""
+        raise RuntimeError(
+            f"[PRE-DOWNLOAD CHECK FAILED] Resume fingerprint mismatch in {source_dir}!\n"
+            + "\n".join(mismatches)
+            + hint_block
+        )
+
+    def validate_resume_state(self, *, hardware_info: dict | None = None) -> dict:
+        """Fail-loud pre-download check of checkpoint directory, RESUME_MODE, and GPU fingerprint."""
+        if self.skip_training:
+            if self.is_official_1a:
+                print("[PRE-DOWNLOAD CHECK] Official pretrained H-JEPA checkpoint will be downloaded.")
+                return {"action": "eval_official"}
+            if self.platform == "kaggle":
+                check_dir = (
+                    self._resolve_kaggle_input_dir()
+                    if self.resume_from_kaggle_input
+                    else self.run_dir
+                )
+                ckpts = self._final_ckpt_candidates(check_dir)
+                if not ckpts:
+                    raise RuntimeError(
+                        f"[PRE-DOWNLOAD CHECK FAILED] No final *_object.ckpt found in {check_dir}! "
+                        "Attach your completed Kaggle training notebook output and set RESUME_FROM_KAGGLE_INPUT."
+                    )
+                print(f"[PRE-DOWNLOAD CHECK PASSED] Eval checkpoint verified: {ckpts[-1]}")
+                return {"action": "eval_restore", "source_dir": str(check_dir), "ckpt": str(ckpts[-1])}
+            # Colab SKIP_TRAINING=True or eval_only_arm5
+            ckpts = self._final_ckpt_candidates(self.run_dir)
+            if not ckpts:
+                raise RuntimeError(
+                    f"[PRE-DOWNLOAD CHECK FAILED] No final *_object.ckpt found in {self.run_dir}! "
+                    + (
+                        "For Arm 5 (every_step_replan), train Arm 6 (01_nadijepa_l2.ipynb) first."
+                        if self.spec.arm_kind == "eval_only_arm5"
+                        else "Train the model first or set SKIP_TRAINING=False."
+                    )
+                )
+            print(f"[PRE-DOWNLOAD CHECK PASSED] Eval checkpoint verified: {ckpts[-1]}")
+            return {"action": "eval_local", "source_dir": str(self.run_dir), "ckpt": str(ckpts[-1])}
+
+        # Training mode: strict RESUME_MODE in ("fresh", "require")
+        local_last = self.run_dir / "lightning_resume" / "last.ckpt"
+        local_finals = self._final_ckpt_candidates(self.run_dir)
+
+        if self.resume_mode == "fresh":
+            if self.platform == "kaggle" and self.resume_from_kaggle_input:
+                raise RuntimeError(
+                    "[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='fresh' cannot be used with RESUME_FROM_KAGGLE_INPUT! "
+                    "Set RESUME_MODE='require' to resume from Kaggle input, or set RESUME_FROM_KAGGLE_INPUT=None."
+                )
+            existing = ([local_last] if local_last.is_file() else []) + local_finals
+            if existing:
+                rel_list = [str(p.relative_to(self.run_dir)) for p in existing]
+                raise RuntimeError(
+                    f"[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='fresh', but existing checkpoint(s) already "
+                    f"exist in {self.run_dir}: {rel_list}. Refusing to overwrite prior training progress! "
+                    "Set RESUME_MODE='require' to continue training, or delete that directory to start over."
+                )
+            print(f"🆕 [PRE-DOWNLOAD CHECK PASSED] RESUME_MODE='fresh' | Clean RUN_DIR={self.run_dir}")
+            return {"action": "fresh", "run_dir": str(self.run_dir)}
+
+        # RESUME_MODE == "require"
+        if self.platform == "kaggle":
+            if local_last.is_file():
+                check_dir = self.run_dir
+            elif self.resume_from_kaggle_input:
+                check_dir = self._resolve_kaggle_input_dir()
+            else:
+                raise RuntimeError(
+                    "[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='require' on Kaggle requires "
+                    "RESUME_FROM_KAGGLE_INPUT pointing to your previous training notebook's output "
+                    "(containing lightning_resume/last.ckpt and resume_fingerprint.json)!"
+                )
+        else:
+            check_dir = self.run_dir
+
+        last_ckpt = check_dir / "lightning_resume" / "last.ckpt"
+        fp_path = check_dir / "resume_fingerprint.json"
+        if not last_ckpt.is_file():
+            raise RuntimeError(
+                f"[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='require', but no resume checkpoint was found at "
+                f"{last_ckpt}! Double-check DRIVE_OUTPUT_SUBDIR, DATASET_MODE, SEED, and notebook arm "
+                "(or RESUME_FROM_KAGGLE_INPUT on Kaggle)."
+            )
+        if not fp_path.is_file():
+            raise RuntimeError(
+                f"[PRE-DOWNLOAD CHECK FAILED] RESUME_MODE='require', but {fp_path} is missing! "
+                "Refusing to assume GPU/schedule compatibility without a locked fingerprint."
+            )
+
+        saved_fp = json.loads(fp_path.read_text(encoding="utf-8"))
+        hw = hardware_info if hardware_info is not None else self._probe_runtime_hardware()
+        current_fp = {
+            "gpu_name": hw["gpu_name"],
+            "gpu_count": int(hw["gpu_count"]),
+            "precision": str(hw["precision"]),
+            "mamba_backend": str(hw["mamba_backend"]),
+            "global_batch_size": int(self.global_batch_size),
+            "clip_start_stride": int(self.clip_start_stride),
+            "max_epochs": int(self.max_epochs),
+            "seed": int(self.seed),
+        }
+        self._compare_fingerprints(saved_fp, current_fp, check_dir)
+
+        status_data = self._read_train_status(check_dir)
+        already_completed = self._is_training_completed(check_dir)
+        epoch_ckpts = sorted(p.name for p in check_dir.glob("*_epoch_*_object.ckpt"))
+        size_mb = last_ckpt.stat().st_size / (1024 * 1024)
+        print("=" * 68)
+        print("🔄 [PRE-DOWNLOAD CHECK PASSED] RESUME_MODE='require'")
+        print(f"  Source Dir  : {check_dir}")
+        print(f"  Resume Ckpt : {last_ckpt.name} ({size_mb:.1f} MiB)")
+        print(
+            f"  Locked GPU  : {saved_fp['gpu_name']} "
+            f"({saved_fp['gpu_count']} device(s), precision={saved_fp['precision']}, "
+            f"mamba={saved_fp['mamba_backend']})"
+        )
+        if status_data:
+            print(
+                f"  Last Status : {status_data.get('status')} | "
+                f"epoch={status_data.get('epoch')}/{status_data.get('max_epochs')} | "
+                f"global_step={status_data.get('global_step')} | "
+                f"updated={status_data.get('updated_utc')}"
+            )
+        if epoch_ckpts:
+            print(f"  Epoch Ckpts : {epoch_ckpts}")
+        if already_completed:
+            print("  -> Training ALREADY COMPLETED! Will skip training HDF5 & jump straight to Eval.")
+        print("=" * 68)
+        return {
+            "action": "completed" if already_completed else "resume",
+            "source_dir": str(check_dir),
+            "fingerprint": saved_fp,
+            "status": status_data,
+        }
+
+    def _copy_kaggle_input_artifacts(self) -> None:
+        if self.platform != "kaggle" or not self.resume_from_kaggle_input:
+            return
+        src = self._resolve_kaggle_input_dir()
+        if src.resolve() == self.run_dir.resolve():
+            return
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        copied: list[str] = []
+        # Top-level run artifacts (checkpoints, config, normalizer, fingerprint, status)
+        for item in sorted(src.iterdir()):
+            if not item.is_file():
+                continue
+            dst = self.run_dir / item.name
+            if not dst.exists():
+                shutil.copy2(item, dst)
+                copied.append(item.name)
+        # Full lightning_resume/last.ckpt for multi-session training
+        src_resume = src / "lightning_resume" / "last.ckpt"
+        if src_resume.is_file():
+            dst_resume = self.run_dir / "lightning_resume" / "last.ckpt"
+            dst_resume.parent.mkdir(parents=True, exist_ok=True)
+            if not dst_resume.exists():
+                shutil.copy2(src_resume, dst_resume)
+                copied.append("lightning_resume/last.ckpt")
+        print(f"Restored Kaggle input artifacts from {src} -> {self.run_dir}: {copied}")
+
     def download_data(self) -> None:
-        """Symlink `DATA_DIR/ckpts -> CKPT_STORE` and download public dataset / eval assets."""
+        """Validate resume state BEFORE downloading, symlink ckpts, and download public dataset/eval assets."""
         with self.cell_timer("Dataset Download & Verification"):
+            check = self.validate_resume_state()
+
             self.data_dir.mkdir(parents=True, exist_ok=True)
             self.ckpt_store.mkdir(parents=True, exist_ok=True)
 
@@ -632,6 +950,10 @@ class ExperimentRunner:
             os.environ["HJEPA_HOME"] = str(self.data_dir)
             print(f"HJEPA_HOME={self.data_dir} (ckpts -> {self.ckpt_store})")
 
+            # Restore Kaggle input checkpoints/resume state BEFORE or alongside dataset download
+            self._copy_kaggle_input_artifacts()
+
+            skip_train_h5 = bool(self.skip_training or check.get("action") == "completed")
             dl_cmd = [
                 str(self.venv_py),
                 str(self.repo_dir / "scripts/data/download_dataset.py"),
@@ -650,18 +972,9 @@ class ExperimentRunner:
             ]
             if self.is_official_1a:
                 dl_cmd.extend(["--official-ckpt", self.spec.train_cfg])
-            if self.skip_training:
+            if skip_train_h5:
                 dl_cmd.append("--skip-train-h5")
             _run(dl_cmd, cwd=self.repo_dir)
-
-            if self.platform == "kaggle" and self.skip_training and self.resume_from_kaggle_input:
-                self.run_dir.mkdir(parents=True, exist_ok=True)
-                src = Path(self.resume_from_kaggle_input)
-                for item in src.iterdir():
-                    dst = self.run_dir / item.name
-                    if item.is_file() and not dst.exists():
-                        shutil.copy2(item, dst)
-                print(f"Restored artifacts from {src} -> {self.run_dir}")
 
     def build_train_command(self, n_gpus: int) -> tuple[list[str], dict[str, str]]:
         """Build the `main_hjepa.py` subprocess command and environment dict."""
@@ -738,9 +1051,16 @@ class ExperimentRunner:
         if self.spec.is_nadi:
             cmd.append(f"nadijepa.mamba_backend={self.mamba_backend}")
 
+        cmd.append(f"resume_mode={self.resume_mode}")
+        cmd.append(f"resume_every_n_steps={self.resume_every_n_steps}")
+        cmd.append(f"resume_every_n_minutes={self.resume_every_n_minutes}")
+        if self.max_session_minutes is not None:
+            cmd.append(f"max_session_minutes={self.max_session_minutes}")
+        if self.max_session_epochs is not None:
+            cmd.append(f"max_session_epochs={self.max_session_epochs}")
+
         if self.train_step_limit is not None:
             cmd.append(f"+trainer.limit_train_batches={self.train_step_limit}")
-            cmd.append("resume_every_n_steps=0")
         if self.val_step_limit is not None:
             cmd.append(f"+trainer.limit_val_batches={self.val_step_limit}")
 
@@ -754,9 +1074,18 @@ class ExperimentRunner:
                 print("skip_training=True -> skipping training.")
                 return
 
+            if self.resume_mode == "require" and self._is_training_completed(self.run_dir):
+                ckpts = self._final_ckpt_candidates(self.run_dir)
+                print(
+                    f"✅ Training already completed for {self.run_dir} "
+                    f"(final checkpoint: {ckpts[-1].name}) -> skipping directly to Eval."
+                )
+                return
+
             n_gpus = self.gpu_count()
             cmd, env = self.build_train_command(n_gpus)
             log_path = self.log_dir / "train.log"
+            session_ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
             print("Launching training subprocess ->", log_path)
             print("Command:", " ".join(cmd))
@@ -776,7 +1105,12 @@ class ExperimentRunner:
                     time.sleep(30)
                     elapsed_s = time.time() - t0
                     summaries = sorted(
-                        glob.glob(str(self.run_dir / "spt" / "runs" / "**" / "summary.json"), recursive=True)
+                        p
+                        for p in glob.glob(
+                            str(self.run_dir / "spt" / "runs" / "**" / "summary.json"),
+                            recursive=True,
+                        )
+                        if Path(p).stat().st_mtime >= t0 - 1.0
                     )
                     status = f"[{fmt_duration(elapsed_s)}] running..."
                     if summaries:
@@ -803,8 +1137,12 @@ class ExperimentRunner:
             print(f"Training exited with code {rc} in {fmt_duration(elapsed_total)}.")
 
             try:
-                if self.run_dir.exists() and log_path.resolve() != (self.run_dir / log_path.name).resolve():
-                    shutil.copy2(log_path, self.run_dir / log_path.name)
+                if self.run_dir.exists():
+                    if log_path.resolve() != (self.run_dir / log_path.name).resolve():
+                        shutil.copy2(log_path, self.run_dir / log_path.name)
+                    hist_dir = self.run_dir / "logs"
+                    hist_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(log_path, hist_dir / f"train_session_{session_ts}.log")
             except Exception:
                 pass
 
@@ -826,6 +1164,22 @@ class ExperimentRunner:
                     )
                 raise RuntimeError(f"Training failed with exit code {rc}")
 
+            st = self._read_train_status(self.run_dir)
+            if st and st.get("status") == "paused":
+                print("=" * 68)
+                print(
+                    f"⏸️  TRAINING PAUSED CLEANLY ({st.get('reason')}, boundary={st.get('boundary')}) "
+                    f"at epoch {st.get('epoch')}/{st.get('max_epochs')}, global_step={st.get('global_step')}."
+                )
+                print(f"   Resume checkpoint saved at: {self.run_dir / 'lightning_resume' / 'last.ckpt'}")
+                print("   Next session: reconnect to the SAME GPU, set RESUME_MODE = 'require', and Run All.")
+                print("=" * 68)
+            elif st and st.get("status") == "completed":
+                print(
+                    f"✅ TRAINING COMPLETED at epoch {st.get('epoch')}/{st.get('max_epochs')} "
+                    f"(global_step={st.get('global_step')})."
+                )
+
     def locate_final_ckpt(self) -> Path:
         ckpts = sorted(p for p in self.run_dir.glob("*_object.ckpt") if "_epoch_" not in p.name)
         assert ckpts, (
@@ -838,9 +1192,17 @@ class ExperimentRunner:
         )
         return ckpts[-1]
 
-    def eval_and_xray(self) -> tuple[Path, Path, Path]:
+    def eval_and_xray(self) -> tuple[Path | None, Path | None, Path | None]:
         """Run (sharded) planning evaluation + Offline 3-in-1 Latent X-Ray (`probe_latents.py`)."""
         with self.cell_timer("Planning Eval & Offline Latent X-Ray"):
+            if self.is_training_paused():
+                st = self._read_train_status(self.run_dir) or {}
+                print(
+                    f"⏸️  Skipping Eval & Latent X-Ray: training paused cleanly at "
+                    f"epoch {st.get('epoch')}/{st.get('max_epochs')} (step {st.get('global_step')}). "
+                    "Reconnect to the same GPU with RESUME_MODE='require' and click Run All to continue."
+                )
+                return None, None, None
             ckpt_path = self.locate_final_ckpt()
             print("Evaluating checkpoint:", ckpt_path)
 
@@ -991,39 +1353,87 @@ class ExperimentRunner:
             print("NadiJEPA Boundaries:", json.dumps(xray["nadijepa_boundaries"], indent=2))
             return ckpt_path, eval_out_dir, xray_out
 
+    def summarize_train_session(
+        self,
+        *,
+        session_start_time: float,
+        session_start_str: str,
+    ) -> dict | None:
+        """Print Kaggle training commit summary (paused vs completed) and cell timings."""
+        st = self._read_train_status(self.run_dir)
+        end_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        total_sec = time.time() - session_start_time
+        print("\n" + "=" * 68)
+        print(f"Run Dir       : {self.run_dir}")
+        print(f"Session Start : {session_start_str}")
+        print(f"Session End   : {end_str}")
+        if st and st.get("status") == "paused":
+            print(
+                f"Status        : ⏸️  PAUSED ({st.get('reason')}, boundary={st.get('boundary')}) "
+                f"at epoch {st.get('epoch')}/{st.get('max_epochs')}, step={st.get('global_step')}"
+            )
+            print("Next Step     : Attach this notebook's output as Input, set RESUME_MODE='require'")
+            print("                and RESUME_FROM_KAGGLE_INPUT='/kaggle/input/<this-notebook-slug>',")
+            print("                then click 'Save & Run All' to continue training.")
+        elif self._is_training_completed(self.run_dir):
+            final_ckpt = self.locate_final_ckpt()
+            print(f"Status        : ✅ TRAINING COMPLETE ({final_ckpt.name})")
+            print(
+                f"Next Step     : Attach this notebook's output to "
+                f"notebooks/kaggle/fourroom/eval/{self.spec.notebook_filename} to run Eval & X-Ray."
+            )
+        else:
+            print(f"Status        : {st.get('status') if st else 'unknown'}")
+        print("-" * 68)
+        for cell_name, cell_sec in self.cell_timings:
+            print(f"  {cell_name:<45s} {fmt_duration(cell_sec):>18s}")
+        print("-" * 68)
+        print(f"  {'TOTAL NOTEBOOK WALL TIME':<45s} {fmt_duration(total_sec):>18s}")
+        print("=" * 68)
+        return st
+
     def package_and_summarize(
         self,
         *,
         session_start_time: float,
         session_start_str: str,
         fraction_train_times: dict[str, float] | None = None,
-    ) -> Path:
+    ) -> Path | None:
         """Package lean artifact `.zip` and print session start/end + per-cell timing summary."""
-        with self.cell_timer("Zip Artifacts"):
-            self.locate_final_ckpt()
-            self.archive_dir.mkdir(parents=True, exist_ok=True)
-            zip_tag = "everystep_" if self.spec.arm_kind == "eval_only_arm5" else ""
-            zip_path = self.archive_dir / f"{self.model_name}_{zip_tag}seed{self.seed}_artifacts.zip"
-            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for p in sorted(self.run_dir.rglob("*")):
-                    if not p.is_file():
-                        continue
-                    rel = p.relative_to(self.run_dir).as_posix()
-                    # Exclude *_epoch_*_object.ckpt, last.ckpt, and lightning_resume/* from lean archive
-                    if "_epoch_" in p.name and p.name.endswith("_object.ckpt"):
-                        continue
-                    if (
-                        rel.startswith("lightning_resume/")
-                        or rel.endswith("/checkpoints/last.ckpt")
-                        or p.name == "last.ckpt"
-                    ):
-                        continue
-                    zf.write(p, arcname=rel)
-                for log_file in sorted(self.log_dir.glob("*.log")):
-                    if log_file.is_file():
-                        zf.write(log_file, arcname=f"logs/{log_file.name}")
+        zip_path: Path | None = None
+        if self.is_training_paused():
+            st = self._read_train_status(self.run_dir) or {}
+            print(
+                f"⏸️  Skipping artifact .zip: training paused at epoch "
+                f"{st.get('epoch')}/{st.get('max_epochs')} (step {st.get('global_step')}). "
+                f"Resume checkpoint is persisted at {self.run_dir / 'lightning_resume' / 'last.ckpt'}."
+            )
+        else:
+            with self.cell_timer("Zip Artifacts"):
+                self.locate_final_ckpt()
+                self.archive_dir.mkdir(parents=True, exist_ok=True)
+                zip_tag = "everystep_" if self.spec.arm_kind == "eval_only_arm5" else ""
+                zip_path = self.archive_dir / f"{self.model_name}_{zip_tag}seed{self.seed}_artifacts.zip"
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for p in sorted(self.run_dir.rglob("*")):
+                        if not p.is_file():
+                            continue
+                        rel = p.relative_to(self.run_dir).as_posix()
+                        # Exclude *_epoch_*_object.ckpt, last.ckpt, and lightning_resume/* from lean archive
+                        if "_epoch_" in p.name and p.name.endswith("_object.ckpt"):
+                            continue
+                        if (
+                            rel.startswith("lightning_resume/")
+                            or rel.endswith("/checkpoints/last.ckpt")
+                            or p.name == "last.ckpt"
+                        ):
+                            continue
+                        zf.write(p, arcname=rel)
+                    for log_file in sorted(self.log_dir.glob("*.log")):
+                        if log_file.is_file():
+                            zf.write(log_file, arcname=f"logs/{log_file.name}")
 
-            print(f"Saved lean artifact archive: {zip_path} ({zip_path.stat().st_size / 1e6:.1f} MB)")
+                print(f"Saved lean artifact archive: {zip_path} ({zip_path.stat().st_size / 1e6:.1f} MB)")
 
         end_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         total_sec = time.time() - session_start_time

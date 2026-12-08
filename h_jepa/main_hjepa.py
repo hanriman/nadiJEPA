@@ -16,12 +16,21 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from hjepa_utils import create_world_model, hjepa_forward, resolve_nadi_cfg
+from models.mamba2_wrapper import resolve_mamba_backend
 from utils import (
+    GracefulSessionStop,
     ModelObjectCallBack,
     DebugArtifactCleanupCallback,
     PlanningEvalCallback,
+    RESUME_FINGERPRINT_FILENAME,
     ResumeCheckpoint,
     RouterThresholdCalibrationCallback,
+    collect_training_fingerprint,
+    peek_resume_checkpoint_meta,
+    read_resume_fingerprint,
+    validate_resume_fingerprint,
+    write_resume_fingerprint,
+    write_train_status,
 )
 from final_probing_decoding_eval import FinalProbingDecodingEvalCallback
 from data import (
@@ -275,13 +284,95 @@ def _hjepa_training_forward(self, batch, stage, cfg):
     )
 
 
+def _resolve_trainer_devices(trainer_cfg: dict) -> int:
+    accel = str(trainer_cfg.get("accelerator", "auto")).lower()
+    if accel == "cpu" or not torch.cuda.is_available():
+        return 0
+    raw = trainer_cfg.get("devices", "auto")
+    if isinstance(raw, (list, tuple)):
+        return len(raw)
+    if str(raw).lower() == "auto":
+        return max(1, torch.cuda.device_count())
+    return max(0, int(raw))
+
+
 @hydra.main(version_base=None, config_path="config/train", config_name=None)
 def run(cfg):
     #########################
-    ##       dataset       ##
+    ##  resume guardrails  ##
     #########################
 
     _configure_runtime_performance()
+
+    rand_str = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
+    run_id = cfg.get("subdir") or rand_str
+    ckpt_root = Path(os.getenv("HJEPA_HOME", str(swm.data.utils.get_cache_dir()))) / "ckpts"
+    run_dir = ckpt_root / run_id
+    resume_file = run_dir / "lightning_resume" / "last.ckpt"
+    final_obj_ckpt = run_dir / f"{cfg.output_model_name}_object.ckpt"
+
+    resume_mode = str(cfg.get("resume_mode", "fresh")).strip().lower()
+    if resume_mode not in ("fresh", "require"):
+        raise ValueError(
+            f"Unsupported resume_mode={resume_mode!r}; expected 'fresh' or 'require' (auto is disabled)."
+        )
+
+    trainer_kwargs = OmegaConf.to_container(cfg.trainer, resolve=True)
+    resolved_precision = _resolve_trainer_precision(
+        trainer_kwargs.get("precision", "auto")
+    )
+    trainer_kwargs["precision"] = resolved_precision
+    resolved_devices = _resolve_trainer_devices(trainer_kwargs)
+
+    nadi_cfg = resolve_nadi_cfg(cfg)
+    if bool(nadi_cfg.get("dynamic_chunking", False)):
+        resolved_mamba_backend = resolve_mamba_backend(
+            str(nadi_cfg.get("mamba_backend", "auto"))
+        )
+    else:
+        resolved_mamba_backend = None
+
+    current_fingerprint = collect_training_fingerprint(
+        cfg,
+        resolved_precision=resolved_precision,
+        resolved_mamba_backend=resolved_mamba_backend,
+        devices=resolved_devices,
+    )
+
+    resume_meta: dict | None = None
+    if resume_mode == "fresh":
+        existing = [p for p in (resume_file, final_obj_ckpt) if p.is_file()]
+        if existing:
+            raise RuntimeError(
+                f"resume_mode='fresh', but existing checkpoint(s) already exist in {run_dir}: "
+                f"{[str(p.relative_to(run_dir)) for p in existing]}. "
+                "Refusing to overwrite prior training progress! Set resume_mode='require' to resume, "
+                "or remove the existing run directory before starting fresh."
+            )
+    else:  # resume_mode == "require"
+        if not resume_file.is_file():
+            raise RuntimeError(
+                f"resume_mode='require', but no resume checkpoint was found at {resume_file}. "
+                "Verify your run directory / seed / dataset mode (or attach RESUME_FROM_KAGGLE_INPUT on Kaggle)."
+            )
+        saved_fp = read_resume_fingerprint(run_dir)
+        if saved_fp is None:
+            raise RuntimeError(
+                f"resume_mode='require', but {run_dir / RESUME_FINGERPRINT_FILENAME} is missing! "
+                "Refusing to assume GPU/schedule compatibility without a saved resume fingerprint."
+            )
+        validate_resume_fingerprint(saved_fp, current_fingerprint, run_dir=run_dir)
+        resume_meta = peek_resume_checkpoint_meta(resume_file)
+        logging.info(
+            f"Verified resume state at {resume_file}: "
+            f"epoch={resume_meta['epoch']}/{cfg.trainer.max_epochs}, "
+            f"global_step={resume_meta['global_step']}, "
+            f"gpu={current_fingerprint['gpu_name']} ({resolved_precision})"
+        )
+
+    #########################
+    ##       dataset       ##
+    #########################
 
     cache_dir = os.environ.get("HJEPA_HOME", None)
 
@@ -309,7 +400,16 @@ def run(cfg):
     train_dataset.transform = transform
     val_dataset.transform = transform
 
-    rnd_gen = torch.Generator().manual_seed(cfg.seed)
+    if resume_meta is not None and int(resume_meta.get("current_batch_processed", 0)) > 0:
+        # Mid-epoch resume: draw fresh uniform shuffle instead of repeating batches 0..K
+        dl_seed = (int(cfg.seed) + 1000003 * max(1, int(resume_meta["global_step"]))) & 0x7FFFFFFF
+        rnd_gen = torch.Generator().manual_seed(dl_seed)
+        logging.info(
+            f"Mid-epoch resume (batch={resume_meta['current_batch_processed']}): "
+            f"re-seeded DataLoader generator with {dl_seed}"
+        )
+    else:
+        rnd_gen = torch.Generator().manual_seed(int(cfg.seed))
     train = DataLoader(
         train_dataset,
         **cfg.loader,
@@ -378,14 +478,6 @@ def run(cfg):
     ##       training       ##
     ##########################
 
-    # run_id = cfg.get("subdir") or ""
-
-    # use rand_str to ensure unique run_dir for each run if subdir is not specified in cfg.
-    rand_str = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
-    run_id = cfg.get("subdir") or rand_str
-
-    ckpt_root = Path(os.getenv("HJEPA_HOME", str(swm.data.utils.get_cache_dir()))) / "ckpts"
-    run_dir = ckpt_root / run_id
     spt.set(cache_dir=str(run_dir / "spt"))
     logging.info(f"🫆🫆🫆 Run ID: {run_id} 🫆🫆🫆")
 
@@ -407,6 +499,9 @@ def run(cfg):
         _atomic_write_text(run_dir / "config.yaml", OmegaConf.to_yaml(cfg))
         normalizer_path = save_normalizer_artifact(normalizer_artifact, run_dir)
         logging.info(f"Saved training normalizer artifact to {normalizer_path}")
+        if resume_mode == "fresh":
+            fp_path = write_resume_fingerprint(run_dir, current_fingerprint)
+            logging.info(f"Locked training resume fingerprint at {fp_path}: {current_fingerprint}")
 
     lr_callback = pl.pytorch.callbacks.LearningRateMonitor(logging_interval="step")
     object_dump_callback = ModelObjectCallBack(
@@ -438,11 +533,31 @@ def run(cfg):
         ),
     )
 
-    resume_file = run_dir / "lightning_resume" / "last.ckpt"
-    resume_every = cfg.get("resume_every_n_steps", 2000)
-    resume_callbacks = [ResumeCheckpoint(resume_file, resume_every)] if resume_every else []
+    resume_every_steps = int(cfg.get("resume_every_n_steps", 500) or 0)
+    resume_every_minutes = float(cfg.get("resume_every_n_minutes", 15.0) or 0.0)
+    max_session_minutes = cfg.get("max_session_minutes", None)
+    max_session_epochs = cfg.get("max_session_epochs", None)
+    resume_enabled = (
+        resume_mode == "require"
+        or resume_every_steps > 0
+        or resume_every_minutes > 0.0
+        or max_session_minutes is not None
+        or max_session_epochs is not None
+    )
+    resume_callbacks = (
+        [
+            ResumeCheckpoint(
+                resume_file,
+                every_n=resume_every_steps,
+                every_n_minutes=resume_every_minutes,
+                max_session_minutes=max_session_minutes,
+                max_session_epochs=max_session_epochs,
+            )
+        ]
+        if resume_enabled
+        else []
+    )
     # Upgrade 1: Clamped sequential router threshold calibration (Step 0 + optional recalibrate_step)
-    nadi_cfg = resolve_nadi_cfg(cfg)
     calibration_callbacks = []
     if bool(getattr(world_model.model, "dynamic_chunking", False)) and bool(
         nadi_cfg.get("calibrate_thresholds", False)
@@ -466,12 +581,8 @@ def run(cfg):
                 "calibrate_thresholds=true ignored because use_split_temp_sigmoid=false (legacy tau=0.5)."
             )
     # Only enable spt requeue_checkpoint on SLURM jobs (avoids 266 MiB/epoch last.ckpt bloat on Colab/Kaggle).
-    spt.set(requeue_checkpoint=bool(os.environ.get("SLURM_JOB_ID")) and not resume_every)
+    spt.set(requeue_checkpoint=bool(os.environ.get("SLURM_JOB_ID")) and not resume_enabled)
 
-    trainer_kwargs = OmegaConf.to_container(cfg.trainer, resolve=True)
-    trainer_kwargs["precision"] = _resolve_trainer_precision(
-        trainer_kwargs.get("precision", "auto")
-    )
     ddp_timeout_sec = cfg.get("ddp_timeout_sec", None)
     if (
         trainer_kwargs.get("strategy") == "ddp"
@@ -487,13 +598,13 @@ def run(cfg):
     trainer = pl.Trainer(
         **trainer_kwargs,
         callbacks=[
-        *calibration_callbacks,
-        *resume_callbacks,
-        debug_cleanup_callback,
-        object_dump_callback,
-        planning_eval_callback,
-        final_probing_decoding_eval_callback,
-        lr_callback,
+            *calibration_callbacks,
+            debug_cleanup_callback,
+            object_dump_callback,
+            *resume_callbacks,
+            planning_eval_callback,
+            final_probing_decoding_eval_callback,
+            lr_callback,
         ],
         logger=logger,
         enable_checkpointing=False,
@@ -504,7 +615,7 @@ def run(cfg):
         manager_ckpt_path = None
 
     manager = ResumableManager(
-        resume_file=resume_file if resume_every else None,
+        resume_file=resume_file if resume_mode == "require" else None,
         trainer=trainer,
         module=world_model,
         data=data_module,
@@ -512,7 +623,36 @@ def run(cfg):
         ckpt_path=manager_ckpt_path,
     )
 
-    manager()
+    try:
+        manager()
+    except GracefulSessionStop as stop:
+        if _is_rank_zero():
+            write_train_status(
+                run_dir,
+                status="paused",
+                epoch=stop.epoch,
+                global_step=stop.global_step,
+                max_epochs=int(cfg.trainer.max_epochs),
+                reason=stop.reason,
+                boundary=stop.boundary,
+            )
+            logging.info(
+                f"Session paused cleanly ({stop.reason}, boundary={stop.boundary}) at "
+                f"epoch={stop.epoch}/{cfg.trainer.max_epochs}, global_step={stop.global_step}. "
+                f"Resume checkpoint saved at {resume_file}."
+            )
+        return
+
+    if _is_rank_zero():
+        write_train_status(
+            run_dir,
+            status="completed",
+            epoch=int(trainer.current_epoch),
+            global_step=int(trainer.global_step),
+            max_epochs=int(cfg.trainer.max_epochs),
+            reason=None,
+            boundary="completed",
+        )
     return
 
 

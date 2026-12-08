@@ -115,7 +115,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert not (ROOT / "notebooks" / "kaggle" / "kaggle_pusht5k_nadijepa.ipynb").exists()
     assert not (ROOT / "notebooks" / "kaggle" / "kaggle_fourroom_nadijepa.ipynb").exists()
 
-    # Zero drift between generator and all 24 checked-in notebooks
+    # Zero drift between generator and all 35 checked-in notebooks
     generate_all_notebooks(check=True)
 
     # Shared runner module operational guardrails
@@ -133,25 +133,36 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert "_host_ram_gib" in runner_src and "_host_mem_status" in runner_src
     assert "loader.pin_memory=" in runner_src
     assert "zipfile.ZipFile" in runner_src
+    assert "validate_resume_state" in runner_src
 
-    # All 12 Kaggle FourRoom per-arm notebooks (strict 01..12 execution order)
-    expected_kaggle_files = {ARM_SPECS["fourroom"][a].notebook_filename for a in ARM_ORDER}
-    actual_kaggle_files = {p.name for p in (ROOT / "notebooks" / "kaggle" / "fourroom").glob("*.ipynb")}
-    assert actual_kaggle_files == expected_kaggle_files
+    # No legacy combined notebooks at notebooks/kaggle/fourroom/*.ipynb
+    assert list((ROOT / "notebooks" / "kaggle" / "fourroom").glob("*.ipynb")) == []
+
+    # 11 Kaggle FourRoom train notebooks (all arms except eval_only_arm5)
+    expected_kaggle_train = {
+        ARM_SPECS["fourroom"][a].notebook_filename
+        for a in ARM_ORDER
+        if ARM_SPECS["fourroom"][a].arm_kind != "eval_only_arm5"
+    }
+    actual_kaggle_train = {p.name for p in (ROOT / "notebooks" / "kaggle" / "fourroom" / "train").glob("*.ipynb")}
+    assert actual_kaggle_train == expected_kaggle_train
+    assert len(actual_kaggle_train) == 11
+
     for arm in ARM_ORDER:
         spec = ARM_SPECS["fourroom"][arm]
-        nb_path = ROOT / "notebooks" / "kaggle" / "fourroom" / spec.notebook_filename
-        assert nb_path.is_file(), f"Missing Kaggle FourRoom notebook: {nb_path}"
+        if spec.arm_kind == "eval_only_arm5":
+            continue
+        nb_path = ROOT / "notebooks" / "kaggle" / "fourroom" / "train" / spec.notebook_filename
+        assert nb_path.is_file(), f"Missing Kaggle FourRoom train notebook: {nb_path}"
         nb = nbformat.read(nb_path, as_version=4)
         nbformat.validate(nb)
 
         code_cells = [c for c in nb.cells if c.cell_type == "code"]
-        expected_code_cells = 5 if spec.arm_kind == "eval_only_arm5" else 6
-        assert len(code_cells) == expected_code_cells, f"{arm}: expected {expected_code_cells} code cells"
+        assert len(code_cells) == 5, f"train/{arm}: expected 5 code cells"
 
         full_source = "\n".join(c.source for c in code_cells)
         for idx, cell in enumerate(code_cells):
-            ast.parse(cell.source, filename=f"kaggle_{arm}_cell_{idx}")
+            ast.parse(cell.source, filename=f"kaggle_train_{arm}_cell_{idx}")
 
         for forbidden in ("HF_TOKEN", "UserSecretsClient", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
             assert forbidden not in full_source
@@ -160,25 +171,59 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
             assert clutter not in full_source, f"Unexpected legacy clutter {clutter} in {nb_path}"
 
         assert "ExperimentRunner" in full_source
+        assert 'mode="train"' in full_source
+        assert f'arm="{arm}"' in full_source
+        assert 'env="fourroom"' in full_source
+        assert "runner.setup_env()" in full_source
+        assert "runner.download_data()" in full_source
+        assert "runner.train()" in full_source
+        assert "runner.summarize_train_session(" in full_source
+        assert "runner.eval_and_xray()" not in full_source
+        assert 'RESUME_MODE = "fresh"' in code_cells[0].source
+        assert "MAX_SESSION_MINUTES = 660" in code_cells[0].source
+        assert "RESUME_EVERY_N_MINUTES = 15" in code_cells[0].source
+        assert 'TRAIN_STEPS_PER_EPOCH = "all"' in code_cells[0].source
+        assert 'VAL_STEPS_PER_EPOCH = "all"' in code_cells[0].source
+        assert "GLOBAL_BATCH_SIZE = 128" in code_cells[0].source
+        if spec.arm_kind == "official_1a":
+            assert "CLIP_START_STRIDE = 1" in code_cells[0].source
+            assert "train_from_scratch=True" in code_cells[1].source
+        else:
+            assert "CLIP_START_STRIDE = 5" in code_cells[0].source
+
+    # 12 Kaggle FourRoom eval notebooks (strict 01..12 execution order)
+    expected_kaggle_eval = {ARM_SPECS["fourroom"][a].notebook_filename for a in ARM_ORDER}
+    actual_kaggle_eval = {p.name for p in (ROOT / "notebooks" / "kaggle" / "fourroom" / "eval").glob("*.ipynb")}
+    assert actual_kaggle_eval == expected_kaggle_eval
+    assert len(actual_kaggle_eval) == 12
+
+    for arm in ARM_ORDER:
+        spec = ARM_SPECS["fourroom"][arm]
+        nb_path = ROOT / "notebooks" / "kaggle" / "fourroom" / "eval" / spec.notebook_filename
+        assert nb_path.is_file(), f"Missing Kaggle FourRoom eval notebook: {nb_path}"
+        nb = nbformat.read(nb_path, as_version=4)
+        nbformat.validate(nb)
+
+        code_cells = [c for c in nb.cells if c.cell_type == "code"]
+        assert len(code_cells) == 5, f"eval/{arm}: expected 5 code cells"
+
+        full_source = "\n".join(c.source for c in code_cells)
+        for idx, cell in enumerate(code_cells):
+            ast.parse(cell.source, filename=f"kaggle_eval_{arm}_cell_{idx}")
+
+        for forbidden in ("HF_TOKEN", "UserSecretsClient", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
+            assert forbidden not in full_source
+        assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None
+        assert "ExperimentRunner" in full_source
+        assert 'mode="eval"' in full_source
         assert f'arm="{arm}"' in full_source
         assert 'env="fourroom"' in full_source
         assert "runner.setup_env()" in full_source
         assert "runner.download_data()" in full_source
         assert "runner.eval_and_xray()" in full_source
         assert "runner.package_and_summarize(" in full_source
-
-        if spec.arm_kind == "eval_only_arm5":
-            assert "runner.train(" not in full_source
-        else:
-            assert "runner.train(" in full_source
-            assert 'TRAIN_STEPS_PER_EPOCH = "all"' in code_cells[0].source
-            assert 'VAL_STEPS_PER_EPOCH = "all"' in code_cells[0].source
-            assert "GLOBAL_BATCH_SIZE = 128" in code_cells[0].source
-        if spec.arm_kind == "official_1a":
-            assert "TRAIN_FROM_SCRATCH = False" in code_cells[0].source
-            assert "CLIP_START_STRIDE = 1" in code_cells[0].source
-        elif spec.arm_kind == "trainable":
-            assert "CLIP_START_STRIDE = 5" in code_cells[0].source
+        assert "runner.train(" not in full_source
+        assert "RESUME_FROM_KAGGLE_INPUT = None" in code_cells[0].source
 
 
 def test_colab_notebook_schema_syntax_and_guardrails():
@@ -250,6 +295,10 @@ def test_colab_notebook_schema_syntax_and_guardrails():
             assert 'TRAIN_STEPS_PER_EPOCH = "all"' in c2
             assert 'VAL_STEPS_PER_EPOCH = "all"' in c2
             assert "GLOBAL_BATCH_SIZE = 128" in c2
+            assert 'RESUME_MODE = "fresh"' in c2
+            assert "RESUME_EVERY_N_MINUTES = 15" in c2
+            assert "MAX_SESSION_EPOCHS = None" in c2
+            assert "MAX_SESSION_MINUTES = None" in c2
             assert 'PRECISION = "auto"' in c2
             assert 'NUM_WORKERS = "auto"' in c2
         if spec.arm_kind == "official_1a":
@@ -312,7 +361,8 @@ def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
     cmd_test, _ = r_test.build_train_command(n_gpus=1)
     assert "+trainer.limit_train_batches=100" in cmd_test
     assert "+trainer.limit_val_batches=10" in cmd_test
-    assert "resume_every_n_steps=0" in cmd_test
+    assert "resume_mode=fresh" in cmd_test
+    assert "resume_every_n_minutes=15.0" in cmd_test
 
     # 2. Kaggle FourRoom 2-GPU DDP command & Arm 5 / Arm 1a behavior
     r_kag = ExperimentRunner(

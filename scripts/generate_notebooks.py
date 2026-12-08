@@ -1,7 +1,10 @@
-"""Deterministically generate all 24 per-arm NadiJEPA notebooks (12 Colab Push-T + 12 Kaggle FourRoom).
+"""Deterministically generate all 35 per-arm NadiJEPA notebooks:
+- 12 Colab Push-T notebooks under `notebooks/colab/pusht/`
+- 11 Kaggle FourRoom training notebooks under `notebooks/kaggle/fourroom/train/`
+- 12 Kaggle FourRoom evaluation notebooks under `notebooks/kaggle/fourroom/eval/`
 
 Usage:
-    python scripts/generate_notebooks.py           # Generate / overwrite all 24 notebooks
+    python scripts/generate_notebooks.py           # Generate / overwrite all 35 notebooks
     python scripts/generate_notebooks.py --check   # Verify checked-in notebooks match generator output
 """
 
@@ -87,11 +90,17 @@ def _colab_config_source(spec: ArmSpec) -> str:
                 "",
                 "# Official Pretrained Checkpoint vs. Train From Scratch",
                 "TRAIN_FROM_SCRATCH = False     # False = download official jepa-world-models/h-jepa ckpt (0 train compute)",
-                f"MAX_EPOCHS = {spec.default_epochs}                 # Used only when TRAIN_FROM_SCRATCH = True",
+                f"MAX_EPOCHS = {spec.default_epochs}                 # Total target epochs (keep FIXED across resumed sessions for cosine LR)",
                 'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
                 'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
                 "CLIP_START_STRIDE = 1          # 1 (exact original H-JEPA T1=7 paper setting)",
                 "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (keep 128 for SIGReg parity)",
+                "",
+                "# Multi-Session Resume Controls (strict same-GPU lock, validated BEFORE downloading data)",
+                'RESUME_MODE = "fresh"          # "fresh" (Session 1; fails if ckpt exists) | "require" (Session 2+; fails if missing/wrong GPU)',
+                "RESUME_EVERY_N_MINUTES = 15    # Background Drive safety checkpoint interval in minutes",
+                "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (e.g. 2 for ~6.4h L4 chunks; keeps MAX_EPOCHS LR curve)",
+                "MAX_SESSION_MINUTES = None     # Optional wall-clock pause cap in minutes (e.g. 360)",
             ]
         )
     elif spec.arm_kind == "trainable":
@@ -99,12 +108,18 @@ def _colab_config_source(spec: ArmSpec) -> str:
             [
                 "",
                 "# Training Schedule (for a ~2-min end-to-end test: MAX_EPOCHS=1, TRAIN_STEPS_PER_EPOCH=100, VAL_STEPS_PER_EPOCH=10, EVAL_NUM_TASKS=2)",
-                f"MAX_EPOCHS = {spec.default_epochs}                 # {spec.default_epochs} (Push-T standard) | 1 (quick test)",
+                f"MAX_EPOCHS = {spec.default_epochs}                 # {spec.default_epochs} (Push-T standard — keep FIXED across resumed sessions for cosine LR)",
                 'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
                 'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
                 "CLIP_START_STRIDE = 5          # 5 (compute-matched to H-JEPA T1=7 & 5x faster) | 1 (dense)",
                 "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (keep 128 for SIGReg parity)",
                 "SKIP_TRAINING = False          # True to skip training and evaluate an existing checkpoint on Drive",
+                "",
+                "# Multi-Session Resume Controls (strict same-GPU lock, validated BEFORE downloading data)",
+                'RESUME_MODE = "fresh"          # "fresh" (Session 1; fails if ckpt exists) | "require" (Session 2+; fails if missing/wrong GPU)',
+                "RESUME_EVERY_N_MINUTES = 15    # Background Drive safety checkpoint interval in minutes",
+                "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (e.g. 2 for ~6.4h L4 chunks; keeps MAX_EPOCHS LR curve)",
+                "MAX_SESSION_MINUTES = None     # Optional wall-clock pause cap in minutes (e.g. 360)",
             ]
         )
 
@@ -176,6 +191,10 @@ def _colab_setup_source(spec: ArmSpec) -> str:
                 "    val_steps_per_epoch=VAL_STEPS_PER_EPOCH,",
                 "    clip_start_stride=CLIP_START_STRIDE,",
                 "    global_batch_size=GLOBAL_BATCH_SIZE,",
+                "    resume_mode=RESUME_MODE,",
+                "    resume_every_n_minutes=RESUME_EVERY_N_MINUTES,",
+                "    max_session_epochs=MAX_SESSION_EPOCHS,",
+                "    max_session_minutes=MAX_SESSION_MINUTES,",
             ]
         )
     elif spec.arm_kind == "trainable":
@@ -187,6 +206,10 @@ def _colab_setup_source(spec: ArmSpec) -> str:
                 "    clip_start_stride=CLIP_START_STRIDE,",
                 "    global_batch_size=GLOBAL_BATCH_SIZE,",
                 "    skip_training=SKIP_TRAINING,",
+                "    resume_mode=RESUME_MODE,",
+                "    resume_every_n_minutes=RESUME_EVERY_N_MINUTES,",
+                "    max_session_epochs=MAX_SESSION_EPOCHS,",
+                "    max_session_minutes=MAX_SESSION_MINUTES,",
             ]
         )
     runner_kwargs.append("    eval_num_tasks=EVAL_NUM_TASKS,")
@@ -287,19 +310,19 @@ def build_colab_notebook(spec: ArmSpec) -> nbf.NotebookNode:
         )
     else:
         quick_tip = (
-            "**Just click Run All:** By default, this notebook runs full training (`TRAIN_STEPS_PER_EPOCH = \"all\"`, "
-            "`VAL_STEPS_PER_EPOCH = \"all\"`). For a ~2-minute end-to-end test, edit Cell 2 to "
-            "`MAX_EPOCHS = 1`, `TRAIN_STEPS_PER_EPOCH = 100`, `VAL_STEPS_PER_EPOCH = 10`, `EVAL_NUM_TASKS = 2`, "
-            "`PROBE_MAX_EPISODES = 8` (optionally `DATASET_MODE = \"pusht5k\"`) and click **Run All**—it runs the "
-            "exact same training → eval → X-Ray → zip pipeline into an isolated `*_s100` folder."
+            "**Multi-Session Resume (No GPU Mixing):** Keep `MAX_EPOCHS` fixed across all sessions (for exact cosine LR) "
+            "and optionally set `MAX_SESSION_EPOCHS = 2` (~6.4h/session on L4). Use `RESUME_MODE = \"fresh\"` on Session 1, "
+            "then switch to `RESUME_MODE = \"require\"` on Session 2+ (validates Drive checkpoint & exact same GPU **before** "
+            "downloading data). For a ~2-minute smoke test, use `DATASET_MODE = \"pusht5k\"`, `MAX_EPOCHS = 1`, "
+            "`TRAIN_STEPS_PER_EPOCH = 100`, `VAL_STEPS_PER_EPOCH = 10`, `EVAL_NUM_TASKS = 2`, `PROBE_MAX_EPISODES = 8`."
         )
         flow_steps = (
             "1. **Cell 1:** Session start timestamp, GPU check, and Google Drive mount.\n"
-            "2. **Cell 2 *(Edit Here)*:** Seed, dataset mode, epochs/steps, and eval settings.\n"
+            "2. **Cell 2 *(Edit Here)*:** Seed, dataset mode, epochs/resume settings, and eval settings.\n"
             "3. **Cell 3:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.\n"
-            "4. **Cell 4:** Download public Push-T dataset & 50-task eval suite to local SSD.\n"
-            "5. **Cell 5:** Train model (checkpoints saved directly to Google Drive).\n"
-            "6. **Cell 6:** Push-T planning eval + Offline Latent X-Ray (`probe_latents.py`).\n"
+            "4. **Cell 4:** Fail-loud resume/GPU check → download public Push-T dataset & 50-task eval suite to local SSD.\n"
+            "5. **Cell 5:** Train model (15-min atomic resume checkpoints & epoch checkpoints saved directly to Google Drive).\n"
+            "6. **Cell 6:** Push-T planning eval + Offline Latent X-Ray (`probe_latents.py`, skipped cleanly if session paused).\n"
             "7. **Cell 7:** Package lean artifact `.zip` to Google Drive and print timing summary."
         )
 
@@ -357,75 +380,52 @@ ZIP_PATH = runner.package_and_summarize(
     return nb
 
 
-def _kaggle_config_source(spec: ArmSpec) -> str:
+def _kaggle_train_config_source(spec: ArmSpec) -> str:
+    default_stride = 1 if spec.arm_kind == "official_1a" else 5
+    stride_comment = (
+        "1 (exact original H-JEPA T1=7 paper setting)"
+        if spec.arm_kind == "official_1a"
+        else "5 (compute-matched to H-JEPA T1=7 & fits one 12h Kaggle T4 x2 session) | 1 (dense)"
+    )
     lines = [
-        f"# === Cell 1: Session Start & User Configuration — {spec.title} ===",
+        f"# === Cell 1: Session Start & Training Configuration — {spec.title} ===",
         "import datetime",
         "import time",
         "from pathlib import Path",
         "",
         "NOTEBOOK_START_TIME = time.time()",
         "NOTEBOOK_START_STR = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')",
-        "print(f'=== Notebook Started: {NOTEBOOK_START_STR} ===')",
+        "print(f'=== Kaggle Train Session Started: {NOTEBOOK_START_STR} ===')",
         "",
         'REPO_URL = "https://github.com/hanriman/nadiJEPA.git"',
         'REPO_BRANCH = "main"',
         "",
-        "SEED = 42                      # 42 | 43 | 44 (official FourRoom checkpoints exist for 42, 43, 44)",
+        "SEED = 42                      # 42 | 43 | 44",
+        "",
+        "# Training Schedule (keep MAX_EPOCHS fixed across resumed Kaggle commits for exact cosine LR)",
+        f"MAX_EPOCHS = {spec.default_epochs}                 # {spec.default_epochs} (FourRoom standard) | 1 (quick test)",
+        'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
+        'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
+        f"CLIP_START_STRIDE = {default_stride}          # {stride_comment}",
+        "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (64/GPU x 2 T4s = 128)",
+        "",
+        "# Multi-Session Kaggle 'Save & Run All (Commit)' Controls (validated BEFORE downloading data)",
+        'RESUME_MODE = "fresh"          # "fresh" (Session 1) | "require" (Session 2+; fails loud if missing/mismatch)',
+        'RESUME_FROM_KAGGLE_INPUT = None  # Session 2+: "/kaggle/input/<prev-train-notebook-slug>"',
+        "RESUME_EVERY_N_MINUTES = 15    # Periodic full-state resume checkpoint interval in minutes",
+        "MAX_SESSION_MINUTES = 660      # 11h clean pause margin before Kaggle's 12h hard timeout",
+        "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (keeps MAX_EPOCHS LR curve intact)",
+        "",
+        "RUN_PREFLIGHT_TESTS = True     # Run pytest suite before downloading data",
+        "USE_WANDB = False",
     ]
-
-    if spec.arm_kind == "official_1a":
-        lines.extend(
-            [
-                "",
-                "# Official Pretrained Checkpoint vs. Train From Scratch",
-                "TRAIN_FROM_SCRATCH = False     # False = download official jepa-world-models/h-jepa ckpt (0 train compute)",
-                f"MAX_EPOCHS = {spec.default_epochs}                 # Used only when TRAIN_FROM_SCRATCH = True",
-                'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
-                'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
-                "CLIP_START_STRIDE = 1          # 1 (exact original H-JEPA T1=7 paper setting)",
-                "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (64/GPU x 2 T4s = 128)",
-            ]
-        )
-    elif spec.arm_kind == "trainable":
-        lines.extend(
-            [
-                "",
-                "# Training Schedule (for a ~2-min end-to-end test: MAX_EPOCHS=1, TRAIN_STEPS_PER_EPOCH=100, VAL_STEPS_PER_EPOCH=10, EVAL_NUM_TASKS=2)",
-                f"MAX_EPOCHS = {spec.default_epochs}                 # {spec.default_epochs} (FourRoom standard) | 1 (quick test)",
-                'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
-                'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
-                "CLIP_START_STRIDE = 5          # 5 (compute-matched to H-JEPA T1=7 & fits one 12h Kaggle T4 x2 session) | 1 (dense)",
-                "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (64/GPU x 2 T4s = 128)",
-                "SKIP_TRAINING = False          # True for eval-only (optionally with RESUME_FROM_KAGGLE_INPUT)",
-            ]
-        )
-
-    lines.extend(
-        [
-            "",
-            "# Evaluation & Probing",
-            "EVAL_NUM_TASKS = 50            # 50 (full FourRoom benchmark) | 20 | 2 (quick test)",
-        ]
-    )
-    if spec.is_nadi:
-        lines.append(
-            "THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in [0.8, 1.25] (1.0 uses checkpoint tau directly)"
-        )
-    lines.extend(
-        [
-            "PROBE_MAX_EPISODES = 40        # Validation episodes for Offline Latent X-Ray: 40 (full) | 8 (quick test)",
-            "RUN_PREFLIGHT_TESTS = True     # Run pytest suite before downloading data",
-            'RESUME_FROM_KAGGLE_INPUT = None  # Optional: "/kaggle/input/nadijepa-run/ckpts/fourroom/.../seed42"',
-            "USE_WANDB = False",
-        ]
-    )
     return "\n".join(lines)
 
 
-def _kaggle_setup_source(spec: ArmSpec) -> str:
+def _kaggle_train_setup_source(spec: ArmSpec) -> str:
     runner_kwargs = [
         '    platform="kaggle",',
+        '    mode="train",',
         '    env="fourroom",',
         f'    arm="{spec.arm}",',
         "    repo_dir=REPO_DIR,",
@@ -433,33 +433,18 @@ def _kaggle_setup_source(spec: ArmSpec) -> str:
         '    dataset_mode="fourroom_full",',
     ]
     if spec.arm_kind == "official_1a":
-        runner_kwargs.extend(
-            [
-                "    train_from_scratch=TRAIN_FROM_SCRATCH,",
-                "    max_epochs=MAX_EPOCHS,",
-                "    train_steps_per_epoch=TRAIN_STEPS_PER_EPOCH,",
-                "    val_steps_per_epoch=VAL_STEPS_PER_EPOCH,",
-                "    clip_start_stride=CLIP_START_STRIDE,",
-                "    global_batch_size=GLOBAL_BATCH_SIZE,",
-            ]
-        )
-    elif spec.arm_kind == "trainable":
-        runner_kwargs.extend(
-            [
-                "    max_epochs=MAX_EPOCHS,",
-                "    train_steps_per_epoch=TRAIN_STEPS_PER_EPOCH,",
-                "    val_steps_per_epoch=VAL_STEPS_PER_EPOCH,",
-                "    clip_start_stride=CLIP_START_STRIDE,",
-                "    global_batch_size=GLOBAL_BATCH_SIZE,",
-                "    skip_training=SKIP_TRAINING,",
-            ]
-        )
-    runner_kwargs.append("    eval_num_tasks=EVAL_NUM_TASKS,")
-    if spec.is_nadi:
-        runner_kwargs.append("    threshold_multiplier=THRESHOLD_MULTIPLIER,")
+        runner_kwargs.append("    train_from_scratch=True,")
     runner_kwargs.extend(
         [
-            "    probe_max_episodes=PROBE_MAX_EPISODES,",
+            "    max_epochs=MAX_EPOCHS,",
+            "    train_steps_per_epoch=TRAIN_STEPS_PER_EPOCH,",
+            "    val_steps_per_epoch=VAL_STEPS_PER_EPOCH,",
+            "    clip_start_stride=CLIP_START_STRIDE,",
+            "    global_batch_size=GLOBAL_BATCH_SIZE,",
+            "    resume_mode=RESUME_MODE,",
+            "    resume_every_n_minutes=RESUME_EVERY_N_MINUTES,",
+            "    max_session_minutes=MAX_SESSION_MINUTES,",
+            "    max_session_epochs=MAX_SESSION_EPOCHS,",
             "    run_preflight_tests=RUN_PREFLIGHT_TESTS,",
             "    resume_from_kaggle_input=RESUME_FROM_KAGGLE_INPUT,",
             "    use_wandb=USE_WANDB,",
@@ -494,102 +479,207 @@ runner.setup_env()
 runner.run_preflight_tests()'''
 
 
-def build_kaggle_notebook(spec: ArmSpec) -> nbf.NotebookNode:
+def build_kaggle_train_notebook(spec: ArmSpec) -> nbf.NotebookNode:
+    assert spec.arm_kind != "eval_only_arm5"
     nb = nbf.v4.new_notebook()
     nb.metadata = {
         "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
         "language_info": {"name": "python", "version": "3.11"},
     }
-
-    if spec.arm_kind == "eval_only_arm5":
-        quick_tip = (
-            "This arm is **eval-only**: attach or point `RESUME_FROM_KAGGLE_INPUT` to your trained "
-            "`6_nadijepa_l2` checkpoint (or reuse it in `/kaggle/working/ckpts`) to run every-step "
-            "replanning (`nadi_plan.every_step_replan=true`)."
-        )
-        flow_steps = (
-            "1. **Cell 1 *(Edit Here)*:** Session timestamp, seed, and eval settings.\n"
-            "2. **Cell 2:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.\n"
-            "3. **Cell 3:** Download official FourRoom val HDF5 + 50-task eval suite (skips training HDF5).\n"
-            "4. **Cell 4:** Sharded 2-GPU every-step FourRoom eval + Offline Latent X-Ray (`probe_latents.py`).\n"
-            "5. **Cell 5:** Package lean artifact `.zip` and print timing summary."
-        )
-    elif spec.arm_kind == "official_1a":
-        quick_tip = (
-            "Defaults to `TRAIN_FROM_SCRATCH = False`, which downloads the official pretrained FourRoom "
-            "checkpoint from `jepa-world-models/h-jepa` (0 training compute) and skips downloading `fourroom_tp35_d1.h5`. "
-            "Set `TRAIN_FROM_SCRATCH = True` to train from scratch."
-        )
-        flow_steps = (
-            "1. **Cell 1 *(Edit Here)*:** Session timestamp, seed, official vs. scratch toggle, and eval settings.\n"
-            "2. **Cell 2:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.\n"
-            "3. **Cell 3:** Download official pretrained checkpoint (or training HDF5) + FourRoom 50-task eval suite.\n"
-            "4. **Cell 4:** Train on `T4 x2` DDP (auto-skipped when `TRAIN_FROM_SCRATCH=False`).\n"
-            "5. **Cell 5:** Sharded 2-GPU FourRoom eval + Offline Latent X-Ray (`probe_latents.py`).\n"
-            "6. **Cell 6:** Package lean artifact `.zip` and print timing summary."
-        )
-    else:
-        quick_tip = (
-            "**Just click Run All:** By default, this notebook runs full 7-epoch training on the official "
-            "FourRoom Distractors dataset (`fourroom_tp35_d1.h5`, 4.06 GB). For a ~2-minute end-to-end test, "
-            "edit Cell 1 to `MAX_EPOCHS = 1`, `TRAIN_STEPS_PER_EPOCH = 100`, `VAL_STEPS_PER_EPOCH = 10`, "
-            "`EVAL_NUM_TASKS = 2`, `PROBE_MAX_EPISODES = 8` and click **Run All**."
-        )
-        flow_steps = (
-            "1. **Cell 1 *(Edit Here)*:** Session timestamp, seed, epochs/steps, and eval settings.\n"
-            "2. **Cell 2:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.\n"
-            "3. **Cell 3:** Download official FourRoom Distractors dataset (4.06 GB) & 50-task eval suite.\n"
-            "4. **Cell 4:** Train on `T4 x2` DDP (`GLOBAL_BATCH_SIZE=128`, `16-mixed`, 30s VRAM polling).\n"
-            "5. **Cell 5:** Sharded 2-GPU FourRoom eval + Offline Latent X-Ray (`probe_latents.py`).\n"
-            "6. **Cell 6:** Package lean artifact `.zip` and print timing summary."
-        )
-
-    prefix = f"kaggle_fourroom_{spec.arm}"
+    prefix = f"kaggle_fourroom_train_{spec.arm}"
     cells = [
         _md_cell(
             f"{prefix}_md",
-            f"""# NadiJEPA (Kaggle `T4 x2`) — {spec.title}
+            f"""# NadiJEPA (Kaggle `T4 x2` Train) — {spec.title}
 
 {spec.description}
 
-> **Kaggle Setup:** Select **Accelerator: GPU T4 x2** and **Internet: On** (zero tokens or secrets required; official FourRoom Distractors data is 4.06 GB and downloads anonymously from `jepa-world-models/h-jepa`).
->
-> {quick_tip}
+> **Kaggle Commit Workflow ("Save & Run All"):** Select **Accelerator: GPU T4 x2** and **Internet: On** (zero tokens or secrets required).
+> - **Session 1:** Keep `RESUME_MODE = "fresh"` and `RESUME_FROM_KAGGLE_INPUT = None`, then click **Save & Run All**. If training does not finish within `MAX_SESSION_MINUTES = 660` (11h), it pauses cleanly before Kaggle's 12h timeout and commits `lightning_resume/last.ckpt` + `resume_fingerprint.json`.
+> - **Session 2+:** Attach the previous version's output under **Add Input**, set `RESUME_MODE = "require"` and `RESUME_FROM_KAGGLE_INPUT = "/kaggle/input/<prev-slug>"`, and click **Save & Run All**. Validation runs **before** downloading the dataset and fails loud on any missing checkpoint or hardware mismatch.
+> - **When Complete:** Attach this notebook's output to `notebooks/kaggle/fourroom/eval/{spec.notebook_filename}` to run 2-GPU Planning Eval, Latent X-Ray, and `.zip` packaging.
 
 ### Notebook Flow
-{flow_steps}""",
+1. **Cell 1 *(Edit Here)*:** Seed, epochs/stride, `RESUME_MODE` (`"fresh"` vs `"require"`), and `RESUME_FROM_KAGGLE_INPUT`.
+2. **Cell 2:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.
+3. **Cell 3:** Fail-loud resume/fingerprint check → restore Kaggle input → download official FourRoom Distractors dataset (4.06 GB).
+4. **Cell 4:** Train on `T4 x2` DDP (`GLOBAL_BATCH_SIZE=128`, `16-mixed`, 15-min resume saves, 11h clean pause cap).
+5. **Cell 5:** Print commit status (`PAUSED` vs `COMPLETED`) and session timing summary.""",
         ),
-        _code_cell(f"{prefix}_c1", _kaggle_config_source(spec)),
-        _code_cell(f"{prefix}_c2", _kaggle_setup_source(spec)),
+        _code_cell(f"{prefix}_c1", _kaggle_train_config_source(spec)),
+        _code_cell(f"{prefix}_c2", _kaggle_train_setup_source(spec)),
         _code_cell(
             f"{prefix}_c3",
-            "# === Cell 3: Download Official FourRoom Distractors Dataset & Eval Suite ===\nrunner.download_data()",
+            "# === Cell 3: Validate Resume State, Restore Kaggle Input & Download FourRoom Dataset ===\nrunner.download_data()",
+        ),
+        _code_cell(f"{prefix}_c4_train", "# === Cell 4: Train on T4 x2 DDP ===\nrunner.train()"),
+        _code_cell(
+            f"{prefix}_c5_summary",
+            """# === Cell 5: Training Commit & Resume Summary ===
+runner.summarize_train_session(
+    session_start_time=NOTEBOOK_START_TIME,
+    session_start_str=NOTEBOOK_START_STR,
+)""",
         ),
     ]
+    nb.cells = cells
+    return nb
 
-    if spec.arm_kind != "eval_only_arm5":
-        cells.append(_code_cell(f"{prefix}_c4_train", "# === Cell 4: Train on T4 x2 DDP ===\nrunner.train()"))
-        eval_num, zip_num = 5, 6
-    else:
-        eval_num, zip_num = 4, 5
 
-    cells.append(
-        _code_cell(
-            f"{prefix}_c{eval_num}_eval",
-            f"# === Cell {eval_num}: Sharded 2-GPU FourRoom Eval & Offline Latent X-Ray ===\nCKPT_PATH, EVAL_OUT_DIR, XRAY_OUT = runner.eval_and_xray()",
+def _kaggle_eval_config_source(spec: ArmSpec) -> str:
+    if spec.arm_kind == "official_1a":
+        input_comment = (
+            'None = auto-download official jepa-world-models/h-jepa ckpt; '
+            'or "/kaggle/input/<train-slug>" for your from-scratch checkpoint'
         )
+    elif spec.arm_kind == "eval_only_arm5":
+        input_comment = 'Required: "/kaggle/input/<01-nadijepa-l2-train-slug>" (output of train/01_nadijepa_l2.ipynb)'
+    else:
+        input_comment = f'Required: "/kaggle/input/<train-slug>" (output of train/{spec.notebook_filename})'
+
+    lines = [
+        f"# === Cell 1: Session Start & Evaluation Configuration — {spec.title} ===",
+        "import datetime",
+        "import time",
+        "from pathlib import Path",
+        "",
+        "NOTEBOOK_START_TIME = time.time()",
+        "NOTEBOOK_START_STR = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')",
+        "print(f'=== Kaggle Eval Session Started: {NOTEBOOK_START_STR} ===')",
+        "",
+        'REPO_URL = "https://github.com/hanriman/nadiJEPA.git"',
+        'REPO_BRANCH = "main"',
+        "",
+        "SEED = 42                      # 42 | 43 | 44 (official FourRoom checkpoints exist for 42, 43, 44)",
+        "",
+        "# Checkpoint Input (validated BEFORE downloading val HDF5)",
+        f'RESUME_FROM_KAGGLE_INPUT = None  # {input_comment}',
+        "",
+        "# Evaluation & Probing",
+        "EVAL_NUM_TASKS = 50            # 50 (full FourRoom benchmark) | 20 | 2 (quick test)",
+    ]
+    if spec.is_nadi:
+        lines.append(
+            "THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in [0.8, 1.25] (1.0 uses checkpoint tau directly)"
+        )
+    lines.extend(
+        [
+            "PROBE_MAX_EPISODES = 40        # Validation episodes for Offline Latent X-Ray: 40 (full) | 8 (quick test)",
+            "RUN_PREFLIGHT_TESTS = True     # Run pytest suite before downloading data",
+        ]
     )
-    cells.append(
+    return "\n".join(lines)
+
+
+def _kaggle_eval_setup_source(spec: ArmSpec) -> str:
+    runner_kwargs = [
+        '    platform="kaggle",',
+        '    mode="eval",',
+        '    env="fourroom",',
+        f'    arm="{spec.arm}",',
+        "    repo_dir=REPO_DIR,",
+        "    seed=SEED,",
+        '    dataset_mode="fourroom_full",',
+        "    eval_num_tasks=EVAL_NUM_TASKS,",
+    ]
+    if spec.is_nadi:
+        runner_kwargs.append("    threshold_multiplier=THRESHOLD_MULTIPLIER,")
+    runner_kwargs.extend(
+        [
+            "    probe_max_episodes=PROBE_MAX_EPISODES,",
+            "    run_preflight_tests=RUN_PREFLIGHT_TESTS,",
+            "    resume_from_kaggle_input=RESUME_FROM_KAGGLE_INPUT,",
+        ]
+    )
+    kwargs_block = "\n".join(runner_kwargs)
+    return f'''# === Cell 2: Clone Repo, Setup `uv`, Initialize Runner & Pre-Flight Tests ===
+import subprocess
+import sys
+
+IS_KAGGLE = Path("/kaggle/working").exists()
+WORK_ROOT = Path("/kaggle/working") if IS_KAGGLE else Path.cwd() / "_kaggle_local"
+WORK_ROOT.mkdir(parents=True, exist_ok=True)
+REPO_DIR = WORK_ROOT / "nadiJEPA"
+
+if not (REPO_DIR / ".git").exists():
+    subprocess.run(["git", "clone", "--branch", REPO_BRANCH, REPO_URL, str(REPO_DIR)], check=True)
+else:
+    subprocess.run(["git", "fetch", "origin", REPO_BRANCH], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "checkout", REPO_BRANCH], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "pull", "--ff-only", "origin", REPO_BRANCH], cwd=REPO_DIR, check=True)
+
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+
+from scripts.notebook_runner import ExperimentRunner
+
+runner = ExperimentRunner(
+{kwargs_block}
+)
+runner.setup_env()
+runner.run_preflight_tests()'''
+
+
+def build_kaggle_eval_notebook(spec: ArmSpec) -> nbf.NotebookNode:
+    nb = nbf.v4.new_notebook()
+    nb.metadata = {
+        "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+        "language_info": {"name": "python", "version": "3.11"},
+    }
+    if spec.arm_kind == "official_1a":
+        eval_note = (
+            "Leave `RESUME_FROM_KAGGLE_INPUT = None` to automatically download and evaluate the official pretrained "
+            "FourRoom checkpoint from `jepa-world-models/h-jepa` (0 training compute), or point it to your "
+            "`train/` notebook output to evaluate a from-scratch checkpoint."
+        )
+    elif spec.arm_kind == "eval_only_arm5":
+        eval_note = (
+            "Attach your finished `train/01_nadijepa_l2.ipynb` output under **Add Input** and set "
+            "`RESUME_FROM_KAGGLE_INPUT` to evaluate it with every-step replanning (`nadi_plan.every_step_replan=true`)."
+        )
+    else:
+        eval_note = (
+            f"Attach your finished `train/{spec.notebook_filename}` output under **Add Input** and set "
+            "`RESUME_FROM_KAGGLE_INPUT` (validated **before** downloading the validation HDF5). Skips the 4.06 GB training HDF5."
+        )
+
+    prefix = f"kaggle_fourroom_eval_{spec.arm}"
+    cells = [
+        _md_cell(
+            f"{prefix}_md",
+            f"""# NadiJEPA (Kaggle `T4 x2` Eval) — {spec.title}
+
+{spec.description}
+
+> **Kaggle Eval Notebook:** Select **Accelerator: GPU T4 x2** (for 2x faster sharded eval) and **Internet: On**.
+> {eval_note}
+
+### Notebook Flow
+1. **Cell 1 *(Edit Here)*:** Seed, `RESUME_FROM_KAGGLE_INPUT`, and eval/X-Ray settings.
+2. **Cell 2:** Clone/update repo, `uv` Python 3.11 setup, and pre-flight `pytest` gate.
+3. **Cell 3:** Verify trained checkpoint → download FourRoom val HDF5 + 50-task eval suite (skips training HDF5).
+4. **Cell 4:** Sharded 2-GPU FourRoom Planning Eval + Offline Latent X-Ray (`probe_latents.py`).
+5. **Cell 5:** Package lean artifact `.zip` and print timing summary.""",
+        ),
+        _code_cell(f"{prefix}_c1", _kaggle_eval_config_source(spec)),
+        _code_cell(f"{prefix}_c2", _kaggle_eval_setup_source(spec)),
         _code_cell(
-            f"{prefix}_c{zip_num}_zip",
-            f"""# === Cell {zip_num}: Package Lean Artifact `.zip` & Timing Summary ===
+            f"{prefix}_c3",
+            "# === Cell 3: Verify Checkpoint & Download FourRoom Val HDF5 + Eval Suite ===\nrunner.download_data()",
+        ),
+        _code_cell(
+            f"{prefix}_c4_eval",
+            "# === Cell 4: Sharded 2-GPU FourRoom Eval & Offline Latent X-Ray ===\nCKPT_PATH, EVAL_OUT_DIR, XRAY_OUT = runner.eval_and_xray()",
+        ),
+        _code_cell(
+            f"{prefix}_c5_zip",
+            """# === Cell 5: Package Lean Artifact `.zip` & Timing Summary ===
 ZIP_PATH = runner.package_and_summarize(
     session_start_time=NOTEBOOK_START_TIME,
     session_start_str=NOTEBOOK_START_STR,
 )""",
-        )
-    )
-
+        ),
+    ]
     nb.cells = cells
     return nb
 
@@ -603,9 +693,17 @@ def generate_all_notebooks(*, check: bool = False) -> list[Path]:
         targets.append((REPO_ROOT / "notebooks" / "colab" / "pusht" / colab_spec.notebook_filename, colab_nb))
 
         kaggle_spec = ARM_SPECS["fourroom"][arm]
-        kaggle_nb = build_kaggle_notebook(kaggle_spec)
-        nbf.validate(kaggle_nb)
-        targets.append((REPO_ROOT / "notebooks" / "kaggle" / "fourroom" / kaggle_spec.notebook_filename, kaggle_nb))
+        if kaggle_spec.arm_kind != "eval_only_arm5":
+            kaggle_train_nb = build_kaggle_train_notebook(kaggle_spec)
+            nbf.validate(kaggle_train_nb)
+            targets.append(
+                (REPO_ROOT / "notebooks" / "kaggle" / "fourroom" / "train" / kaggle_spec.notebook_filename, kaggle_train_nb)
+            )
+        kaggle_eval_nb = build_kaggle_eval_notebook(kaggle_spec)
+        nbf.validate(kaggle_eval_nb)
+        targets.append(
+            (REPO_ROOT / "notebooks" / "kaggle" / "fourroom" / "eval" / kaggle_spec.notebook_filename, kaggle_eval_nb)
+        )
 
     mismatches: list[Path] = []
     written: list[Path] = []
@@ -630,12 +728,15 @@ def generate_all_notebooks(*, check: bool = False) -> list[Path]:
             )
         print(f"OK: All {len(targets)} generated notebooks match on disk.")
     else:
-        print(f"Generated {len(written)} notebooks (12 Colab Push-T + 12 Kaggle FourRoom).")
+        print(
+            f"Generated {len(written)} notebooks "
+            "(12 Colab Push-T + 11 Kaggle FourRoom train + 12 Kaggle FourRoom eval)."
+        )
     return [p for p, _ in targets]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate or verify all 24 per-arm NadiJEPA notebooks.")
+    parser = argparse.ArgumentParser(description="Generate or verify all 35 per-arm NadiJEPA notebooks.")
     parser.add_argument("--check", action="store_true", help="Exit non-zero if any notebook differs from generator output.")
     args = parser.parse_args()
     generate_all_notebooks(check=args.check)
