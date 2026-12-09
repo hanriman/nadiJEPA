@@ -325,7 +325,7 @@ def run(cfg):
     resolved_devices = _resolve_trainer_devices(trainer_kwargs)
 
     nadi_cfg = resolve_nadi_cfg(cfg)
-    if bool(nadi_cfg.get("dynamic_chunking", False)):
+    if bool(cfg.get("dynamic_chunking", False)) or bool(nadi_cfg.get("dynamic_chunking", False)):
         resolved_mamba_backend = resolve_mamba_backend(
             str(nadi_cfg.get("mamba_backend", "auto"))
         )

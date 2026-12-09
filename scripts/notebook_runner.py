@@ -1009,7 +1009,7 @@ class ExperimentRunner:
             )
         hint_block = ("\n" + "\n".join(hints)) if hints else ""
         raise RuntimeError(
-            f"[PRE-DOWNLOAD CHECK FAILED] Resume fingerprint mismatch in {source_dir}!\n"
+            f"[RESUME VALIDATION FAILED] Resume fingerprint mismatch in {source_dir}!\n"
             + "\n".join(mismatches)
             + hint_block
         )

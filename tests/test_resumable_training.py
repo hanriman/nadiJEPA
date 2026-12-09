@@ -263,9 +263,24 @@ def test_runner_rejects_auto_and_validates_fresh_vs_require_before_download(tmp_
     assert r_req.is_training_paused() is False
 
     # Real subprocess probe (_probe_runtime_hardware) must execute cleanly with zero SyntaxError
+    # AND match main_hjepa.py's Hydra config fingerprint resolution for NadiJEPA!
     probed = r_req._probe_runtime_hardware()
     assert set(probed.keys()) == {"gpu_name", "gpu_count", "precision", "mamba_backend"}
     assert probed["mamba_backend"] in ("pytorch", "cuda")
+
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
+    from hjepa_utils import resolve_nadi_cfg
+    from models.mamba2_wrapper import resolve_mamba_backend
+
+    if not OmegaConf.has_resolver("eval"):
+        OmegaConf.register_new_resolver("eval", eval)
+    with initialize_config_dir(version_base=None, config_dir=str((ROOT / "h_jepa" / "config" / "train").resolve())):
+        cfg_nadi = compose(config_name="pusht_nadijepa_l2")
+    nadi_cfg = resolve_nadi_cfg(cfg_nadi)
+    is_dc = bool(cfg_nadi.get("dynamic_chunking", False)) or bool(nadi_cfg.get("dynamic_chunking", False))
+    assert is_dc is True
+    assert resolve_mamba_backend(str(nadi_cfg.get("mamba_backend", "auto"))) == probed["mamba_backend"]
 
 
 def test_kaggle_train_and_eval_split_restore_and_pre_download_checks(tmp_path: Path):
