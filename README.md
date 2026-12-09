@@ -11,7 +11,7 @@
 - **Top-Down Slow-to-Fast Feedback:** Strictly causal EMA smoothing and a 1-layer residual Mamba-2 dechunker ($\mathcal{D}_{\text{hnet}}^{(\ell)}$) extrapolate active chunk anchors into lower-level predictor AdaLN conditioning gates with exact train–test parity.
 - **DDP-Invariant Compression & Anti-Collapse:** Global count-synced $\mathcal{L}_{\text{ratio}}^{(\ell)}$ ($\alpha_{\text{ratio}} = 0.02$) and per-timestep masked DDP `SIGReg` match single-GPU global-batch gradients across uneven clip lengths and dynamic chunk counts.
 - **Cascading Async Planner & Compute Pareto Slider:** Persistent multi-level Mamba-2 caches wake upper levels only on router pulses, scheduled arrivals, or slow-space surprise, and sweep Success Rate vs. Planner TFLOPs at test time via `nadi_plan.threshold_multiplier` ($r \in [0.8, 1.25]$) without retraining.
-- **Multi-Runtime Portability:** Runs identically across **Kaggle `T4 x2`** (`16-mixed`, pure-PyTorch SSD fallback, chunked ViT grad checkpointing), **Google Colab `L4`/`A100`**, and **Linux/SLURM** clusters (`bf16-mixed`, optional `mamba-ssm` CUDA kernels) with `GLOBAL_BATCH_SIZE = 128`.
+- **Multi-Runtime Portability & Same-GPU Resumable Training:** Runs identically across **Kaggle `T4 x2`** (`16-mixed`, pure-PyTorch SSD fallback, chunked ViT grad checkpointing, 11h graceful commit pauses), **Google Colab `T4`/`L4`/`A100`** (Drive-persisted multi-session chunks), and **Linux/SLURM** clusters (`bf16-mixed`, optional `mamba-ssm` CUDA kernels) with `GLOBAL_BATCH_SIZE = 128`, fail-loud `RESUME_MODE = "fresh" | "require"` hardware/schedule locks, live metric polling, and post-session Tier A/B diagnostics.
 
 ---
 
@@ -32,9 +32,11 @@ uv sync --python 3.11 --extra train --extra env --group dev
 uv run pytest tests/ -v
 ```
 
-### Turnkey Per-Arm Cloud Notebooks (Numbered `01`–`12` in Run Order)
-- **Kaggle `T4 x2` — Official FourRoom Distractors (`01`–`12`):** [`notebooks/kaggle/fourroom/`](notebooks/kaggle/fourroom/) (start top-to-bottom: [`01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/kaggle/fourroom/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/kaggle/fourroom/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/kaggle/fourroom/04_baseline_l2.ipynb))
-- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (`01`–`12`):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (lean core matrix: [`01_nadijepa_l2.ipynb`](notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/colab/pusht/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/colab/pusht/04_baseline_l2.ipynb); defaults to compute-fair `CLIP_START_STRIDE = 5` on `T1 = 32` arms)
+### Turnkey Per-Arm Cloud Notebooks (32 Total, Numbered `01`–`12` in Run Order)
+- **Kaggle `T4 x2` — Official FourRoom Distractors (Split `train/` & `eval/`):**
+  - **Training (8 trainable arms):** [`notebooks/kaggle/fourroom/train/`](notebooks/kaggle/fourroom/train/) (`01`, `03`, `05`, `06`, `08`–`11`; 11h graceful commit pause + multi-session resume via `RESUME_MODE = "require"` & `RESUME_FROM_KAGGLE_INPUT`)
+  - **Evaluation (all 12 arms, incl. official pretrained `04`/`07`/`12` & eval-only `02`):** [`notebooks/kaggle/fourroom/eval/`](notebooks/kaggle/fourroom/eval/) (start with [`eval/04_baseline_l2.ipynb`](notebooks/kaggle/fourroom/eval/04_baseline_l2.ipynb) or [`train/01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/train/01_nadijepa_l2.ipynb) → [`eval/01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/eval/01_nadijepa_l2.ipynb))
+- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (12 arms `01`–`12`):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (lean core matrix: [`01_nadijepa_l2.ipynb`](notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/colab/pusht/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/colab/pusht/04_baseline_l2.ipynb); defaults to compute-fair `CLIP_START_STRIDE = 5` on `T1 = 32` arms, explicit single-responsibility cells, strict same-GPU `RESUME_MODE`, and Tier A/B post-session diagnostics)
 
 ---
 
@@ -142,7 +144,7 @@ uv run python scripts/probe_latents.py \
 | [`docs/TRAINING_AND_ABLATIONS.md`](docs/TRAINING_AND_ABLATIONS.md) | Full ablation matrix (Arms 1a–6), stage-specific LRs, AMP/RoPE settings |
 | [`docs/EVAL_AND_PROBING.md`](docs/EVAL_AND_PROBING.md) | Sharded multi-GPU eval, threshold slider sweeps, `planning_compute.json`, and `probe_latents.py` |
 | [`docs/KAGGLE_AND_RUNTIMES.md`](docs/KAGGLE_AND_RUNTIMES.md) | Kaggle `T4 x2`, Google Colab, and Linux/SLURM runtime playbooks |
-| [`docs/TESTING.md`](docs/TESTING.md) | Automated `pytest` verification suite (Phase 0–5 + routing/ratio-loss upgrades) |
+| [`docs/TESTING.md`](docs/TESTING.md) | Automated `pytest` verification suite (92 tests: Phase 0–5, routing/ratio-loss upgrades, and resumable training / diagnostics) |
 | [`docs/AUDIT_AND_FIXES.md`](docs/AUDIT_AND_FIXES.md) | Repository audit log and verified remediations |
 | [`docs/nadiJEPA.md`](docs/nadiJEPA.md) | Complete unified technical specification (Mamba-2 DC, clamped calibration, split-temp routing, DDP ratio sync, inference slider, and multi-runtime playbook) |
 | [`docs/SLURM.md`](docs/SLURM.md) | SLURM cluster launch reference |

@@ -1,6 +1,6 @@
 # Testing & Verification Suite
 
-Every implementation phase (Phases 0–5 plus the Temporal H-Net Routing & Ratio-Loss Upgrades) has dedicated automated exit-criteria tests under `tests/`. Always run the full suite via `uv` before launching multi-hour GPU runs.
+Every implementation phase (Phases 0–5, the Temporal H-Net Routing & Ratio-Loss Upgrades, and Multi-Session Resumable Training / Diagnostics) has dedicated automated exit-criteria tests under `tests/`. Always run the full suite via `uv` before launching multi-hour GPU runs.
 
 ```bash
 # Run the complete verification suite
@@ -14,11 +14,12 @@ uv run pytest tests/test_phase3_pass2_unet.py -v
 uv run pytest tests/test_phase4_planner.py -v
 uv run pytest tests/test_phase5_probe_and_notebook.py -v
 uv run pytest tests/test_routing_and_ratio_upgrades.py -v
+uv run pytest tests/test_resumable_training.py -v
 ```
 
 ---
 
-## Test Matrix (85 Tests)
+## Test Matrix (92 Tests)
 
 | Phase | Test File | What It Verifies |
 | :---: | :--- | :--- |
@@ -30,12 +31,13 @@ uv run pytest tests/test_routing_and_ratio_upgrades.py -v
 | **2** | `tests/test_phase2_pass1_chunking.py` | Strict Pass-1 causality, `CausalSegmentActionPooler` segment isolation & `< 1e-6` prefix equivalence with identically zero cross-segment gradients, unbounded spans ($\Delta t = 1\dots 25$), degenerate $K_\ell=1$ batch, online encoder/router step parity (`< 1e-4`), and fixed-shape ring buffer strict checkpoint reload. |
 | **3** | `tests/test_phase3_pass2_unet.py` | Pass-2 causality ($L=2, 3$), stop-gradient audit ($\mathcal{L}_{\text{dechunk}}/\mathcal{L}_{\text{ratio}}$ non-zero into router/enc/dec and identically zero into $E^{(1\dots\ell)}$), single-frame vs. batched goal consistency (`< 1e-6`), stage-specific LR groups, 2-rank `gloo` DDP on normal + $K_\ell=1$ batches, uneven-rank $T=1$ DDP `compression_ratio_loss` sync, uneven-chunk-count 2-rank DDP chunked ViT parity, and $L=2, 3$ convergence smoke tests. |
 | **4** | `tests/test_phase4_planner.py` | End-to-end `step_online_cascade` & prefix parity ($L=2, 3$: `< 1e-4` for Mamba-2/router/dechunker, `< 1e-6` for mid-chunk prefix macro-actions), smooth LogSumExp soft-arrival gradients & locked $a_{\text{exec}}$ (strictly positive $\partial\mathcal{C}/\partial d_\tau > 0$ at $d=192$), $L=3$ cascading async wakeup & multi-step Arm 5 recurrent-state/`tau_plan` preservation, end-of-episode level-skip & `horizon_one_goal_cost_space='upper'` persistence, `n_envs=1` guard + `NadiLevelCostModel` batch slicing, and unified `solve_records` compute telemetry across both `NadiHierarchicalSolver` and `HierarchicalSolver`. |
-| **5** | `tests/test_phase5_probe_and_notebook.py` | End-to-end `scripts/probe_latents.py` on synthetic Push-T and FourRoom Distractors HDF5s (`xy`, `distractor0_xy`, `min_distractor_dist`, `distractor_teleport_immunity`), upstream pickled `HJEPA`/`JEPA` checkpoint backward-compatibility (`Attention.use_rope` guard, `LevelCostModel`, `probe_latents`), multi-column `RidgeCV` `R²` non-inflation check, `scripts/data/download_dataset.py` & `scripts/notebook_runner.py` unit tests, zero-drift check & `nbformat`/AST/token-free guardrails across all 24 per-arm notebooks (`notebooks/colab/pusht/` + `notebooks/kaggle/fourroom/`), `load_eval_config()` Hydra `defaults:` resolution across all Push-T and FourRoom train/eval configs, Arm 1b/NadiJEPA config parity, and `JEPA.rollout` RoPE context check. |
+| **5** | `tests/test_phase5_probe_and_notebook.py` | End-to-end `scripts/probe_latents.py` on synthetic Push-T and FourRoom Distractors HDF5s (`xy`, `distractor0_xy`, `min_distractor_dist`, `distractor_teleport_immunity`), upstream pickled `HJEPA`/`JEPA` checkpoint backward-compatibility (`Attention.use_rope` guard, `LevelCostModel`, `probe_latents`), multi-column `RidgeCV` `R²` non-inflation check, `scripts/data/download_dataset.py` & `scripts/notebook_runner.py` unit tests, zero-drift check & `nbformat`/AST/token-free guardrails across all 32 per-arm notebooks (`12` `notebooks/colab/pusht/` + `8` `notebooks/kaggle/fourroom/train/` + `12` `notebooks/kaggle/fourroom/eval/`), `load_eval_config()` Hydra `defaults:` resolution across all Push-T and FourRoom train/eval configs, Arm 1b/NadiJEPA config parity, and `JEPA.rollout` RoPE context check. |
 | **Upgrades** | `tests/test_routing_and_ratio_upgrades.py` | Sequential outer-to-inner router threshold calibration, `[0.15, 0.75]` clamp, one-time `recalibrate_step` + resume safety & checkpoint `tau` round-trip; split-temperature gradient separation (`p_ratio` $T=0.10$ strictly into $\mathcal{L}_{\text{ratio}}$, `p_smooth` $T=0.25$ strictly into EMA + STE, `use_split_temp_sigmoid=false` legacy fallback); 2-rank `gloo` DDP global count-synced $\mathcal{L}_{\text{ratio}}$ forward & backward gradient parity vs. single-GPU global batch; and inference-time threshold slider (`calibrate_eval_thresholds` identity at $r=1.0$, monotonic wakeup rate across $r \in \{0.8, 1.0, 1.25\}$, and online `CosineRouter.step` parity). |
+| **Resume & Diag** | `tests/test_resumable_training.py` | Strict `RESUME_MODE = "fresh" \| "require"` fail-loud validation (`auto` rejected), hardware & schedule fingerprint lock (`resume_fingerprint.json`, Hydra-vs-Runner `mamba_backend` parity, live `_probe_runtime_hardware()` subprocess test), `GracefulSessionStop` (`max_session_epochs` / `max_session_minutes`), `ModelObjectCallBack` completion-only final `*_object.ckpt` & atomic writes, explicit single-responsibility notebook cell structure (`validate_resume_state`, `restore_kaggle_input`, pure `download_data`, split `run_eval` / `run_xray`), live `metrics.csv` parsing/formatting, and Tier A + Tier B `run_session_diagnostics()` health flags. |
 
 ---
 
 ## CPU vs. GPU Notes
 
-- All 84 core tests run on CPU in ~65 seconds (using `gloo` DDP and the pure-PyTorch Mamba-2 backend).
-- `test_mamba2_cuda_vs_pytorch_parity_if_available` automatically runs on Ampere+ CUDA GPUs with `mamba-ssm` installed and skips cleanly on CPU / Turing T4.
+- All 91 core tests run on CPU in ~75 seconds (using `gloo` DDP and the pure-PyTorch Mamba-2 backend).
+- `test_mamba2_cuda_vs_pytorch_parity_if_available` automatically runs on Ampere+ CUDA GPUs with `mamba-ssm` installed and skips cleanly on CPU / Turing T4 (`91 passed, 1 skipped`).
