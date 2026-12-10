@@ -177,6 +177,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert 'env="fourroom"' in full_source
         # Explicit single-responsibility cell order: setup -> validate+restore -> pytest -> download -> train -> diag -> summary
         assert "runner.setup_env()" in code_cells[1].source
+        assert 'REPO_DIR = Path("/tmp/nadiJEPA") if IS_KAGGLE' in code_cells[1].source
         assert "runner.run_preflight_tests()" not in code_cells[1].source
         assert "runner.validate_resume_state()" in code_cells[2].source
         assert "runner.restore_kaggle_input()" in code_cells[2].source
@@ -224,6 +225,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert f'arm="{arm}"' in full_source
         assert 'env="fourroom"' in full_source
         assert "runner.setup_env()" in code_cells[1].source
+        assert 'REPO_DIR = Path("/tmp/nadiJEPA") if IS_KAGGLE' in code_cells[1].source
         assert "runner.run_preflight_tests()" not in code_cells[1].source
         assert "runner.validate_resume_state()" in code_cells[2].source
         assert "runner.restore_kaggle_input()" in code_cells[2].source
@@ -233,7 +235,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert "runner.run_xray(" in code_cells[6].source
         assert "runner.package_and_summarize(" in code_cells[7].source
         assert "runner.train(" not in full_source
-        assert "RESUME_FROM_KAGGLE_INPUT = None" in code_cells[0].source
+        assert "RESUME_FROM_KAGGLE_INPUT" not in code_cells[0].source
 
     # Verify download_data() has no hidden validate_resume_state() or _copy_kaggle_input_artifacts()
     import inspect

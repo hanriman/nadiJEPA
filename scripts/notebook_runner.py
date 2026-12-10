@@ -661,6 +661,7 @@ class ExperimentRunner:
         pin_memory: str | bool = "auto",
         drive_output_subdir: str = "Document/research/nadiJEPA",
         resume_from_kaggle_input: str | None = None,
+        kaggle_input_root: Path | None = None,
         use_wandb: bool = False,
         work_root: Path | None = None,
         project_out_dir: Path | None = None,
@@ -720,11 +721,30 @@ class ExperimentRunner:
             self.val_h5_name = "fourroom_tp35_d1_val.h5"
 
         self.train_from_scratch = bool(train_from_scratch)
-        self.resume_from_kaggle_input = resume_from_kaggle_input
+        raw_kag_in = None if resume_from_kaggle_input is None else str(resume_from_kaggle_input).strip()
+        self.resume_from_kaggle_input = (
+            None if (not raw_kag_in or raw_kag_in.lower() in ("none", "auto")) else raw_kag_in
+        )
+        self.kaggle_input_root = (
+            Path(kaggle_input_root) if kaggle_input_root is not None else Path("/kaggle/input")
+        )
+        self._resolved_kaggle_input: Path | None = None
+        has_attached_custom_1a = False
+        if (
+            self.platform == "kaggle"
+            and self.mode == "eval"
+            and self.spec.arm_kind == "official_1a"
+            and not self.train_from_scratch
+            and not self.resume_from_kaggle_input
+        ):
+            custom_1a_name = f"fourroom_{self.arm}"
+            has_attached_custom_1a = bool(
+                self._discover_kaggle_input_dirs(kind="eval", model_name=custom_1a_name)
+            )
         self.is_official_1a = (
             self.spec.arm_kind == "official_1a"
             and not self.train_from_scratch
-            and not (self.mode == "eval" and bool(self.resume_from_kaggle_input))
+            and not (self.mode == "eval" and (bool(self.resume_from_kaggle_input) or has_attached_custom_1a))
         )
         if self.is_official_1a and self.seed not in (42, 43, 44):
             raise ValueError(
@@ -932,22 +952,129 @@ class ExperimentRunner:
         out = subprocess.check_output([str(self.venv_py), "-c", script], text=True).strip()
         return json.loads(out.splitlines()[-1])
 
-    def _resolve_kaggle_input_dir(self) -> Path:
-        assert self.resume_from_kaggle_input
-        src = Path(self.resume_from_kaggle_input)
-        if not src.exists():
-            raise FileNotFoundError(
-                f"RESUME_FROM_KAGGLE_INPUT path does not exist: {src}. "
-                "Attach your previous Kaggle notebook output under 'Add Input' and verify the path."
+    def _iter_kaggle_input_roots(self, max_depth: int = 3) -> list[Path]:
+        """Return bounded candidate mount roots under `/kaggle/input` (depth 1..3).
+
+        Covers both classic `/kaggle/input/<slug>` and newer `/kaggle/input/notebooks/<user>/<slug>`
+        / `/kaggle/input/datasets/<user>/<slug>` layouts without walking inside large datasets.
+        """
+        root = self.kaggle_input_root
+        if not root.is_dir():
+            return []
+        skip_names = {"ckpts", "lightning_resume", "session_diagnostics", "spt", "lightning_logs", "logs"}
+        bases: list[Path] = []
+        queue: list[tuple[Path, int]] = [(root, 0)]
+        while queue:
+            cur, depth = queue.pop(0)
+            if depth > 0:
+                bases.append(cur)
+            if depth >= max_depth:
+                continue
+            try:
+                children = sorted(p for p in cur.iterdir() if p.is_dir() and not p.name.startswith("."))
+            except OSError:
+                continue
+            for child in children:
+                if child.name in skip_names:
+                    continue
+                queue.append((child, depth + 1))
+        return bases
+
+    def _has_run_artifacts(self, directory: Path, *, kind: str) -> bool:
+        if not directory.is_dir():
+            return False
+        has_last = (directory / "lightning_resume" / "last.ckpt").is_file()
+        has_fp = (directory / "resume_fingerprint.json").is_file()
+        has_final = bool(self._final_ckpt_candidates(directory))
+        if kind == "eval":
+            return has_final or has_last
+        return has_last or has_fp or has_final
+
+    def _discover_kaggle_input_dirs(
+        self,
+        *,
+        kind: str,
+        model_name: str | None = None,
+        allow_step_capped_fallback: bool | None = None,
+    ) -> list[Path]:
+        """Auto-discover matching run directories under `self.kaggle_input_root`."""
+        target_model = self.model_name if model_name is None else model_name
+        rel_seed = Path(self.env) / target_model / f"seed{self.seed}"
+        if allow_step_capped_fallback is None:
+            allow_step_capped_fallback = kind == "eval"
+
+        bases = self._iter_kaggle_input_roots(max_depth=3)
+        exact: list[Path] = []
+        seen: set[Path] = set()
+        for base in bases:
+            for candidate in (base / "ckpts" / rel_seed, base / rel_seed):
+                if self._has_run_artifacts(candidate, kind=kind):
+                    resolved = candidate.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        exact.append(candidate)
+        if exact or not allow_step_capped_fallback:
+            return exact
+
+        # Eval fallback: allow discovering a step-capped smoke-test run (e.g. fourroom_6_nadijepa_l2_s50/seed42)
+        smoke_pat = re.compile(rf"^{re.escape(target_model)}_s\d+$")
+        smoke_matches: list[Path] = []
+        for base in bases:
+            for env_dir in (base / "ckpts" / self.env, base / self.env):
+                if not env_dir.is_dir():
+                    continue
+                try:
+                    model_dirs = sorted(p for p in env_dir.iterdir() if p.is_dir() and smoke_pat.match(p.name))
+                except OSError:
+                    continue
+                for mdir in model_dirs:
+                    candidate = mdir / f"seed{self.seed}"
+                    if self._has_run_artifacts(candidate, kind=kind):
+                        resolved = candidate.resolve()
+                        if resolved not in seen:
+                            seen.add(resolved)
+                            smoke_matches.append(candidate)
+        return smoke_matches
+
+    def _resolve_kaggle_input_dir(self, *, kind: str = "resume") -> Path | None:
+        if self.resume_from_kaggle_input:
+            src = Path(self.resume_from_kaggle_input)
+            if not src.exists():
+                raise FileNotFoundError(
+                    f"RESUME_FROM_KAGGLE_INPUT path does not exist: {src}. "
+                    "Attach your previous Kaggle notebook output under 'Add Input' and verify the path."
+                )
+            rel_seed = Path(self.env) / self.model_name / f"seed{self.seed}"
+            for candidate in (src / "ckpts" / rel_seed, src / rel_seed, src):
+                if candidate.is_dir():
+                    if candidate != src or self._has_run_artifacts(candidate, kind=kind):
+                        return candidate
+            if kind == "eval":
+                smoke_pat = re.compile(rf"^{re.escape(self.model_name)}_s\d+$")
+                smoke_matches: list[Path] = []
+                for env_dir in (src / "ckpts" / self.env, src / self.env):
+                    if not env_dir.is_dir():
+                        continue
+                    for mdir in sorted(p for p in env_dir.iterdir() if p.is_dir() and smoke_pat.match(p.name)):
+                        cand = mdir / f"seed{self.seed}"
+                        if self._has_run_artifacts(cand, kind=kind):
+                            smoke_matches.append(cand)
+                if len(smoke_matches) == 1:
+                    return smoke_matches[0]
+            return src
+
+        matches = self._discover_kaggle_input_dirs(kind=kind)
+        if not matches:
+            return None
+        if len(matches) > 1:
+            listed = "\n".join(f"  - {m}" for m in matches)
+            raise RuntimeError(
+                f"[RESUME VALIDATION FAILED] Multiple matching Kaggle input checkpoints found under "
+                f"{self.kaggle_input_root} for {self.env}/{self.model_name}/seed{self.seed}:\n"
+                f"{listed}\n"
+                "Attach only a single previous notebook output under Kaggle 'Add Input' (detach older versions)."
             )
-        rel_seed = Path(self.env) / self.model_name / f"seed{self.seed}"
-        for candidate in (src / "ckpts" / rel_seed, src / rel_seed, src):
-            if candidate.is_dir():
-                if candidate != src or (candidate / "lightning_resume" / "last.ckpt").is_file() or any(
-                    candidate.glob("*_object.ckpt")
-                ):
-                    return candidate
-        return src
+        return matches[0]
 
     def _read_train_status(self, directory: Path | None = None) -> dict | None:
         base = self.run_dir if directory is None else Path(directory)
@@ -1027,17 +1154,26 @@ class ExperimentRunner:
                 print("[RESUME VALIDATION] Official pretrained H-JEPA checkpoint will be downloaded.")
                 return {"action": "eval_official"}
             if self.platform == "kaggle":
-                check_dir = (
-                    self._resolve_kaggle_input_dir()
-                    if self.resume_from_kaggle_input
-                    else self.run_dir
-                )
+                local_ckpts = self._final_ckpt_candidates(self.run_dir)
+                if local_ckpts and not self.resume_from_kaggle_input:
+                    check_dir = self.run_dir
+                    discovered = None
+                else:
+                    discovered = self._resolve_kaggle_input_dir(kind="eval")
+                    check_dir = discovered if discovered is not None else self.run_dir
                 ckpts = self._final_ckpt_candidates(check_dir)
                 if not ckpts:
+                    if discovered is None:
+                        raise RuntimeError(
+                            f"[RESUME VALIDATION FAILED] No final *_object.ckpt found in {self.run_dir} "
+                            f"or under {self.kaggle_input_root} (expected ckpts/{self.env}/{self.model_name}/seed{self.seed})! "
+                            "Attach your completed Kaggle training notebook output under 'Add Input'."
+                        )
                     raise RuntimeError(
                         f"[RESUME VALIDATION FAILED] No final *_object.ckpt found in {check_dir}! "
-                        "Attach your completed Kaggle training notebook output and set RESUME_FROM_KAGGLE_INPUT."
+                        "Make sure your attached Kaggle training notebook completed training (status='completed')."
                     )
+                self._resolved_kaggle_input = check_dir
                 print(f"[RESUME VALIDATION PASSED] Eval checkpoint verified: {ckpts[-1]}")
                 return {"action": "eval_restore", "source_dir": str(check_dir), "ckpt": str(ckpts[-1])}
             # Colab SKIP_TRAINING=True or eval_only_arm5
@@ -1059,11 +1195,20 @@ class ExperimentRunner:
         local_finals = self._final_ckpt_candidates(self.run_dir)
 
         if self.resume_mode == "fresh":
-            if self.platform == "kaggle" and self.resume_from_kaggle_input:
-                raise RuntimeError(
-                    "[RESUME VALIDATION FAILED] RESUME_MODE='fresh' cannot be used with RESUME_FROM_KAGGLE_INPUT! "
-                    "Set RESUME_MODE='require' to resume from Kaggle input, or set RESUME_FROM_KAGGLE_INPUT=None."
-                )
+            if self.platform == "kaggle":
+                if self.resume_from_kaggle_input:
+                    raise RuntimeError(
+                        "[RESUME VALIDATION FAILED] RESUME_MODE='fresh' cannot be used with RESUME_FROM_KAGGLE_INPUT! "
+                        "Set RESUME_MODE='require' to resume from Kaggle input, or set RESUME_FROM_KAGGLE_INPUT=None."
+                    )
+                attached = self._discover_kaggle_input_dirs(kind="resume")
+                if attached:
+                    listed = ", ".join(str(p) for p in attached)
+                    raise RuntimeError(
+                        f"[RESUME VALIDATION FAILED] RESUME_MODE='fresh', but an attached Kaggle input already "
+                        f"contains a checkpoint for this run: {listed}. "
+                        "Set RESUME_MODE='require' to continue training, or detach the previous notebook under Kaggle 'Add Input' to start fresh."
+                    )
             existing = ([local_last] if local_last.is_file() else []) + local_finals
             if existing:
                 rel_list = [str(p.relative_to(self.run_dir)) for p in existing]
@@ -1077,16 +1222,20 @@ class ExperimentRunner:
 
         # RESUME_MODE == "require"
         if self.platform == "kaggle":
-            if local_last.is_file():
+            if local_last.is_file() and not self.resume_from_kaggle_input:
                 check_dir = self.run_dir
-            elif self.resume_from_kaggle_input:
-                check_dir = self._resolve_kaggle_input_dir()
             else:
-                raise RuntimeError(
-                    "[RESUME VALIDATION FAILED] RESUME_MODE='require' on Kaggle requires "
-                    "RESUME_FROM_KAGGLE_INPUT pointing to your previous training notebook's output "
-                    "(containing lightning_resume/last.ckpt and resume_fingerprint.json)!"
-                )
+                discovered = self._resolve_kaggle_input_dir(kind="resume")
+                if discovered is not None:
+                    check_dir = discovered
+                else:
+                    raise RuntimeError(
+                        f"[RESUME VALIDATION FAILED] RESUME_MODE='require' on Kaggle could not find a prior "
+                        f"checkpoint under {self.kaggle_input_root} for ckpts/{self.env}/{self.model_name}/seed{self.seed}! "
+                        "Attach your previous training notebook's output under Kaggle 'Add Input' "
+                        "(containing lightning_resume/last.ckpt and resume_fingerprint.json)."
+                    )
+            self._resolved_kaggle_input = check_dir
         else:
             check_dir = self.run_dir
 
@@ -1151,12 +1300,26 @@ class ExperimentRunner:
         }
 
     def restore_kaggle_input(self) -> list[str]:
-        """Explicitly copy checkpoints, resume state, and prior diagnostics from `RESUME_FROM_KAGGLE_INPUT`."""
+        """Copy checkpoints, resume state, and prior diagnostics from the attached Kaggle input into `RUN_DIR`."""
         with self.cell_timer("Restore Kaggle Input"):
-            if self.platform != "kaggle" or not self.resume_from_kaggle_input:
-                print("No RESUME_FROM_KAGGLE_INPUT configured -> skipping Kaggle input restore.")
+            if self.platform != "kaggle":
+                print("Non-Kaggle platform -> skipping Kaggle input restore.")
                 return []
-            src = self._resolve_kaggle_input_dir()
+            if self.skip_training and self.is_official_1a:
+                print("Official pretrained checkpoint mode -> skipping Kaggle input restore.")
+                return []
+            if not self.skip_training and self.resume_mode == "fresh":
+                print("RESUME_MODE='fresh' -> skipping Kaggle input restore.")
+                return []
+            kind = "eval" if self.skip_training else "resume"
+            src = (
+                self._resolved_kaggle_input
+                if self._resolved_kaggle_input is not None
+                else self._resolve_kaggle_input_dir(kind=kind)
+            )
+            if src is None:
+                print("No attached Kaggle input found -> skipping Kaggle input restore.")
+                return []
             if src.resolve() == self.run_dir.resolve():
                 print(f"Kaggle input already at {self.run_dir} -> nothing to copy.")
                 return []
@@ -1830,9 +1993,8 @@ class ExperimentRunner:
                 f"Status        : ⏸️  PAUSED ({st.get('reason')}, boundary={st.get('boundary')}) "
                 f"at epoch {st.get('epoch')}/{st.get('max_epochs')}, step={st.get('global_step')}"
             )
-            print("Next Step     : Attach this notebook's output as Input, set RESUME_MODE='require'")
-            print("                and RESUME_FROM_KAGGLE_INPUT='/kaggle/input/<this-notebook-slug>',")
-            print("                then click 'Save & Run All' to continue training.")
+            print("Next Step     : Attach this notebook's output under Kaggle 'Add Input', set RESUME_MODE='require',")
+            print("                and click 'Save & Run All' to continue training (input is auto-discovered).")
         elif self._is_training_completed(self.run_dir):
             final_ckpt = self.locate_final_ckpt()
             print(f"Status        : ✅ TRAINING COMPLETE ({final_ckpt.name})")

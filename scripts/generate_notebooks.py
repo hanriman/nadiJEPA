@@ -450,8 +450,7 @@ def _kaggle_train_config_source(spec: ArmSpec) -> str:
         "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (64/GPU x 2 T4s = 128)",
         "",
         "# Multi-Session Kaggle 'Save & Run All (Commit)' Controls (validated in Cell 3 BEFORE pytest & download)",
-        'RESUME_MODE = "fresh"          # "fresh" (Session 1) | "require" (Session 2+; fails loud if missing/mismatch)',
-        'RESUME_FROM_KAGGLE_INPUT = None  # Session 2+: "/kaggle/input/<prev-train-notebook-slug>"',
+        'RESUME_MODE = "fresh"          # "fresh" (Session 1) | "require" (Session 2+; auto-discovers attached Kaggle input)',
         "RESUME_EVERY_N_MINUTES = 15    # Periodic full-state resume checkpoint interval in minutes",
         "MAX_SESSION_MINUTES = 660      # 11h clean pause margin before Kaggle's 12h hard timeout",
         "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (keeps MAX_EPOCHS LR curve intact)",
@@ -492,7 +491,6 @@ def _kaggle_train_setup_source(spec: ArmSpec) -> str:
             "    session_xray_episodes=SESSION_XRAY_EPISODES,",
             "    session_eval_tasks=SESSION_EVAL_TASKS,",
             "    run_preflight_tests=RUN_PREFLIGHT_TESTS,",
-            "    resume_from_kaggle_input=RESUME_FROM_KAGGLE_INPUT,",
             "    use_wandb=USE_WANDB,",
         ]
     )
@@ -504,7 +502,8 @@ import sys
 IS_KAGGLE = Path("/kaggle/working").exists()
 WORK_ROOT = Path("/kaggle/working") if IS_KAGGLE else Path.cwd() / "_kaggle_local"
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
-REPO_DIR = WORK_ROOT / "nadiJEPA"
+# Keep repo + ~6 GB .venv in ephemeral /tmp on Kaggle so they are NOT committed into /kaggle/working output
+REPO_DIR = Path("/tmp/nadiJEPA") if IS_KAGGLE else WORK_ROOT / "nadiJEPA"
 
 if not (REPO_DIR / ".git").exists():
     subprocess.run(["git", "clone", "--branch", REPO_BRANCH, REPO_URL, str(REPO_DIR)], check=True)
@@ -540,13 +539,13 @@ def build_kaggle_train_notebook(spec: ArmSpec) -> nbf.NotebookNode:
 {spec.description}
 
 > **Kaggle Commit Workflow ("Save & Run All"):** Select **Accelerator: GPU T4 x2** and **Internet: On** (zero tokens or secrets required).
-> - **Session 1:** Keep `RESUME_MODE = "fresh"` and `RESUME_FROM_KAGGLE_INPUT = None`, then click **Save & Run All**. If training does not finish within `MAX_SESSION_MINUTES = 660` (11h), it pauses cleanly before Kaggle's 12h timeout and commits `lightning_resume/last.ckpt` + `resume_fingerprint.json`.
-> - **Session 2+:** Attach the previous version's output under **Add Input**, set `RESUME_MODE = "require"` and `RESUME_FROM_KAGGLE_INPUT = "/kaggle/input/<prev-slug>"`, and click **Save & Run All**. **Cell 3** validates resume state & hardware lock *before* pytest and dataset download.
+> - **Session 1:** Keep `RESUME_MODE = "fresh"` with no prior run attached under **Add Input**, then click **Save & Run All**. If training does not finish within `MAX_SESSION_MINUTES = 660` (11h), it pauses cleanly before Kaggle's 12h timeout and commits `lightning_resume/last.ckpt` + `resume_fingerprint.json`.
+> - **Session 2+:** Attach the previous version's output under **Add Input**, set `RESUME_MODE = "require"`, and click **Save & Run All** (input path is auto-discovered). **Cell 3** validates resume state & hardware lock *before* pytest and dataset download.
 > - **Diagnostics Included:** Cell 7 runs fast Tier B (2-task eval) + Tier A (16-ep Latent X-Ray) + `OK`/`WARNING` health flags right before commit.
 > - **When Complete:** Attach this notebook's output to `notebooks/kaggle/fourroom/eval/{spec.notebook_filename}` to run full 50-task 2-GPU Planning Eval, 40-ep Latent X-Ray, and `.zip` packaging.
 
 ### Notebook Flow
-1. **Cell 1 *(Edit Here)*:** Seed, epochs/stride, `RESUME_MODE`, `RESUME_FROM_KAGGLE_INPUT`, and diagnostic settings.
+1. **Cell 1 *(Edit Here)*:** Seed, epochs/stride, `RESUME_MODE`, and diagnostic settings.
 2. **Cell 2:** Clone/update repo & `uv` Python 3.11 environment setup (`runner.setup_env()`).
 3. **Cell 3:** Fail-loud resume/hardware check & explicit Kaggle input restore (`validate_resume_state()` + `restore_kaggle_input()`).
 4. **Cell 4:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).
@@ -588,16 +587,6 @@ runner.summarize_train_session(
 
 
 def _kaggle_eval_config_source(spec: ArmSpec) -> str:
-    if spec.arm_kind == "official_1a":
-        input_comment = (
-            'None = auto-download official jepa-world-models/h-jepa ckpt; '
-            'or "/kaggle/input/<train-slug>" for your from-scratch checkpoint'
-        )
-    elif spec.arm_kind == "eval_only_arm5":
-        input_comment = 'Required: "/kaggle/input/<01-nadijepa-l2-train-slug>" (output of train/01_nadijepa_l2.ipynb)'
-    else:
-        input_comment = f'Required: "/kaggle/input/<train-slug>" (output of train/{spec.notebook_filename})'
-
     lines = [
         f"# === Cell 1: Session Start & Evaluation Configuration — {spec.title} ===",
         "import datetime",
@@ -613,10 +602,7 @@ def _kaggle_eval_config_source(spec: ArmSpec) -> str:
         "",
         "SEED = 42                      # 42 | 43 | 44 (official FourRoom checkpoints exist for 42, 43, 44)",
         "",
-        "# Checkpoint Input (validated in Cell 3 BEFORE pytest & val HDF5 download)",
-        f'RESUME_FROM_KAGGLE_INPUT = None  # {input_comment}',
-        "",
-        "# Evaluation & Probing",
+        "# Evaluation & Probing (trained checkpoint is auto-discovered from Kaggle 'Add Input' in Cell 3)",
         "EVAL_NUM_TASKS = 50            # 50 (full FourRoom benchmark) | 20 | 2 (quick test)",
     ]
     if spec.is_nadi:
@@ -649,7 +635,6 @@ def _kaggle_eval_setup_source(spec: ArmSpec) -> str:
         [
             "    probe_max_episodes=PROBE_MAX_EPISODES,",
             "    run_preflight_tests=RUN_PREFLIGHT_TESTS,",
-            "    resume_from_kaggle_input=RESUME_FROM_KAGGLE_INPUT,",
         ]
     )
     kwargs_block = "\n".join(runner_kwargs)
@@ -660,7 +645,8 @@ import sys
 IS_KAGGLE = Path("/kaggle/working").exists()
 WORK_ROOT = Path("/kaggle/working") if IS_KAGGLE else Path.cwd() / "_kaggle_local"
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
-REPO_DIR = WORK_ROOT / "nadiJEPA"
+# Keep repo + ~6 GB .venv in ephemeral /tmp on Kaggle so they are NOT committed into /kaggle/working output
+REPO_DIR = Path("/tmp/nadiJEPA") if IS_KAGGLE else WORK_ROOT / "nadiJEPA"
 
 if not (REPO_DIR / ".git").exists():
     subprocess.run(["git", "clone", "--branch", REPO_BRANCH, REPO_URL, str(REPO_DIR)], check=True)
@@ -688,19 +674,19 @@ def build_kaggle_eval_notebook(spec: ArmSpec) -> nbf.NotebookNode:
     }
     if spec.arm_kind == "official_1a":
         eval_note = (
-            "Leave `RESUME_FROM_KAGGLE_INPUT = None` to automatically download and evaluate the official pretrained "
-            "FourRoom checkpoint from `jepa-world-models/h-jepa` (0 training compute), or point it to a custom "
-            "checkpoint directory."
+            "Leave **Add Input** empty to automatically download and evaluate the official pretrained "
+            "FourRoom checkpoint from `jepa-world-models/h-jepa` (0 training compute), or attach your "
+            "from-scratch training notebook output under **Add Input** (auto-discovered in **Cell 3**)."
         )
     elif spec.arm_kind == "eval_only_arm5":
         eval_note = (
-            "Attach your finished `train/01_nadijepa_l2.ipynb` output under **Add Input** and set "
-            "`RESUME_FROM_KAGGLE_INPUT` to evaluate it with every-step replanning (`nadi_plan.every_step_replan=true`)."
+            "Attach your finished `train/01_nadijepa_l2.ipynb` output under **Add Input** "
+            "(auto-discovered in **Cell 3**) to evaluate it with every-step replanning (`nadi_plan.every_step_replan=true`)."
         )
     else:
         eval_note = (
-            f"Attach your finished `train/{spec.notebook_filename}` output under **Add Input** and set "
-            "`RESUME_FROM_KAGGLE_INPUT` (verified in **Cell 3** before pytest & val HDF5 download). Skips the 4.06 GB training HDF5."
+            f"Attach your finished `train/{spec.notebook_filename}` output under **Add Input** "
+            "(auto-discovered & verified in **Cell 3** before pytest & val HDF5 download). Skips the 4.06 GB training HDF5."
         )
 
     prefix = f"kaggle_fourroom_eval_{spec.arm}"
@@ -715,7 +701,7 @@ def build_kaggle_eval_notebook(spec: ArmSpec) -> nbf.NotebookNode:
 > {eval_note}
 
 ### Notebook Flow
-1. **Cell 1 *(Edit Here)*:** Seed, `RESUME_FROM_KAGGLE_INPUT`, and eval/X-Ray settings.
+1. **Cell 1 *(Edit Here)*:** Seed and eval/X-Ray settings.
 2. **Cell 2:** Clone/update repo & `uv` Python 3.11 environment setup (`runner.setup_env()`).
 3. **Cell 3:** Verify trained checkpoint & restore Kaggle input (`validate_resume_state()` + `restore_kaggle_input()`).
 4. **Cell 4:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).

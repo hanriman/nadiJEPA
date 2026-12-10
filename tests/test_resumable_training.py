@@ -313,7 +313,9 @@ def test_kaggle_train_and_eval_split_restore_and_pre_download_checks(tmp_path: P
     with pytest.raises(RuntimeError, match="cannot be used with RESUME_FROM_KAGGLE_INPUT"):
         r_bad.validate_resume_state(hardware_info=hw_kag)
 
-    # 2) Require without RESUME_FROM_KAGGLE_INPUT fails loud
+    # 2) Require without any attached Kaggle input fails loud
+    empty_kag_in = tmp_path / "empty_kaggle_input"
+    empty_kag_in.mkdir(parents=True, exist_ok=True)
     r_missing = ExperimentRunner(
         platform="kaggle",
         mode="train",
@@ -322,9 +324,10 @@ def test_kaggle_train_and_eval_split_restore_and_pre_download_checks(tmp_path: P
         repo_dir=ROOT,
         resume_mode="require",
         resume_from_kaggle_input=None,
+        kaggle_input_root=empty_kag_in,
         work_root=tmp_path / "kag_work_missing",
     )
-    with pytest.raises(RuntimeError, match="requires RESUME_FROM_KAGGLE_INPUT"):
+    with pytest.raises(RuntimeError, match="could not find a prior checkpoint"):
         r_missing.validate_resume_state(hardware_info=hw_kag)
 
     # 3) Require with dataset root auto-resolves nested ckpts/fourroom/.../seed42 & copies lightning_resume/last.ckpt + session_diagnostics
@@ -393,10 +396,187 @@ def test_kaggle_train_and_eval_split_restore_and_pre_download_checks(tmp_path: P
         env="fourroom",
         arm="1a_baseline_l2",
         repo_dir=ROOT,
+        kaggle_input_root=empty_kag_in,
         work_root=tmp_path / "kag_eval_1a_off",
     )
     assert r_eval_1a_off.is_official_1a is True
     assert r_eval_1a_off.validate_resume_state()["action"] == "eval_official"
+
+
+def test_kaggle_input_auto_discovery_train_eval_and_guardrails(tmp_path: Path):
+    hw_kag = {"gpu_name": "Tesla T4", "gpu_count": 2, "precision": "16-mixed", "mamba_backend": "pytorch"}
+
+    # Simulate Kaggle's newer /kaggle/input/notebooks/<user>/<slug>/ckpts/... layout (step-capped smoke test _s50)
+    kag_in = tmp_path / "kaggle_input"
+    pt1_seed = (
+        kag_in
+        / "notebooks"
+        / "rightfel"
+        / "nadijepa-kaggle-t4-x2-train-pt-1"
+        / "ckpts"
+        / "fourroom"
+        / "fourroom_6_nadijepa_l2_s50"
+        / "seed42"
+    )
+    (pt1_seed / "lightning_resume").mkdir(parents=True, exist_ok=True)
+    (pt1_seed / "lightning_resume" / "last.ckpt").write_bytes(b"pt1-last-ckpt")
+    (pt1_seed / "normalizer.pt").write_bytes(b"norm")
+    (pt1_seed / "config.yaml").write_text("seed: 42\n")
+    (pt1_seed / "session_diagnostics").mkdir(parents=True, exist_ok=True)
+    (pt1_seed / "session_diagnostics" / "probe_xray_epoch_1.json").write_text('{"ok": true}')
+    write_resume_fingerprint(
+        pt1_seed,
+        _make_fp(gpu_name="Tesla T4", gpu_count=2, precision="16-mixed", max_epochs=2, clip_start_stride=5),
+    )
+    write_train_status(
+        pt1_seed,
+        status="paused",
+        epoch=1,
+        global_step=50,
+        max_epochs=2,
+        reason="max_session_epochs",
+        boundary="epoch_end",
+    )
+
+    # 1) RESUME_MODE='fresh' fails loud when a matching checkpoint is attached under /kaggle/input
+    r_fresh_conflict = ExperimentRunner(
+        platform="kaggle",
+        mode="train",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        max_epochs=2,
+        train_steps_per_epoch=50,
+        resume_mode="fresh",
+        kaggle_input_root=kag_in,
+        work_root=tmp_path / "work_fresh_conflict",
+    )
+    with pytest.raises(RuntimeError, match="attached Kaggle input already contains a checkpoint"):
+        r_fresh_conflict.validate_resume_state(hardware_info=hw_kag)
+
+    # 2) RESUME_MODE='require' auto-discovers /kaggle/input/notebooks/<user>/<slug>/ckpts/... with ZERO manual path
+    r_train_pt2 = ExperimentRunner(
+        platform="kaggle",
+        mode="train",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        max_epochs=2,
+        train_steps_per_epoch=50,
+        resume_mode="require",
+        kaggle_input_root=kag_in,
+        work_root=tmp_path / "work_pt2",
+    )
+    res = r_train_pt2.validate_resume_state(hardware_info=hw_kag)
+    assert res["action"] == "resume"
+    assert Path(res["source_dir"]) == pt1_seed
+    copied = r_train_pt2.restore_kaggle_input()
+    assert "lightning_resume/last.ckpt" in copied
+    assert "session_diagnostics/probe_xray_epoch_1.json" in copied
+    assert (r_train_pt2.run_dir / "lightning_resume" / "last.ckpt").read_bytes() == b"pt1-last-ckpt"
+
+    # 3) Eval notebook fails loud when attached input is still paused (no final *_object.ckpt)
+    r_eval_paused = ExperimentRunner(
+        platform="kaggle",
+        mode="eval",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        kaggle_input_root=kag_in,
+        work_root=tmp_path / "work_eval_paused",
+    )
+    with pytest.raises(RuntimeError, match="No final \\*_object.ckpt found"):
+        r_eval_paused.validate_resume_state(hardware_info=hw_kag)
+
+    # 4) Multiple matching inputs attached at once -> fails loud with clear ambiguity error
+    pt2_dup = (
+        kag_in
+        / "nadijepa-kaggle-t4-x2-train-pt-2"
+        / "ckpts"
+        / "fourroom"
+        / "fourroom_6_nadijepa_l2_s50"
+        / "seed42"
+    )
+    (pt2_dup / "lightning_resume").mkdir(parents=True, exist_ok=True)
+    (pt2_dup / "lightning_resume" / "last.ckpt").write_bytes(b"pt2-last-ckpt")
+    write_resume_fingerprint(
+        pt2_dup,
+        _make_fp(gpu_name="Tesla T4", gpu_count=2, precision="16-mixed", max_epochs=2, clip_start_stride=5),
+    )
+    r_ambig = ExperimentRunner(
+        platform="kaggle",
+        mode="train",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        max_epochs=2,
+        train_steps_per_epoch=50,
+        resume_mode="require",
+        kaggle_input_root=kag_in,
+        work_root=tmp_path / "work_ambig",
+    )
+    with pytest.raises(RuntimeError, match="Multiple matching Kaggle input checkpoints found"):
+        r_ambig.validate_resume_state(hardware_info=hw_kag)
+
+    # 5) Eval notebook auto-discovers a completed _s50 smoke-test checkpoint (and works for Arm 5 too!)
+    kag_eval_in = tmp_path / "kaggle_input_eval_smoke"
+    done_smoke = (
+        kag_eval_in
+        / "notebooks"
+        / "rightfel"
+        / "nadijepa-kaggle-t4-x2-train-pt-2"
+        / "ckpts"
+        / "fourroom"
+        / "fourroom_6_nadijepa_l2_s50"
+        / "seed42"
+    )
+    done_smoke.mkdir(parents=True, exist_ok=True)
+    (done_smoke / "fourroom_6_nadijepa_l2_s50_object.ckpt").write_bytes(b"smoke-final-ckpt")
+    (done_smoke / "normalizer.pt").write_bytes(b"norm")
+    (done_smoke / "config.yaml").write_text("seed: 42\n")
+
+    r_eval_smoke = ExperimentRunner(
+        platform="kaggle",
+        mode="eval",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        kaggle_input_root=kag_eval_in,
+        work_root=tmp_path / "work_eval_smoke",
+    )
+    ev_res = r_eval_smoke.validate_resume_state(hardware_info=hw_kag)
+    assert ev_res["action"] == "eval_restore"
+    assert Path(ev_res["source_dir"]) == done_smoke
+    r_eval_smoke.restore_kaggle_input()
+    assert r_eval_smoke.locate_final_ckpt().name == "fourroom_6_nadijepa_l2_s50_object.ckpt"
+
+    r_eval_arm5_auto = ExperimentRunner(
+        platform="kaggle",
+        mode="eval",
+        env="fourroom",
+        arm="5_every_step_replan_l2",
+        repo_dir=ROOT,
+        kaggle_input_root=kag_eval_in,
+        work_root=tmp_path / "work_eval_arm5_auto",
+    )
+    assert r_eval_arm5_auto.validate_resume_state(hardware_info=hw_kag)["action"] == "eval_restore"
+
+    # 6) Official 1a eval auto-discovers attached from-scratch 1a checkpoint instead of downloading official ckpt
+    kag_1a_in = tmp_path / "kaggle_input_1a_custom"
+    custom_1a = kag_1a_in / "my-1a-run" / "ckpts" / "fourroom" / "fourroom_1a_baseline_l2" / "seed42"
+    custom_1a.mkdir(parents=True, exist_ok=True)
+    (custom_1a / "fourroom_1a_baseline_l2_object.ckpt").write_bytes(b"custom-1a-ckpt")
+    r_eval_1a_custom = ExperimentRunner(
+        platform="kaggle",
+        mode="eval",
+        env="fourroom",
+        arm="1a_baseline_l2",
+        repo_dir=ROOT,
+        kaggle_input_root=kag_1a_in,
+        work_root=tmp_path / "work_eval_1a_custom",
+    )
+    assert r_eval_1a_custom.is_official_1a is False
+    assert r_eval_1a_custom.validate_resume_state(hardware_info=hw_kag)["action"] == "eval_restore"
 
 
 def test_mid_epoch_hard_kill_and_resume_exact_lr_continuity(tmp_path: Path):
