@@ -140,12 +140,13 @@ uv run python scripts/probe_latents.py \
 | Document | Contents |
 | :--- | :--- |
 | [`docs/README.md`](docs/README.md) | Documentation index & 60-second quickstart |
+| [`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md) | Reverse-chronological research & experiment log (latest at top: results scoreboard, decisions, bugs, fixes & next steps) |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Codebase module map, two-pass U-Net dataflow, Mamba-2 parity & planner design |
 | [`docs/TRAINING_AND_ABLATIONS.md`](docs/TRAINING_AND_ABLATIONS.md) | Full ablation matrix (Arms 1a–6), stage-specific LRs, AMP/RoPE settings |
 | [`docs/EVAL_AND_PROBING.md`](docs/EVAL_AND_PROBING.md) | Sharded multi-GPU eval, threshold slider sweeps, `planning_compute.json`, and `probe_latents.py` |
 | [`docs/KAGGLE_AND_RUNTIMES.md`](docs/KAGGLE_AND_RUNTIMES.md) | Kaggle `T4 x2`, Google Colab, and Linux/SLURM runtime playbooks |
-| [`docs/TESTING.md`](docs/TESTING.md) | Automated `pytest` verification suite (92 tests: Phase 0–5, routing/ratio-loss upgrades, and resumable training / diagnostics) |
-| [`docs/AUDIT_AND_FIXES.md`](docs/AUDIT_AND_FIXES.md) | Repository audit log and verified remediations |
+| [`docs/TESTING.md`](docs/TESTING.md) | Automated `pytest` verification suite (93 tests: Phase 0–5, routing/ratio-loss upgrades, and resumable training / diagnostics) |
+| [`docs/AUDIT_AND_FIXES.md`](docs/AUDIT_AND_FIXES.md) | Repository & empirical forensic audit log (resolved fixes + open pre-run blockers) |
 | [`docs/nadiJEPA.md`](docs/nadiJEPA.md) | Complete unified technical specification (Mamba-2 DC, clamped calibration, split-temp routing, DDP ratio sync, inference slider, and multi-runtime playbook) |
 | [`docs/SLURM.md`](docs/SLURM.md) | SLURM cluster launch reference |
 

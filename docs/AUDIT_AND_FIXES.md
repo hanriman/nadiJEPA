@@ -24,6 +24,11 @@ This document records every correctness bug, experimental confound, and diagnost
 | **High** | `h_jepa/loss.py`, `h_jepa/hjepa_utils.py` | Unguarded `torch.linalg.svdvals` ran at `step % 50 == 0` before finiteness check; `_nonfinite_fit_streak` incremented per level instead of per step | Transient `16-mixed` fp16 overflow at `step % 50 == 0` crashed cuSOLVER instead of letting `GradScaler` skip; triggered premature `ValueError` | Added `torch.isfinite` + `RuntimeError` guard in `compute_effective_rank`; replaced with per-step `_check_finite_step_losses` running before `erank` (`test_compute_effective_rank_nonfinite_returns_nan_without_crashing`, `test_check_finite_step_losses_counts_per_step_not_per_level`) |
 | **High** | `h_jepa/models/dynamic_chunking.py` | `compression_ratio_loss` returned early on `T <= 1` or `denom <= 0` before `dist.all_reduce(stats)` | 2-GPU DDP collective desync/deadlock if one rank hit a $K_{\ell-1}=1$ or zero-transition batch | Made `dist.all_reduce` unconditional across all ranks (`test_ddp_compression_ratio_loss_uneven_rank_t1_no_deadlock`) |
 | **Medium** | `notebooks/kaggle_pusht5k_nadijepa.ipynb` | Raw `train.log[-60:]` tail got drowned out by Rank 1 `TCPStore` `Broken pipe` shutdown noise | Root-cause Rank 0 exception or OOM hidden on DDP crash | Added `_filter_tcpstore_noise`, first error block + last 100 filtered lines dump, `run_dir` log copy, and 30s live `nvidia-smi` VRAM polling (`test_kaggle_notebook_schema_syntax_and_guardrails`) |
+| **High** | `h_jepa/hjepa_utils.py`: `_finalize_fit_output` | Validation step retained raw `pixels*` tensors in return dict | `+4.7 GiB` VRAM spike on T4 during validation | Extended `_finalize_fit_output` to drop `pixels*` and detach non-`loss` tensors during both `"fit"` and `"validate"` (`0f8909b`) |
+| **Medium** | `scripts/notebook_runner.py`: `_probe_runtime_hardware` & `h_jepa/main_hjepa.py` | Inline `python -c` semicolon before multi-line `if` caused `SyntaxError`; `main_hjepa.py` checked `nadi_cfg.get("dynamic_chunking")` instead of top-level `cfg.get("dynamic_chunking")` | Crashed pre-download validation on Colab; recorded `mamba_backend="none"` vs `"pytorch"` mismatch on resume | Fixed newline-separated inline probe script (`3a3a601`) and top-level `cfg.get("dynamic_chunking")` (`ee53e92`) + live subprocess & Hydra-vs-Runner parity tests in `tests/test_resumable_training.py` |
+| **CRITICAL (OPEN)** | `h_jepa/models/dynamic_chunking.py`: `CosineRouter`, `compression_ratio_loss`, `RouterThresholdCalibrationCallback` | Sharp `T_ratio=0.10 < T_smooth=0.25` + Step-300 `tau=0.150` floor lock + `dechunk_weight=1.0` vs. `ratio_weight=0.02` | **Router bimodal saturation collapse:** `p_ratio` saturates (`sigmoid'(+8.4)=0.0002`, killing `L_ratio` grad) while `dechunk_loss` drives 75%+ frames to `s_cos≈0.99`, `F=0.835`, 83% `dt=1` chunks, `L2 goal_mono=0.439 < L1=0.505` | **Planned (pre-next-run):** Non-saturating piecewise-linear `p_ratio` anchored at `tau`, rebalance `ratio_weight=0.15` / `dechunk_weight=0.5`, recalibrate `tau` after Epoch 1 (see §9.1) |
+| **CRITICAL (OPEN)** | `h_jepa/config/train/{pusht,fourroom}_{nadijepa,hjepa_varclip}_l*.yaml` | `T1=32, clip_start_stride=5` matched ViT FLOPs (`6.4` vs `7.0`) but cut optimizer steps by `4.3×` (`27,864` vs `119,628` tracked BN steps at `lr=5e-5`) | Undertrained fine block geometry (`L1 pre_proj block_ori=-1.244` vs `+0.630`; `L1 post_proj block_xy=-0.547` vs `+0.260`) | **Planned (pre-next-run):** Switch to `T1=16, clip_start_stride=3` (`lr=8e-5`, ~10% faster, `1.67×` steps) or `T1=16, stride=2` (`2.5×` steps) (see §9.2) |
+| **High (OPEN)** | `h_jepa/nadi_solver.py` (`h_dyn`) & `h_jepa/config/eval/*_nadijepa_l*.yaml` | `h_dyn = min(lvl_cfg.horizon=8, ...)` truncated L2 reach to `51.6` steps (`< 75`) at `dt=1.29`; inherited `level2.num_samples=400` under full-context RoPE + `receding_horizon=1` | L2 cannot reach 75-step goal; burned `591.3 TFLOPs/ep` (`605.3` total, `3.6h` for 50 tasks) vs paper `<100 TFLOPs/ep` | **Planned (pre-next-run):** Cap `h_dyn` by `nadi_plan.h_cap=12`; set `level2.num_samples=100` (`~65–85 TFLOPs/ep`, `~35–45 min` / 50 tasks) (see §9.3) |
 
 ---
 
@@ -134,3 +139,42 @@ We audited whether `spt.Module.training_step()` (manual optimization) bypassed `
      - Verified bit-equivalent BN stats & parameter gradients (`test_projected_encoder_chunked_checkpoint_matches_monolithic_grad_and_bn`), fit-output detachment (`test_fit_output_detaches_non_loss_tensors_and_drops_pixels`), and uneven-chunk 2-rank DDP gradient parity (`test_ddp_chunked_vit_uneven_chunk_counts_no_ready_twice_error`).
 2. **`16-mixed` `erank` / `svdvals` crash guard & DDP `compression_ratio_loss` collective sync (`82b3e13`):**
    - Moved step-level finiteness checking (`_check_finite_step_losses`, counting 1 increment per step rather than per level) *before* `compute_effective_rank`, guarded `torch.linalg.svdvals` against non-finite inputs and cuSOLVER `RuntimeError`, made `dist.all_reduce` in `compression_ratio_loss` unconditional across ranks even if one rank hits `T <= 1` or `denom == 0`, and added filtered Rank-0 traceback + `nvidia-smi` VRAM polling in `notebooks/kaggle_pusht5k_nadijepa.ipynb`.
+
+---
+
+### 9. Empirical Push-T Forensic Audit (`2026-12-09` – `2026-12-10`) & Open Issues Before Next Run
+
+Full empirical results and chronological context are logged in [EXPERIMENT_LOG.md](EXPERIMENT_LOG.md). Direct forensic inspection of the completed 9-epoch `pushtfull_6_nadijepa_l2` (`seed42`: **`10.0%`**, `605.3 TFLOPs/ep`) vs. 3-seed official `pusht_hjepa_l2` (**`34.7 ± 2.7%`**, `39.0 TFLOPs/ep`) confirmed that **top-down AdaLN (`c_topdown`) genuinely helps** (zeroing `c_topdown` on the Epoch-9 checkpoint more than doubles L1 MSE: `0.0128 → 0.0265`, while zeroing `a1` raises MSE to `0.1668`) and **SIGReg/`erank` are healthy** (`41.3 / 36.2`), while uncovering **3 open bugs/bottlenecks to fix before the next training run**:
+
+#### 9.1 Split-Temperature Router Saturation Collapse (**OPEN — Critical**)
+- **Where:** `h_jepa/models/dynamic_chunking.py` (`CosineRouter.forward_detailed`, `compression_ratio_loss`), `h_jepa/utils.py` (`RouterThresholdCalibrationCallback`), `h_jepa/config/train/*_nadijepa_l*.yaml`
+- **Observed failure across saved checkpoints (`pushtfull_6_nadijepa_l2/seed42`):**
+  ```text
+  Ep 1: tau=0.150 | F=0.701 | s_cos q[10,25,50,75,90] = [0.033, 0.109, 0.657, 0.864, 0.913]
+  Ep 3: tau=0.150 | F=0.680 | s_cos q[10,25,50,75,90] = [0.007, 0.023, 0.905, 0.971, 0.987]
+  Ep 6: tau=0.150 | F=0.776 | s_cos q[10,25,50,75,90] = [0.007, 0.492, 0.986, 0.994, 0.997]
+  Ep 9: tau=0.150 | F=0.796 | s_cos q[10,25,50,75,90] = [0.010, 0.907, 0.988, 0.996, 0.997]
+  ```
+- **Exact mechanism:**
+  1. Calibration ran at Step 0 and Step 300 (while the ViT was still blurry), clamping `tau` at the lower floor `0.150` permanently.
+  2. `p_ratio = sigmoid((s_cos - tau) / 0.10)` saturated much earlier than `p_smooth = sigmoid((s_cos - tau) / 0.25)`. Once `dechunk_loss` (`weight = 1.0`, which rewards firing boundaries every step to reset the EMA anchor) pushed `s_cos` above `~0.60`, `p_ratio` lost its gradient (`sigmoid'(+8.4) = 0.00023` at `s_cos = 0.988`), while `p_smooth` kept pushing 75%+ of tokens to `s_cos ≈ 0.99`.
+  3. Validation `F_l2` climbed to `0.835` (`mean_dt = 1.19–1.29`, 83% `dt = 1` chunks), destroying Level-2 temporal abstraction (`L2 goal_mono = 0.439 < L1 = 0.505`) and saturating `s_cos` so tightly at `0.99` that even post-hoc `THRESHOLD_MULTIPLIER` cannot cleanly separate events.
+- **Required Fix:**
+  1. Replace the sharp saturating `p_ratio` sigmoid with a **non-saturating piecewise-linear ramp anchored at `tau`** (`p_ratio(tau) = 0.5`, linear on `[0, tau]` and `[tau, 1]`, guaranteeing $\partial p_{\text{ratio}} / \partial s_{\text{cos}} \ge 0.5$ everywhere on `(0, 1)`).
+  2. Rebalance loss weights: `ratio_weight: 0.02 → 0.15` and `dechunk_weight: 1.0 → 0.5`.
+  3. Recalibrate `tau` at the **end of Epoch 1** (instead of Step 300) so `tau` reflects trained ViT representations.
+
+#### 9.2 Optimizer Step Starvation Under `T1 = 32, clip_start_stride = 5` (**OPEN — Critical**)
+- **Where:** `h_jepa/config/train/{pusht,fourroom}_{nadijepa,hjepa_varclip}_l*.yaml`, `scripts/notebook_runner.py`
+- **Direct evidence (`BatchNorm1d.num_batches_tracked`):** Official `pusht_hjepa_l2` trained for **`119,628` steps** (`lr = 5e-5`), whereas `pushtfull_6_nadijepa_l2` trained for only **`27,864` steps** (`4.3×` fewer weight updates at `lr = 5e-5`), leaving `L1 pre_proj block_ori = -1.244` (vs. `+0.630`) and `L1 post_proj block_xy = -0.547` (vs. `+0.260`).
+- **Required Fix:** Switch variable-clip arms to **`max_level1_frames: 16`** (`80` raw frames — still covers the full 75-step Push-T/FourRoom horizon, 8 L2 chunks, 4 L3 chunks, and 0% episode rejection) with **`clip_start_stride: 3` + `level1.lr: 8e-5`** (`~46.4k` steps, **~10% faster** at `~21–22h` L4 / `~7.5h` single Kaggle commit) or **`clip_start_stride: 2`** (`~69.7k` steps at 9 ep, `~30–32h` L4; or `~54.2k` steps at 7 ep, `~24h` L4).
+
+#### 9.3 Planner Horizon Truncation & `605 TFLOPs/ep` Level-2 Compute Blowup (**OPEN — High**)
+- **Where:** `h_jepa/nadi_solver.py` (`h_dyn` cap), `h_jepa/config/eval/{pusht,fourroom}_nadijepa_l*.yaml`
+- **Direct evidence:**
+  1. `h_dyn = min(int(lvl_cfg.horizon), ceil(t_rem_env / bar_real))` truncated Level 2 at `8` chunks (`8 × 1.29 × 5 = 51.6` env steps — 23 steps short of the 75-step goal).
+  2. Inheriting `level2.num_samples: 400` from memoryless `HS = 1` H-JEPA while using full-context RoPE (`HS = 1..8`) and `receding_horizon = 1` caused Level 2 to burn **`591.3 TFLOPs/ep`** (`605.3` total, `3.6h` for 50 tasks on L4; `L1` only used `14.0 TFLOPs/ep`).
+- **Required Fix:** Cap `h_dyn` by `nadi_plan.h_cap` (`12`) instead of hard-truncating at `8`, and tune `level2.num_samples: 100` (bringing total eval compute at `F ≈ 0.50` down to **`~65–85 TFLOPs/ep`**, under the paper's `< 100 TFLOPs/ep` budget, and 50-task eval time from `3.6h → ~35–45 min`).
+
+#### 9.4 Push-T Official Baseline Reproduction & Physics/Renderer Audit (**VERIFIED — No Fix Needed**)
+- Verified across all 3 official `pusht_hjepa_l2` seeds (`34.7 ± 2.7%` vs. paper `45.3 ± 1.3%`) and local `sketchs/check_pusht_env.py`: `pymunk 7.4.0` + `cv2 5.1.0` replays `20/20` (`100.0%`) GT expert trajectories to `0.122 px` / `0.0014 rad` (matching `pymunk 7.2.0` + `cv2 4.11.0`'s `20/20`, `0.060 px` / `0.0003 rad`), live-vs-saved ViT cosine similarity is `0.9980` (L1) / `0.9983` (L2), official checkpoints already use `transformers 5.x`, and FourRoom (`stable_worldmodel/envs/four_room/env.py`) uses a pure-NumPy renderer (immune to package drift). Kept `uv.lock` locked across all arms for fair apples-to-apples comparisons.
