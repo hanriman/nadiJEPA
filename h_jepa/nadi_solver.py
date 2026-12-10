@@ -762,7 +762,8 @@ class NadiHierarchicalSolver:
         for lvl in range(self.hjepa.num_levels, 1, -1):
             lvl_cfg = self._level_plan_config(lvl)
             bar_real = self._empirical_real_step_duration(lvl)
-            h_dyn = min(int(lvl_cfg.horizon), max(1, math.ceil(t_rem_env / bar_real)))
+            h_max = max(int(lvl_cfg.horizon), self.h_cap)
+            h_dyn = min(h_max, max(1, math.ceil(t_rem_env / bar_real)))
             if h_dyn == 1:
                 highest_replan_level = max(highest_replan_level, lvl)
             else:
@@ -809,7 +810,8 @@ class NadiHierarchicalSolver:
                 # Top-level (or all levels above skipped) dynamic horizon decay
                 if level >= 2:
                     bar_real = self._empirical_real_step_duration(level)
-                    h_dyn = min(int(level_cfg.horizon), max(1, math.ceil(t_rem_env / bar_real)))
+                    h_max = max(int(level_cfg.horizon), self.h_cap)
+                    h_dyn = min(h_max, max(1, math.ceil(t_rem_env / bar_real)))
                     if h_dyn == 1:
                         # H-JEPA level-skip rule
                         if level_cfg.horizon_one_goal_cost_space == "upper":

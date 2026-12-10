@@ -29,11 +29,11 @@ export HJEPA_HOME=/path/to/hjepa_data
 | Config File | Arm | Description |
 | :--- | :---: | :--- |
 | `h_jepa/config/train/pusht_hjepa_l{2,3}.yaml` | **1a** | Official baseline Push-T H-JEPA ($L=2,3$, fixed stride $s_\ell=2$, fixed clip) |
-| `h_jepa/config/train/pusht_hjepa_varclip_l{2,3}.yaml` | **1b** | Push-T fixed-stride H-JEPA ($L=2,3$) + padded variable-clip loader ($T_1=32$, 0% rejection, `use_rope=true`, `warmup_ratio=0.01`) |
-| `h_jepa/config/train/pusht_nadijepa_l{2,3}.yaml` | **6** | Full Push-T NadiJEPA ($L=2,3$, calibrated split-temp Mamba-2 DC, CausalSeg $A^{(\ell)}$, Residual $\mathcal{D}_{\text{hnet}}^{(\ell)}$, AdaLN, `use_rope=true`) |
+| `h_jepa/config/train/pusht_hjepa_varclip_l{2,3}.yaml` | **1b** | Push-T fixed-stride H-JEPA ($L=2,3$) + padded variable-clip loader ($T_1=16$, `clip_start_stride=3`, `level1.lr=8e-5`, 0% rejection, `use_rope=true`, `warmup_ratio=0.01`) |
+| `h_jepa/config/train/pusht_nadijepa_l{2,3}.yaml` | **6** | Full Push-T NadiJEPA ($L=2,3$, Epoch-1 calibrated piecewise-linear Mamba-2 DC, CausalSeg $A^{(\ell)}$, Residual $\mathcal{D}_{\text{hnet}}^{(\ell)}$, AdaLN, `use_rope=true`) |
 | `h_jepa/config/train/fourroom_hjepa_l{2,3}.yaml` | **1a** | Official baseline FourRoom Distractors H-JEPA ($L=2,3$, `sigreg.weight=0.18`, `max_epochs=7`) |
-| `h_jepa/config/train/fourroom_hjepa_varclip_l{2,3}.yaml` | **1b** | FourRoom fixed-stride H-JEPA ($L=2,3$) + padded variable-clip loader ($T_1=32$, `use_rope=true`, `warmup_ratio=0.01`) |
-| `h_jepa/config/train/fourroom_nadijepa_l{2,3}.yaml` | **6** | Full FourRoom NadiJEPA ($L=2,3$, calibrated split-temp Mamba-2 DC, `ratio_weight=0.02`, `use_rope=true`) |
+| `h_jepa/config/train/fourroom_hjepa_varclip_l{2,3}.yaml` | **1b** | FourRoom fixed-stride H-JEPA ($L=2,3$) + padded variable-clip loader ($T_1=16$, `clip_start_stride=3`, `level1.lr=8e-5`, `use_rope=true`, `warmup_ratio=0.01`) |
+| `h_jepa/config/train/fourroom_nadijepa_l{2,3}.yaml` | **6** | Full FourRoom NadiJEPA ($L=2,3$, Epoch-1 calibrated piecewise-linear Mamba-2 DC, `ratio_weight=0.15`, `use_rope=true`) |
 
 ---
 
@@ -88,15 +88,15 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 | :--- | :--- | :---: | :--- |
 | Latent prediction $\mathcal{L}_{\text{pred}}^{(\ell)}$ | `level{l}.loss.embed.pred.weight` | `1.0` | Masked teacher-forced MSE over valid transitions |
 | Masked `SIGReg` $\lambda_{\text{sig}}$ | `level{l}.loss.embed.sigreg.weight` | `0.09` (`0.18` FourRoom) | `float32`, per-timestep masked DDP matching baseline `(T, B, D)` scale, `n_min=16` |
-| Bottleneck dechunker $\alpha_{\text{dec}}$ | `nadijepa.dechunk_weight` | `1.0` | Masked MSE vs `sg[Y^(l)]` |
-| Compression ratio $\alpha_{\text{ratio}}$ | `nadijepa.ratio_weight` | `0.02` | `float32` DDP-global count-synced H-Net ratio loss ($N_\ell = 2.0$, $T_{\text{ratio}} = 0.10$) |
-| Router threshold calibration | `nadijepa.calibrate_thresholds` | `true` | Clamped sequential outer-to-inner calibration (`calibration_clips=1024`, `threshold_clamp=[0.15, 0.75]`, `recalibrate_step=300`) |
-| Split-temperature router | `nadijepa.use_split_temp_sigmoid` | `true` | `t_ratio=0.10` for $\mathcal{L}_{\text{ratio}}$ only; `t_smooth=0.25` for EMA + STE (`false` reverts to raw $s^{\text{cos}}, \tau=0.5$) |
+| Bottleneck dechunker $\alpha_{\text{dec}}$ | `nadijepa.dechunk_weight` | `0.5` | Masked MSE vs `sg[Y^(l)]` (rebalanced from `1.0` in v2) |
+| Compression ratio $\alpha_{\text{ratio}}$ | `nadijepa.ratio_weight` | `0.15` | `float32` DDP-global count-synced H-Net ratio loss ($N_\ell = 2.0$, piecewise-linear `p_ratio` ramp) |
+| Router threshold calibration | `nadijepa.calibrate_thresholds` | `true` | Clamped sequential outer-to-inner calibration (`calibration_clips=1024`, `threshold_clamp=[0.25, 0.75]`, `recalibrate_epoch=1`) |
+| Split-temperature router | `nadijepa.use_split_temp_sigmoid` | `true` | Non-saturating piecewise-linear `p_ratio` for $\mathcal{L}_{\text{ratio}}$; `t_smooth=0.25` sigmoid for EMA + STE (`false` reverts to raw $s^{\text{cos}}, \tau=0.5$) |
 | Log-duration head $\alpha_{\text{dur}}$ | `nadijepa.dur_weight` | `0.05` | Masked Smooth-L1 ($\beta=0.2$) in log-duration space |
 | Optional SADL supply guard | `level{l}.sadl.enabled` | `false` (`weight: 0.01`) | Enable only if `erank_min` shows collapse |
 
 ### Stage-Specific Learning Rates (`build_hjepa_param_groups`)
-- **Level 1 WM (`level1_wm`):** `5e-5`
+- **Level 1 WM (`level1_wm`):** `8e-5` (Option A matched with `clip_start_stride=3` on both Arm 6 & Arm 1b)
 - **Level 2 H-Net (`level2_hnet`):** `1e-4` (`outer_encoder`, `router`, `dechunker`, `zero_proj_in`, `zero_proj_adaln`)
 - **Level 3+ H-Net (`level{l}_hnet`):** Auto-scaled by $1 / \sqrt{N_{\ell-1}}$ (`~7.07e-5` at $N_2 = 2.0$)
 - **Level 2 WM (`level2_wm`):** `1.5e-5` (`E^(2), A^(2), F^(2), D^(2)`)
@@ -106,9 +106,9 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 - **Fresh Checkpoints for `use_rope: true`:** Arm 1b (`pusht_hjepa_varclip_l{2,3}.yaml`) and NadiJEPA (`pusht_nadijepa_l{2,3}.yaml`) configs enable `use_rope: true` (`ARPredictor` without learned `pos_embedding`); always train fresh checkpoints rather than loading legacy non-RoPE checkpoints.
 
 ### Controlling Epoch Runtime & Compute Fairness via `clip_start_stride`
-- **Compute-fair default (`clip_start_stride: 5` on all `T1 = 32` configs & notebooks):** Original H-JEPA ($T_1 = 7$, `clip_start_stride = 1`) encodes $7 / 1 = 7.0$ ViT frame-passes per raw frame per epoch (~193M frames over 9 Push-T epochs). At $T_1 = 32$, setting `clip_start_stride = 5` encodes $32 / 5 = 6.4$ ViT frame-passes per raw frame per epoch (~176M frames)—**strictly compute-fair against original H-JEPA** and **5× faster** (~6–9.5h on `A100 80 GB` for Push-T; ~8.5h on Kaggle `T4 x2` for FourRoom).
-- **Phase-diverse episode rotation (`ep % clip_start_stride`):** `HDF5Dataset` rotates the starting frame offset across episodes (with a safe `0` fallback on exact-span short episodes), so `clip_start_stride = 5` covers all 5 sub-frameskip phases (`0..4`) while retaining 100% of episodes (0% rejection).
-- **Original Arm 1a (`T1 = 7`) & optional dense sweeps:** Arm 1a (`04_baseline_l2`, `07_baseline_l3`, `12_baseline_lewm_l1`) keeps `CLIP_START_STRIDE = 1`. You can override `data.dataset.clip_start_stride=1` on `T1 = 32` runs if you want 5× more optimizer steps (at ~4.5× original H-JEPA's ViT compute).
+- **v2 Option A default (`max_level1_frames: 16`, `clip_start_stride: 3` on all Arm 6 & Arm 1b configs & notebooks):** At $T_1 = 16$ (`80` raw frames — still covering the full 75-step Push-T and FourRoom horizons with 0% episode rejection), setting `clip_start_stride = 3` gives `1.67×` more optimizer updates (`~46.4k` Push-T steps, `~18.2k` FourRoom steps) while running `~10–15%` faster than `T1=32, stride=5` (`~20–21h` on Colab `L4` for Push-T; `~6.5–7.5h` in a single Kaggle `T4 x2` commit for FourRoom).
+- **Phase-diverse episode rotation (`ep % clip_start_stride`):** `HDF5Dataset` rotates the starting frame offset across episodes (with a safe `0` fallback on exact-span short episodes), so `clip_start_stride = 3` covers all 3 sub-frameskip phases (`0..2`) while retaining 100% of episodes (0% rejection).
+- **Original Arm 1a (`T1 = 7`) & optional dense sweeps:** Arm 1a (`04_baseline_l2`, `07_baseline_l3`, `12_baseline_lewm_l1`) keeps `CLIP_START_STRIDE = 1`. You can override `data.dataset.clip_start_stride=2` or `1` if you want even more optimizer steps.
 
 ---
 

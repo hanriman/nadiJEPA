@@ -548,3 +548,21 @@ def test_baseline_hierarchical_solver_logs_compute_telemetry():
         assert "hit_max_iters" in rec
         assert rec["predictor_calls"] > 0
         assert rec["estimated_tflops"] > 0.0
+
+
+def test_dynamic_top_level_horizon_stretches_to_h_cap():
+    """Fix 3: When router fires frequently (bar_real small), top-level h_dyn stretches up to h_cap (e.g. 12 > horizon=8)."""
+    solver = _build_l3_test_solver(every_step_replan=False)
+    # Override L3 horizon=4 while h_cap=6, and make empirical duration = 1.0 L2 step (= 5 env steps)
+    # With eval_budget=90, ceil(90 / 5) = 18 -> h_dyn should clamp to h_cap=6 (not horizon=4!).
+    solver.hjepa.get_level(2).duration_queue.fill_(1.0)
+    solver.hjepa.get_level(3).duration_queue.fill_(1.0)
+    info = {
+        "pixels": torch.randn(1, 1, 3, 32, 32),
+        "goal": torch.randn(1, 1, 3, 32, 32),
+    }
+    solver.solve(info, steps_taken=0, eval_budget=90)
+    l3_actions = solver.level_solvers[3].solve_records[-1]
+    assert l3_actions["horizon"] == 6, (
+        f"Expected top-level h_dyn to stretch to h_cap=6 (> configured horizon=4), got {l3_actions['horizon']}"
+    )

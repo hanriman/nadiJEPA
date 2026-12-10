@@ -3,6 +3,11 @@ defaults:
 - pusht_l3
 - _self_
 
+solver:
+  solvers:
+    level3:
+      num_samples: 100
+
 hierarchical_plan_config:
   receding_horizon: 1
   level2:

@@ -17,14 +17,16 @@ nadijepa:
   headdim: 64
   ngroups: 1
   chunk_size: 64
-  dechunk_weight: 1.0
-  ratio_weight: 0.02
+  dechunk_weight: 0.5
+  ratio_weight: 0.15
   dur_weight: 0.05
   hnet_lr: 1.0e-04
   calibrate_thresholds: true
   calibration_clips: 1024
-  threshold_clamp: [0.15, 0.75]
-  recalibrate_step: 300
+  threshold_clamp: [0.25, 0.75]
+  recalibrate_step: null
+  recalibrate_epoch: 1
+  ratio_prob_mode: piecewise_linear
   use_split_temp_sigmoid: true
   t_ratio: 0.10
   t_smooth: 0.25
@@ -34,16 +36,16 @@ nadijepa:
 data:
   dataset:
     variable_length: true
-    max_level1_frames: 32
+    max_level1_frames: 16
     min_level1_frames: 4
-    clip_start_stride: 5
+    clip_start_stride: 3
 
 trainer:
   precision: auto
 
 optimizer:
   type: AdamW
-  lr: 5.0e-05
+  lr: 8.0e-05
   weight_decay: 0.001
   warmup_ratio: 0.01
 
@@ -51,7 +53,7 @@ planning_eval:
   config_name: fourroom_nadijepa_l3
 
 level1:
-  lr: 5.0e-05
+  lr: 8.0e-05
   predictor:
     max_seq_len: 32
     use_rope: true

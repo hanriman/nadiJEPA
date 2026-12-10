@@ -151,6 +151,7 @@ class CosineRouter(nn.Module):
         use_split_temp_sigmoid: bool = True,
         t_ratio: float = 0.10,
         t_smooth: float = 0.25,
+        ratio_prob_mode: str = "piecewise_linear",
     ):
         super().__init__()
         self.d_model = int(d_model)
@@ -162,6 +163,12 @@ class CosineRouter(nn.Module):
             raise ValueError(
                 f"Router temperatures must be > 0, got t_ratio={t_ratio}, t_smooth={t_smooth}"
             )
+        mode = str(ratio_prob_mode)
+        if mode not in ("piecewise_linear", "sigmoid"):
+            raise ValueError(
+                f"ratio_prob_mode must be 'piecewise_linear' or 'sigmoid', got {ratio_prob_mode!r}"
+            )
+        self.ratio_prob_mode = mode
         self.W_q = nn.Linear(self.d_model, self.d_model, bias=False)
         self.W_k = nn.Linear(self.d_model, self.d_model, bias=False)
         # Identity initialization makes initial cosine dissimilarity track raw representational change
@@ -216,6 +223,23 @@ class CosineRouter(nn.Module):
             return torch.tensor(float(tau_override), device=device, dtype=torch.float32)
         return self.active_tau.to(device=device, dtype=torch.float32)
 
+    def _compute_ratio_prob(self, s_cos: torch.Tensor, tau: torch.Tensor, t_ratio: float) -> torch.Tensor:
+        """Compute differentiable boundary probability p_ratio for L_ratio.
+
+        Supports:
+          - 'piecewise_linear': non-saturating ramp anchored at p_ratio(tau) = 0.5 with
+            gradient >= 0.5 everywhere on (0, 1).
+          - 'sigmoid': legacy sharp sigmoid((s_cos - tau) / t_ratio) for v1 checkpoints.
+        """
+        # Legacy pickled v1 checkpoints lack ratio_prob_mode; preserve their sigmoid semantics.
+        mode = getattr(self, "ratio_prob_mode", "sigmoid")
+        if mode == "sigmoid":
+            return torch.sigmoid((s_cos - tau) / t_ratio)
+        tau_safe = tau.clamp(1e-4, 1.0 - 1e-4)
+        low = 0.5 * s_cos / tau_safe
+        high = 0.5 + 0.5 * (s_cos - tau_safe) / (1.0 - tau_safe)
+        return torch.where(s_cos <= tau_safe, low, high).clamp(0.0, 1.0)
+
     def forward_detailed(
         self,
         h: torch.Tensor,
@@ -249,7 +273,7 @@ class CosineRouter(nn.Module):
                 s_rest = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
                 s_cos = torch.cat([ones0, s_rest], dim=1)
                 if use_split:
-                    p_ratio_rest = torch.sigmoid((s_rest - tau_val) / t_ratio)
+                    p_ratio_rest = self._compute_ratio_prob(s_rest, tau_val, t_ratio)
                     p_smooth_rest = torch.sigmoid((s_rest - tau_val) / t_smooth)
                     p_ratio = torch.cat([ones0, p_ratio_rest], dim=1)
                     p_smooth = torch.cat([ones0, p_smooth_rest], dim=1)
@@ -343,7 +367,7 @@ class CosineRouter(nn.Module):
                 s_cos_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
                 b_t = s_cos_t >= tau_eval
                 if use_split:
-                    p_ratio_t = torch.sigmoid((s_cos_t - tau_eval) / t_ratio)
+                    p_ratio_t = self._compute_ratio_prob(s_cos_t, tau_eval, t_ratio)
                     p_smooth_t = torch.sigmoid((s_cos_t - tau_eval) / t_smooth)
                 else:
                     p_ratio_t = s_cos_t
@@ -892,6 +916,7 @@ class DynamicChunkStage(nn.Module):
         use_split_temp_sigmoid: bool = True,
         t_ratio: float = 0.10,
         t_smooth: float = 0.25,
+        ratio_prob_mode: str = "piecewise_linear",
     ):
         super().__init__()
         self.level = int(level)
@@ -916,6 +941,7 @@ class DynamicChunkStage(nn.Module):
             use_split_temp_sigmoid=use_split_temp_sigmoid,
             t_ratio=t_ratio,
             t_smooth=t_smooth,
+            ratio_prob_mode=ratio_prob_mode,
         )
         self.duration_head = ScalarDurationHead(
             state_dim=d_model, action_dim=macro_action_dim, hidden_dim=duration_hidden_dim

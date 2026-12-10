@@ -113,7 +113,7 @@ def _colab_config_source(spec: ArmSpec) -> str:
                 f"MAX_EPOCHS = {spec.default_epochs}                 # {spec.default_epochs} (Push-T standard — keep FIXED across resumed sessions for cosine LR)",
                 'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)',
                 'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)',
-                "CLIP_START_STRIDE = 5          # 5 (compute-matched to H-JEPA T1=7 & 5x faster) | 1 (dense)",
+                "CLIP_START_STRIDE = 3          # 3 (Option A: T1=16, 1.67x more updates & faster than stride=5) | 1 (dense)",
                 "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (keep 128 for SIGReg parity)",
                 "SKIP_TRAINING = False          # True to skip training and evaluate an existing checkpoint on Drive",
                 "",
@@ -421,11 +421,11 @@ ZIP_PATH = runner.package_and_summarize(
 
 
 def _kaggle_train_config_source(spec: ArmSpec) -> str:
-    default_stride = 1 if spec.arm_kind == "official_1a" else 5
+    default_stride = 1 if spec.arm_kind == "official_1a" else 3
     stride_comment = (
         "1 (exact original H-JEPA T1=7 paper setting)"
         if spec.arm_kind == "official_1a"
-        else "5 (compute-matched to H-JEPA T1=7 & fits one 12h Kaggle T4 x2 session) | 1 (dense)"
+        else "3 (Option A: T1=16, 1.67x more updates & fits one 12h Kaggle T4 x2 session) | 1 (dense)"
     )
     lines = [
         f"# === Cell 1: Session Start & Training Configuration — {spec.title} ===",

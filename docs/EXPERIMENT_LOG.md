@@ -8,7 +8,7 @@
 
 ## Current Status & Immediate Handoff (As of 2026-12-10)
 
-- **Repository HEAD:** `99a310d` (`93` automated pytest tests: `92` CPU/T4 + `1` Ampere CUDA parity; `32` generated notebooks verified in sync).
+- **Test & Notebook Status:** `96` automated pytest tests (`95` CPU/T4 passing + `1` Ampere CUDA parity test; `32` generated notebooks verified in sync via `--check`).
 - **Completed Empirical Runs (Saved Locally under `outputs/pusht/`):**
   1. **Official H-JEPA L=2 Baseline (`pusht_hjepa_l2`, seeds `42, 43, 44`, Colab `T4`, locked `uv.lock`):** **`34.7 ± 2.7%`** (`32.0%, 32.0%, 40.0%`), `39.0 TFLOPs/ep`, `~37 min` per 50-task eval.
   2. **NadiJEPA L=2 v1 (`pushtfull_6_nadijepa_l2`, seed `42`, 9 full epochs, `T1=32, clip_start_stride=5`, Colab `L4`):** **`10.0%` (5/50)**, `605.3 TFLOPs/ep`, `216.1 min` eval (`~24.1h` total training across 3 L4 sessions).
@@ -16,18 +16,15 @@
   - Top-down AdaLN (`c_topdown`) cuts Level-1 prediction MSE in half on the trained Epoch-9 checkpoint (`0.0128` with both `a1 + c_td` vs. `0.0265` with `a1` only vs. `0.1668` with `c_td` only).
   - SIGReg & Effective Rank are completely healthy (`erank_level1 = 41.3`, `erank_level2 = 36.2`, `dim_std = 0.985`), `open_loop_nmse = 0.774` beats official H-JEPA `seed42` (`0.783`), and GD landscape is smoother (`gd_final / cost_gt = 1.34×` vs. `1.78×`).
   - Push-T simulator & renderer (`pymunk 7.4.0`, `pygame 2.6.1`, `opencv-python-headless 5.1.0`) replay `20/20` (`100%`) ground-truth expert trajectories (`0.12 px` / `0.0014 rad` error) and match saved frames at `cos = 0.9980` (L1) / `0.9983` (L2).
-- **BLOCKER — 3 Verified Issues To Fix BEFORE Launching Any New Training Run:**
-  1. **Router Saturation Collapse (`CosineRouter` + `compression_ratio_loss`):** Sharp `T_ratio = 0.10 < T_smooth = 0.25` + Step-300 `tau = 0.150` floor lock + `dechunk_weight = 1.0` vs. `ratio_weight = 0.02` caused `p_ratio` to saturate (`sigmoid'(+8.4) = 0.0002`, killing ratio-loss gradient) while `dechunk_loss` drove `75%+` of frames to `s_cos ≈ 0.99` (`F = 0.835`, `83%` `dt = 1` chunks, `L2 goal_mono = 0.439 < L1 = 0.505`).
-     - **Fix:** Replace saturating `p_ratio` sigmoid with a non-saturating piecewise-linear anchor at `tau` (`p_ratio(tau) = 0.5`, derivative $\ge 0.5$ everywhere on `(0, 1)`), rebalance weights (`ratio_weight: 0.15`, `dechunk_weight: 0.5`), and recalibrate `tau` at end of Epoch 1 instead of Step 300.
-  2. **Optimizer Step Starvation (`27,864` vs. Official H-JEPA's `119,628` steps):** Verified directly via `BatchNorm1d.num_batches_tracked`. With `T1 = 32, stride = 5` and `lr = 5e-5`, ViT had `4.3×` fewer weight updates (`L1 pre_proj block_ori = -1.244`, `L1 post_proj block_xy = -0.547`).
-     - **Fix (choose Option A or C):**
-       - **Option A *(recommended, faster)*:** `max_level1_frames: 16`, `clip_start_stride: 3`, `level1.lr: 8e-5` (`5.3` ViT frame-passes/raw frame, `~46.4k` steps = `1.67×` more updates, **`~21–22h` on Colab L4** / **`~7.5h` single commit on Kaggle FourRoom**).
-       - **Option B *(same train time)*:** `max_level1_frames: 16`, `clip_start_stride: 2`, `7 epochs` (`~54.2k` steps, `~24h` L4).
-       - **Option C *(max steps)*:** `max_level1_frames: 16`, `clip_start_stride: 2`, `9 epochs` (`~69.7k` steps = `2.5×` updates, `~30–32h` L4).
-  3. **Planner Horizon Truncation & Level-2 Compute Blowup (`605.3 TFLOPs/ep`):** `h_dyn = min(lvl_cfg.horizon=8, ...)` truncated L2 reach to `51.6` steps (`< 75`-step goal) when `mean_dt = 1.29`, and `level2.num_samples = 400` (inherited from memoryless `HS = 1` H-JEPA) burned `591.3 TFLOPs/ep` under full-context RoPE (`HS = 1..8`) + `receding_horizon = 1`.
-     - **Fix:** Allow `h_dyn` to scale up to `nadi_plan.h_cap` (`12`) when needed, and set `level2.num_samples: 100` (cutting compute from `605 → ~65–85 TFLOPs/ep`, under the paper's `100 TFLOPs` budget, and 50-task eval from `3.6h → ~35–45 min`).
-- **Next Execution Order Once Fixes Are Implemented & Tested:**
-  1. Implement all 3 fixes + update unit tests (`tests/`) + regenerate all 32 notebooks + verify `pytest`.
+- **IMPLEMENTED IN v2 — 3 Verified Forensic Fixes Ready for FourRoom & Push-T v2 Runs:**
+  1. **Router Saturation Collapse (`CosineRouter` + `compression_ratio_loss` — FIXED):** Sharp `T_ratio = 0.10 < T_smooth = 0.25` + Step-300 `tau = 0.150` floor lock + `dechunk_weight = 1.0` vs. `ratio_weight = 0.02` caused `p_ratio` to saturate (`sigmoid'(+8.4) = 0.0002`, killing ratio-loss gradient) while `dechunk_loss` drove `75%+` of frames to `s_cos ≈ 0.99` (`F = 0.835`, `83%` `dt = 1` chunks, `L2 goal_mono = 0.439 < L1 = 0.505`).
+     - **v2 Fix:** Replaced saturating `p_ratio` sigmoid with non-saturating `piecewise_linear` ramp anchored at `tau` (`p_ratio(tau) = 0.5`, derivative $\ge 0.5$ everywhere on `(0, 1)`, with legacy `"sigmoid"` fallback for v1 checkpoints), rebalanced weights (`ratio_weight: 0.15`, `dechunk_weight: 0.5`), raised `threshold_clamp: [0.25, 0.75]`, and moved recalibration to `recalibrate_epoch: 1` (end of Epoch 1).
+  2. **Optimizer Step Starvation (`27,864` vs. Official H-JEPA's `119,628` steps — FIXED):** Verified directly via `BatchNorm1d.num_batches_tracked`. With `T1 = 32, stride = 5` and `lr = 5e-5`, ViT had `4.3×` fewer weight updates (`L1 pre_proj block_ori = -1.244`, `L1 post_proj block_xy = -0.547`).
+     - **v2 Fix (Option A across both Arm 6 & Arm 1b):** `max_level1_frames: 16`, `clip_start_stride: 3`, `level1.lr: 8e-5` (`~46.4k` Push-T steps / `~18.2k` FourRoom steps = `1.67×` more updates, **`~20–21h` on Colab L4** / **`~6.5–7.5h` single commit on Kaggle FourRoom**).
+  3. **Planner Horizon Truncation & Level-2 Compute Blowup (`605.3 TFLOPs/ep` — FIXED):** `h_dyn = min(lvl_cfg.horizon=8, ...)` truncated L2 reach to `51.6` steps (`< 75`-step goal) when `mean_dt = 1.29`, and `level2.num_samples = 400` (inherited from memoryless `HS = 1` H-JEPA) burned `591.3 TFLOPs/ep` under full-context RoPE (`HS = 1..8`) + `receding_horizon = 1`.
+     - **v2 Fix:** `h_dyn` now scales up to `max(int(lvl_cfg.horizon), self.h_cap)` (`12`) in `h_jepa/nadi_solver.py`, and upper-level `num_samples` is set to `100` across NadiJEPA & VarClip eval configs (`< 100 TFLOPs/ep` paper budget, `~25–45 min` / 50 tasks).
+- **Next Execution Order (Ready Now):**
+  1. *(Done)* Implemented all 3 fixes + updated unit tests (`95 passed, 1 skipped`) + regenerated all 32 notebooks.
   2. Validate first on **free Kaggle `T4 x2` FourRoom** (`train/01_nadijepa_l2.ipynb` + `train/03_varclip_l2.ipynb`, `~7.5h` per run under Option A, pure-NumPy renderer immune to physics/render drift) + `eval/04_baseline_l2.ipynb`.
   3. Once FourRoom confirms healthy `F ∈ [0.45, 0.55]`, `L2 goal_mono > L1`, and strong planning success vs. Arm 1b/1a, re-run Push-T `01_nadijepa_l2` and `03_varclip_l2` on Colab `L4`.
 

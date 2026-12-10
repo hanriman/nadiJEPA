@@ -557,14 +557,15 @@ def run(cfg):
         if resume_enabled
         else []
     )
-    # Upgrade 1: Clamped sequential router threshold calibration (Step 0 + optional recalibrate_step)
+    # Upgrade 1: Clamped sequential router threshold calibration (Step 0 + optional recalibrate_epoch / recalibrate_step)
     calibration_callbacks = []
     if bool(getattr(world_model.model, "dynamic_chunking", False)) and bool(
         nadi_cfg.get("calibrate_thresholds", False)
     ):
         if bool(nadi_cfg.get("use_split_temp_sigmoid", True)):
-            clamp_raw = nadi_cfg.get("threshold_clamp", [0.15, 0.75])
-            recal_raw = nadi_cfg.get("recalibrate_step", 300)
+            clamp_raw = nadi_cfg.get("threshold_clamp", [0.25, 0.75])
+            recal_raw = nadi_cfg.get("recalibrate_step", None)
+            recal_ep_raw = nadi_cfg.get("recalibrate_epoch", 1)
             calibration_callbacks.append(
                 RouterThresholdCalibrationCallback(
                     train_dataset=train_dataset,
@@ -572,6 +573,7 @@ def run(cfg):
                     calibration_clips=int(nadi_cfg.get("calibration_clips", 1024)),
                     clamp_range=(float(clamp_raw[0]), float(clamp_raw[1])),
                     recalibrate_step=None if recal_raw in (None, "null") else int(recal_raw),
+                    recalibrate_epoch=None if recal_ep_raw in (None, "null") else int(recal_ep_raw),
                     seed=int(cfg.seed),
                     normalize_batch=_normalize_uint8_images_on_device,
                 )

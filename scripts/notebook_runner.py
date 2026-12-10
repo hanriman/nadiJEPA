@@ -60,7 +60,7 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 notebook_filename="01_nadijepa_l2.ipynb",
                 title=f"Run 01/12 — {env_label} — Arm 6: Full NadiJEPA (L=2)",
                 description=(
-                    f"Full 2-level NadiJEPA on {env_label}: calibrated split-temp Mamba-2 Dynamic Chunking, "
+                    f"Full 2-level NadiJEPA on {env_label}: Epoch-1 calibrated piecewise-linear Mamba-2 Dynamic Chunking, "
                     "Causal Segment-Masked action pooler, residual dechunker AdaLN feedback, and DDP ratio-loss sync."
                 ),
                 train_cfg=f"{env}_nadijepa_l2",
@@ -95,7 +95,7 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 notebook_filename="03_varclip_l2.ipynb",
                 title=f"Run 03/12 — {env_label} — Arm 1b: Fixed-Stride Variable-Clip Control (L=2)",
                 description=(
-                    f"Mandatory unconfounded control on {env_label}: fixed stride s2=2 + variable-length T1=32 loader "
+                    f"Mandatory unconfounded control on {env_label}: fixed stride s2=2 + variable-length T1=16 loader "
                     "(0% episode rejection) + RoPE + 1% warmup, isolating dynamic chunking gains."
                 ),
                 train_cfg=f"{env}_hjepa_varclip_l2",
@@ -146,7 +146,7 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 notebook_filename="06_varclip_l3.ipynb",
                 title=f"Run 06/12 — {env_label} — Arm 1b: Fixed-Stride Variable-Clip Control (L=3)",
                 description=(
-                    f"Mandatory 3-level control on {env_label}: fixed stride s2=s3=2 + variable-length T1=32 loader "
+                    f"Mandatory 3-level control on {env_label}: fixed stride s2=s3=2 + variable-length T1=16 loader "
                     "(0% episode rejection) + RoPE + 1% warmup."
                 ),
                 train_cfg=f"{env}_hjepa_varclip_l3",
@@ -755,7 +755,7 @@ class ExperimentRunner:
         self.train_step_limit = parse_step_limit(train_steps_per_epoch, "TRAIN_STEPS_PER_EPOCH")
         self.val_step_limit = parse_step_limit(val_steps_per_epoch, "VAL_STEPS_PER_EPOCH")
         self.clip_start_stride = int(
-            (5 if self.spec.is_varclip_or_nadi else 1)
+            (3 if self.spec.is_varclip_or_nadi else 1)
             if clip_start_stride is None
             else clip_start_stride
         )

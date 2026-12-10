@@ -39,5 +39,5 @@ uv run pytest tests/test_resumable_training.py -v
 
 ## CPU vs. GPU Notes
 
-- All 92 core tests run on CPU in ~75 seconds (using `gloo` DDP and the pure-PyTorch Mamba-2 backend).
-- `test_mamba2_cuda_vs_pytorch_parity_if_available` automatically runs on Ampere+ CUDA GPUs with `mamba-ssm` installed and skips cleanly on CPU / Turing T4 (`92 passed, 1 skipped`).
+- All 95 core tests run on CPU using `gloo` DDP and the pure-PyTorch Mamba-2 backend.
+- `test_mamba2_cuda_vs_pytorch_parity_if_available` automatically runs on Ampere+ CUDA GPUs with `mamba-ssm` installed and skips cleanly on CPU / Turing T4 (`95 passed, 1 skipped`).

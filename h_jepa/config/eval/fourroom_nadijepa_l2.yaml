@@ -3,6 +3,11 @@ defaults:
 - fourroom_l2
 - _self_
 
+solver:
+  solvers:
+    level2:
+      num_samples: 100
+
 nadi_plan:
   h_cap: 12
   sigma_dur: 1.5

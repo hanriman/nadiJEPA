@@ -3,5 +3,10 @@ defaults:
 - fourroom_l2
 - _self_
 
+solver:
+  solvers:
+    level2:
+      num_samples: 100
+
 hierarchical_plan_config:
   receding_horizon: 1

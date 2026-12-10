@@ -3,6 +3,11 @@ defaults:
 - pusht_l3
 - _self_
 
+solver:
+  solvers:
+    level3:
+      num_samples: 100
+
 nadi_plan:
   h_cap: 12
   sigma_dur: 1.5

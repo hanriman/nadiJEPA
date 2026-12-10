@@ -195,7 +195,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert 'TRAIN_STEPS_PER_EPOCH = "all"' in code_cells[0].source
         assert 'VAL_STEPS_PER_EPOCH = "all"' in code_cells[0].source
         assert "GLOBAL_BATCH_SIZE = 128" in code_cells[0].source
-        assert "CLIP_START_STRIDE = 5" in code_cells[0].source
+        assert "CLIP_START_STRIDE = 3" in code_cells[0].source
 
     # 12 Kaggle FourRoom eval notebooks (strict 01..12 execution order)
     expected_kaggle_eval = {ARM_SPECS["fourroom"][a].notebook_filename for a in ARM_ORDER}
@@ -338,7 +338,7 @@ def test_colab_notebook_schema_syntax_and_guardrails():
             assert "TRAIN_FROM_SCRATCH = False" in c2
             assert "CLIP_START_STRIDE = 1" in c2
         elif spec.arm_kind == "trainable":
-            assert "CLIP_START_STRIDE = 5" in c2
+            assert "CLIP_START_STRIDE = 3" in c2
         if spec.is_nadi:
             assert "THRESHOLD_MULTIPLIER = 1.0" in c2
 
@@ -495,6 +495,17 @@ def test_hydra_eval_configs_compose_cleanly(config_name: str, expected_env_name:
             assert int(loaded.hierarchical_plan_config.receding_horizon) == 1
         if "varclip" in config_name:
             assert int(loaded.hierarchical_plan_config.receding_horizon) == 1
+        if "nadijepa" in config_name or "varclip" in config_name:
+            if config_name.endswith("_l2"):
+                assert int(loaded.solver.solvers.level2.num_samples) == 100
+            else:
+                assert int(loaded.solver.solvers.level3.num_samples) == 100
+                if config_name.startswith("fourroom_"):
+                    assert int(loaded.solver.solvers.level2.num_samples) == 100
+        if config_name == "pusht_l2":
+            assert int(loaded.solver.solvers.level2.num_samples) == 400
+        if config_name == "fourroom_l2":
+            assert int(loaded.solver.solvers.level2.num_samples) == 800
         if config_name == "pusht_varclip_l3":
             assert float(loaded.hierarchical_plan_config.level2.action_cost_weight) == pytest.approx(0.2)
         if config_name.startswith("fourroom_nadijepa"):
@@ -521,12 +532,20 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
         ):
             cfg = compose(config_name=name)
             assert float(cfg.optimizer.warmup_ratio) == pytest.approx(0.01)
+            assert float(cfg.optimizer.lr) == pytest.approx(8.0e-5)
+            assert float(cfg.level1.lr) == pytest.approx(8.0e-5)
             assert cfg.level1.predictor.use_rope is True
             assert cfg.level2.predictor.use_rope is True
             assert float(cfg.level2.lr) == pytest.approx(1.5e-5)
-            assert int(cfg.data.dataset.clip_start_stride) == 5
+            assert int(cfg.data.dataset.max_level1_frames) == 16
+            assert int(cfg.data.dataset.clip_start_stride) == 3
             if "nadijepa" in name:
-                assert float(cfg.nadijepa.ratio_weight) == pytest.approx(0.02)
+                assert float(cfg.nadijepa.ratio_weight) == pytest.approx(0.15)
+                assert float(cfg.nadijepa.dechunk_weight) == pytest.approx(0.5)
+                assert cfg.nadijepa.ratio_prob_mode == "piecewise_linear"
+                assert list(cfg.nadijepa.threshold_clamp) == [0.25, 0.75]
+                assert cfg.nadijepa.recalibrate_step is None
+                assert int(cfg.nadijepa.recalibrate_epoch) == 1
                 assert cfg.nadijepa.calibrate_thresholds is True
                 assert cfg.nadijepa.use_split_temp_sigmoid is True
 

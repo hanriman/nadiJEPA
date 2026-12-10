@@ -265,8 +265,15 @@ def test_split_temperature_gradient_separation():
     vm = torch.ones(B, T, dtype=torch.bool)
 
     # (a) Verify exact temperature wiring by comparing gradients at (0.10, 0.25) vs perturbed sibling temp
+    #     (Explicitly test ratio_prob_mode="sigmoid" for legacy t_ratio ablation; piecewise_linear is tested separately.)
     def _grad_from_ratio(t_ratio: float, t_smooth: float) -> torch.Tensor:
-        r = CosineRouter(d_model=D, use_split_temp_sigmoid=True, t_ratio=t_ratio, t_smooth=t_smooth)
+        r = CosineRouter(
+            d_model=D,
+            use_split_temp_sigmoid=True,
+            t_ratio=t_ratio,
+            t_smooth=t_smooth,
+            ratio_prob_mode="sigmoid",
+        )
         r.tau.fill_(0.5)
         out = r.forward_detailed(h, valid_mask=vm)
         assert torch.allclose(out.s_cos[:, 1:], torch.full((B, T - 1), 0.20), atol=1e-5)
@@ -279,7 +286,13 @@ def test_split_temperature_gradient_separation():
         cfg.nadijepa.t_ratio = t_ratio
         cfg.nadijepa.t_smooth = t_smooth
         torch.manual_seed(55)
-        stage_r = CosineRouter(d_model=D, use_split_temp_sigmoid=True, t_ratio=t_ratio, t_smooth=t_smooth)
+        stage_r = CosineRouter(
+            d_model=D,
+            use_split_temp_sigmoid=True,
+            t_ratio=t_ratio,
+            t_smooth=t_smooth,
+            ratio_prob_mode="piecewise_linear",
+        )
         stage_r.tau.fill_(0.5)
         from models.dynamic_chunking import ResidualDechunker, gather_and_pad
 
@@ -575,3 +588,105 @@ def test_inference_threshold_slider_and_online_parity(caplog):
     assert (par_out.s_cos - s_seq).abs().max().item() < 1e-4
     assert (par_out.p_smooth - p_seq).abs().max().item() < 1e-4
     assert torch.equal(par_out.b, b_seq)
+
+
+def test_piecewise_linear_ratio_ramp_non_saturation_and_legacy_fallback():
+    """Verify Fix 1: piecewise_linear p_ratio anchors at tau (p=0.5), avoids saturation at s=0.99,
+    matches online step() parity, and falls back to sigmoid when ratio_prob_mode is missing (v1 ckpt).
+    """
+    torch.manual_seed(33)
+    B, T, D = 2, 10, 32
+
+    # Construct adjacent pairs with s_cos == 0.99 (cos_sim = -0.98) to test extreme saturation!
+    e0 = torch.zeros(D)
+    e1 = torch.zeros(D)
+    e0[0] = 1.0
+    e1[1] = 1.0
+    cos_t = -0.98
+    sin_t = (1.0 - cos_t**2) ** 0.5
+    h = torch.zeros(B, T, D)
+    for t in range(T):
+        if t % 2 == 0:
+            h[:, t] = e0
+        else:
+            # Flip sign on odd pairs relative to previous so every step has cos_sim = -0.98 -> s_cos = 0.99
+            h[:, t] = cos_t * e0 + sin_t * e1
+        # Simpler: alternate between +v and rotated v?Wait: (t=1->t=2) is (cos e0 + sin e1) vs e0 -> cos_sim = cos_t!
+        # Every adjacent pair has dot product = cos_t = -0.98!
+    vm = torch.ones(B, T, dtype=torch.bool)
+
+    r_pw = CosineRouter(d_model=D, use_split_temp_sigmoid=True, ratio_prob_mode="piecewise_linear")
+    r_sig = CosineRouter(d_model=D, use_split_temp_sigmoid=True, t_ratio=0.10, ratio_prob_mode="sigmoid")
+    r_pw.tau.fill_(0.25)
+    r_sig.tau.fill_(0.25)
+
+    out_pw = r_pw.forward_detailed(h, valid_mask=vm)
+    assert torch.allclose(out_pw.s_cos[:, 1:], torch.full((B, T - 1), 0.99), atol=1e-4)
+    # Piecewise linear p_ratio(0.99) with tau=0.25 = 0.5 + 0.5*(0.99-0.25)/0.75 = 0.9933
+    assert torch.allclose(out_pw.p_ratio[:, 1:], torch.full((B, T - 1), 0.5 + 0.5 * (0.99 - 0.25) / 0.75), atol=1e-4)
+    assert torch.equal(out_pw.b, out_pw.p_ratio >= 0.5)
+
+    loss_pw, _ = compression_ratio_loss(out_pw.p_ratio, out_pw.b, valid_mask=vm, target_ratio=2.0)
+    loss_pw.backward()
+    grad_pw = r_pw.W_q.weight.grad.norm().item()
+
+    out_sig = r_sig.forward_detailed(h, valid_mask=vm)
+    loss_sig, _ = compression_ratio_loss(out_sig.p_ratio, out_sig.b, valid_mask=vm, target_ratio=2.0)
+    loss_sig.backward()
+    grad_sig = r_sig.W_q.weight.grad.norm().item()
+
+    # Piecewise-linear slope at s=0.99 is 0.667 vs sigmoid'(7.4)/0.10 = 0.0061 -> >100x stronger gradient!
+    assert grad_pw > 50.0 * grad_sig, f"Expected >50x stronger recovery grad, got pw={grad_pw:.4g} vs sig={grad_sig:.4g}"
+
+    # Verify step() matches forward_detailed() for p_ratio in piecewise_linear mode
+    k_prev = None
+    p_ratios_step = []
+    with torch.no_grad():
+        for t in range(T):
+            _, p_r_t, _, _, k_prev = r_pw.step(h[:, t], k_prev, return_details=True)
+            p_ratios_step.append(p_r_t)
+    assert torch.allclose(torch.stack(p_ratios_step, dim=1), out_pw.p_ratio, atol=1e-5)
+
+    # Legacy pickled v1 checkpoint compatibility: missing ratio_prob_mode attribute falls back to sigmoid
+    delattr(r_pw, "ratio_prob_mode")
+    with torch.no_grad():
+        out_legacy = r_pw.forward_detailed(h, valid_mask=vm)
+    assert torch.allclose(out_legacy.p_ratio, out_sig.p_ratio, atol=1e-6)
+
+
+def test_recalibrate_epoch_fires_once_at_epoch1_end():
+    """Verify Fix 1: recalibrate_epoch=1 fires once at on_train_epoch_end(epoch=0) and stays frozen."""
+    torch.manual_seed(11)
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    model, losses = create_world_model(cfg)
+    ds = _SyntheticClipDataset(n_clips=16, T=16, img_size=32, seed=5)
+    cb = RouterThresholdCalibrationCallback(
+        train_dataset=ds,
+        batch_size=8,
+        calibration_clips=16,
+        clamp_range=(0.25, 0.75),
+        recalibrate_step=None,
+        recalibrate_epoch=1,
+        seed=42,
+    )
+    module = _DummyTrainerModule(model, losses)
+    trainer = SimpleNamespace(global_step=0, current_epoch=0, is_global_zero=True, logger=None, precision="32-true")
+
+    cb.on_train_start(trainer, module)
+    assert cb.calibration_count == 1
+    assert 0.25 - 1e-6 <= float(model.get_dc_stage(2).tau.item()) <= 0.75 + 1e-6
+
+    # Mid-epoch batch_end must NOT trigger recalibration when recalibrate_step is None
+    trainer.global_step = 50
+    cb.on_train_batch_end(trainer, module, None, None, 0)
+    assert cb.calibration_count == 1
+
+    # End of Epoch 1 (current_epoch=0 -> completed_epochs=1) triggers recalibration once
+    cb.on_train_epoch_end(trainer, module)
+    assert cb.calibration_count == 2
+    assert cb._recal_done is True
+
+    # End of Epoch 2 (current_epoch=1 -> completed_epochs=2) must NOT fire again
+    trainer.current_epoch = 1
+    cb.on_train_epoch_end(trainer, module)
+    assert cb.calibration_count == 2

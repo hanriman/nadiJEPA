@@ -632,7 +632,7 @@ class PlanningEvalCallback(Callback):
 
 
 class RouterThresholdCalibrationCallback(Callback):
-    """Sequential outer-to-inner router threshold calibration at Step 0 and optional recalibrate_step.
+    """Sequential outer-to-inner router threshold calibration at Step 0 and optional recalibrate_epoch / recalibrate_step.
 
     Draws a deterministic seeded subset of `calibration_clips` training clips sharded across DDP
     ranks, runs `calibrate_router_thresholds` in eval() + no_grad() with rank-0 quantile + DDP
@@ -645,8 +645,9 @@ class RouterThresholdCalibrationCallback(Callback):
         train_dataset,
         batch_size: int = 32,
         calibration_clips: int = 1024,
-        clamp_range: tuple[float, float] = (0.15, 0.75),
-        recalibrate_step: int | None = 300,
+        clamp_range: tuple[float, float] = (0.25, 0.75),
+        recalibrate_step: int | None = None,
+        recalibrate_epoch: int | None = None,
         seed: int = 42,
         normalize_batch=None,
     ):
@@ -656,6 +657,7 @@ class RouterThresholdCalibrationCallback(Callback):
         self.calibration_clips = max(1, int(calibration_clips))
         self.clamp_range = (float(clamp_range[0]), float(clamp_range[1]))
         self.recalibrate_step = None if recalibrate_step is None else int(recalibrate_step)
+        self.recalibrate_epoch = None if recalibrate_epoch is None else int(recalibrate_epoch)
         self.seed = int(seed)
         self.normalize_batch = normalize_batch
         self._initial_done = False
@@ -728,10 +730,13 @@ class RouterThresholdCalibrationCallback(Callback):
 
     def on_train_start(self, trainer, pl_module):
         step = int(getattr(trainer, "global_step", 0))
+        epoch = int(getattr(trainer, "current_epoch", 0))
         if step > 0 or self._initial_done:
             # Resuming from a checkpoint: preserve restored tau buffers without overwriting
             self._initial_done = True
             if self.recalibrate_step is not None and step >= self.recalibrate_step:
+                self._recal_done = True
+            if self.recalibrate_epoch is not None and epoch >= self.recalibrate_epoch:
                 self._recal_done = True
             return
         self._run_calibration(trainer, pl_module, tag="init")
@@ -743,6 +748,14 @@ class RouterThresholdCalibrationCallback(Callback):
         step = int(getattr(trainer, "global_step", 0))
         if step >= self.recalibrate_step:
             self._run_calibration(trainer, pl_module, tag="recal")
+            self._recal_done = True
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        if self.recalibrate_epoch is None or self._recal_done:
+            return
+        completed_epochs = int(getattr(trainer, "current_epoch", 0)) + 1
+        if completed_epochs >= self.recalibrate_epoch:
+            self._run_calibration(trainer, pl_module, tag=f"recal_epoch{completed_epochs}")
             self._recal_done = True
 
     def state_dict(self):

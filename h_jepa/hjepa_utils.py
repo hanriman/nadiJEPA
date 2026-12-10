@@ -823,6 +823,12 @@ def create_world_model(cfg):
                     ),
                     t_ratio=float(stage_cfg.get("t_ratio", nadi_cfg.get("t_ratio", 0.10))),
                     t_smooth=float(stage_cfg.get("t_smooth", nadi_cfg.get("t_smooth", 0.25))),
+                    ratio_prob_mode=str(
+                        stage_cfg.get(
+                            "ratio_prob_mode",
+                            nadi_cfg.get("ratio_prob_mode", "piecewise_linear"),
+                        )
+                    ),
                 )
             )
 

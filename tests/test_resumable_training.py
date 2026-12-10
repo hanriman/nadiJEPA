@@ -123,7 +123,7 @@ def _make_fp(
     precision: str = "bf16-mixed",
     mamba_backend: str = "pytorch",
     global_batch_size: int = 128,
-    clip_start_stride: int = 5,
+    clip_start_stride: int = 3,
     max_epochs: int = 10,
     seed: int = 42,
 ) -> dict:
@@ -295,7 +295,7 @@ def test_kaggle_train_and_eval_split_restore_and_pre_download_checks(tmp_path: P
     (seed_dir / "config.yaml").write_text("seed: 42\n")
     write_resume_fingerprint(
         seed_dir,
-        _make_fp(gpu_name="Tesla T4", gpu_count=2, precision="16-mixed", max_epochs=7, clip_start_stride=5),
+        _make_fp(gpu_name="Tesla T4", gpu_count=2, precision="16-mixed", max_epochs=7, clip_start_stride=3),
     )
     write_train_status(seed_dir, status="paused", epoch=4, global_step=6120, max_epochs=7, reason="max_session_minutes", boundary="mid_epoch")
 
@@ -426,7 +426,7 @@ def test_kaggle_input_auto_discovery_train_eval_and_guardrails(tmp_path: Path):
     (pt1_seed / "session_diagnostics" / "probe_xray_epoch_1.json").write_text('{"ok": true}')
     write_resume_fingerprint(
         pt1_seed,
-        _make_fp(gpu_name="Tesla T4", gpu_count=2, precision="16-mixed", max_epochs=2, clip_start_stride=5),
+        _make_fp(gpu_name="Tesla T4", gpu_count=2, precision="16-mixed", max_epochs=2, clip_start_stride=3),
     )
     write_train_status(
         pt1_seed,
@@ -799,6 +799,31 @@ def test_router_calibration_callback_skips_recalibration_on_resume():
     cb_late.on_train_start(SimpleNamespace(global_step=5), dummy_mod)
     cb_late.on_train_batch_end(SimpleNamespace(global_step=6), dummy_mod, None, None, 5)
     assert calls == ["init", "recal"]
+
+    # Epoch-based recalibration: mid-Epoch-1 resume still fires at Epoch-1 end; Epoch-2 resume skips both
+    ep_calls: list[str] = []
+
+    class _CountingEpochCal(RouterThresholdCalibrationCallback):
+        def _run_calibration(self, trainer, pl_module, tag: str):
+            ep_calls.append(tag)
+            self.calibration_count += 1
+            return {2: 0.42}
+
+    cb_ep = _CountingEpochCal(train_dataset=_ToyDataset(16), batch_size=4, recalibrate_step=None, recalibrate_epoch=1)
+    cb_ep.on_train_start(SimpleNamespace(global_step=0, current_epoch=0), dummy_mod)
+    saved_ep = cb_ep.state_dict()
+
+    cb_ep_mid = _CountingEpochCal(train_dataset=_ToyDataset(16), batch_size=4, recalibrate_step=None, recalibrate_epoch=1)
+    cb_ep_mid.load_state_dict(saved_ep)
+    cb_ep_mid.on_train_start(SimpleNamespace(global_step=10, current_epoch=0), dummy_mod)
+    assert ep_calls == ["init"]
+    cb_ep_mid.on_train_epoch_end(SimpleNamespace(global_step=20, current_epoch=0), dummy_mod)
+    assert ep_calls == ["init", "recal_epoch1"]
+
+    cb_ep_late = _CountingEpochCal(train_dataset=_ToyDataset(16), batch_size=4, recalibrate_step=None, recalibrate_epoch=1)
+    cb_ep_late.on_train_start(SimpleNamespace(global_step=40, current_epoch=1), dummy_mod)
+    cb_ep_late.on_train_epoch_end(SimpleNamespace(global_step=80, current_epoch=1), dummy_mod)
+    assert ep_calls == ["init", "recal_epoch1"]
 
 
 def test_live_csv_parsing_health_flags_and_session_diagnostics_routing(tmp_path: Path, monkeypatch):
