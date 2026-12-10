@@ -23,11 +23,11 @@ Kaggle notebooks are split into dedicated training and evaluation folders under 
    - **Internet:** `On` (zero tokens or secrets required; public downloads from `jepa-world-models/h-jepa` proceed anonymously)
 2. **Why Split `train/` & `eval/` for Kaggle "Save & Run All (Commit)":**
    - Kaggle commits have a hard **12-hour** wall-clock timeout. Every `train/` notebook sets **`MAX_SESSION_MINUTES = 660` (11h)** and **`RESUME_EVERY_N_MINUTES = 15`** so if a run exceeds 11h (e.g., dense `CLIP_START_STRIDE = 1`), it pauses cleanly before the 12h kill and commits `/kaggle/working/ckpts/.../lightning_resume/last.ckpt` + `resume_fingerprint.json` + `train_status.json`.
-   - **Session 1 (`train/`):** Keep `RESUME_MODE = "fresh"` with no prior output attached under **Add Input**, and click **Save & Run All**.
+   - **Session 1 (`train/`):** Keep `RESUME_MODE = "fresh"` with no prior output attached under **Add Input**, and click **Save & Run All** (`CLIP_START_STRIDE = 3`, `T1 = 16` typically finishes 7 FourRoom epochs in a single `~6.5–8h` commit).
    - **Session 2+ (`train/`, if paused):** Attach the previous version's output under **Add Input**, set `RESUME_MODE = "require"`, and click **Save & Run All** (input path is auto-discovered from `/kaggle/input`). Validation runs **before** downloading the 4.06 GB FourRoom HDF5 and fails loud if `last.ckpt` is missing, multiple conflicting inputs are attached, or hardware/schedule parameters changed.
    - **Evaluation (`eval/`):** Once `train/` reports `TRAINING COMPLETE`, attach its output under **Add Input** to the matching `eval/<arm>.ipynb` notebook (auto-discovers the checkpoint, skips downloading the 4.06 GB training HDF5, verifies `*_object.ckpt` **before** downloading val data, runs 2-GPU sharded Planning Eval + Offline Latent X-Ray, and writes the lean artifact `.zip`). For official pretrained Arm 1a baselines (`eval/04_baseline_l2.ipynb`, `eval/07_baseline_l3.ipynb`, `eval/12_baseline_lewm_l1.ipynb`), leave **Add Input** empty to download the official checkpoint directly (0 training compute).
 3. **Training Notebook Flow (`train/`, 8 Single-Responsibility Cells):**
-   - **Cell 1 (Edit Settings Here):** `SEED`, `MAX_EPOCHS = 7` (keep fixed across resumed sessions for exact cosine LR), `TRAIN_STEPS_PER_EPOCH = "all"`, `VAL_STEPS_PER_EPOCH = "all"`, `CLIP_START_STRIDE = 5`, `GLOBAL_BATCH_SIZE = 128`, `RESUME_MODE = "fresh" | "require"`, `RESUME_EVERY_N_MINUTES = 15`, `MAX_SESSION_MINUTES = 660`, `MAX_SESSION_EPOCHS = None`, `SESSION_XRAY_EPISODES = 16`, `SESSION_EVAL_TASKS = 2`.
+   - **Cell 1 (Edit Settings Here):** `SEED`, `MAX_EPOCHS = 7` (keep fixed across resumed sessions for exact cosine LR), `TRAIN_STEPS_PER_EPOCH = "all"`, `VAL_STEPS_PER_EPOCH = "all"`, `CLIP_START_STRIDE = 3`, `GLOBAL_BATCH_SIZE = 128`, `RESUME_MODE = "fresh" | "require"`, `RESUME_EVERY_N_MINUTES = 15`, `MAX_SESSION_MINUTES = 660`, `MAX_SESSION_EPOCHS = None`, `SESSION_XRAY_EPISODES = 16`, `SESSION_EVAL_TASKS = 2`.
    - **Cell 2 (Setup):** Clones/pulls repo, initializes `ExperimentRunner(mode="train")`, and runs `runner.setup_env()`.
    - **Cell 3 (Validate & Restore):** Explicit fail-loud resume/hardware check (`runner.validate_resume_state()`) + Kaggle input restore (`runner.restore_kaggle_input()`) — runs *before* pytest and *before* downloading data.
    - **Cell 4 (Pre-Flight):** Runs `runner.run_preflight_tests()`.
@@ -72,11 +72,12 @@ Run notebooks top-to-bottom from **[`notebooks/colab/pusht/`](../notebooks/colab
   - **Session 1:** `RESUME_MODE = "fresh"` (fails loud *before* downloading data if checkpoints already exist in `RUN_DIR`, preventing accidental overwrite).
   - **Session 2+:** Switch to `RESUME_MODE = "require"` and reconnect to the **same GPU type** (`L4` → `L4`, `T4` → `T4`). Dedicated **Cell 4 (`runner.validate_resume_state()`)** checks `lightning_resume/last.ckpt` and `resume_fingerprint.json` (`gpu_name`, `gpu_count`, `precision`, `mamba_backend`, `global_batch_size`, `clip_start_stride`, `max_epochs`, `seed`) and fails loud *before* pre-flight pytest and *before* downloading Push-T.
   - **Live & Post-Session Diagnostics:** `runner.train()` surfaces live scalars (`loss`, `pred1`, `pred2`, `erank`, `F2`, `clen`, `tau2`) in every 30s status line plus an epoch-end train-vs-val summary table; when a session pauses (`MAX_SESSION_EPOCHS` / `MAX_SESSION_MINUTES`), dedicated **Cell 8 (`runner.run_session_diagnostics()`)** runs Tier B (2-task mini planning eval) + Tier A (16-episode Latent X-Ray) + `OK`/`WARNING` health flags on the latest `*_epoch_{e}_object.ckpt`, while Cells 9–11 cleanly skip final eval/X-Ray/zip. Once the final epoch finishes (`9/9`), Cells 9–11 automatically run final `run_eval()`, `run_xray()`, and `package_and_summarize()` (including lightweight `session_diagnostics/` reports in the `.zip`).
-- **Measured Colab Push-T Benchmarks (`CLIP_START_STRIDE = 5`, `GLOBAL_BATCH_SIZE = 128`, NadiJEPA L=2):**
-  - **Colab `L4` (24 GB, `bf16-mixed`):** `~2.7 s/step`, `~6.5 / 23.0 GiB` VRAM → ~32h total for 9 full epochs (~5 sessions of `MAX_SESSION_EPOCHS = 2`, ~6.4h/session).
-  - **Colab `T4` (15 GB, `16-mixed`):** `~5.2 s/step`, `~6.2 / 15.3 GiB` VRAM → ~62h total for 9 full epochs; **50-task FP32 Push-T Planning Eval (`04_baseline_l2`) takes ~36–37 min** (`eval.py` runs pure IEEE `float32` without autocast, so running standalone Push-T evals on `T4` in parallel while reserving `L4` for training preserves FP32 math parity and uniform wall-clock eval timings).
+- **Measured & Estimated Colab Push-T Benchmarks (`GLOBAL_BATCH_SIZE = 128`, NadiJEPA L=2):**
+  - **Measured v1 (`T1=32, CLIP_START_STRIDE=5`, Colab `L4` 24 GB, `bf16-mixed`):** `~2.7 s/step`, `~6.5 / 23.0 GiB` VRAM, `24.1h` total over 9 full epochs (`27,864` optimizer steps across 3 L4 sessions).
+  - **Expected v2 (`T1=16, CLIP_START_STRIDE=3`, Colab `L4`):** `~46,440` optimizer steps (`1.67×` more updates), estimated `~20–24h` total (`~3–4` L4 sessions with `MAX_SESSION_EPOCHS = 2`). *(Optionally use `CLIP_START_STRIDE = 2` for `~69.7k` steps / `~33–36h`, or `1` for `~139k` steps / `~60–72h`.)*
+  - **Colab `T4` (15 GB, `16-mixed`):** **50-task FP32 Push-T Planning Eval (`04_baseline_l2`) measured `~36.1 min/seed`** (`eval.py` runs pure IEEE `float32` without autocast, so running standalone Push-T evals on `T4` in parallel while reserving `L4` for training preserves FP32 math parity and uniform wall-clock eval timings).
 - Single clean `DATASET_MODE` selector: defaults to `"pusht_full"` (original 18,487-episode `quentinll/lewm-pusht` + `jepa-world-models/h-jepa`, `EVAL_NUM_TASKS = 50`) for full training; switch to `"pusht5k"` (`Hanifanrn/pusht-5k`) only for quick code smoke tests (stored in a separate SSD folder and isolated `*_s100` Drive folder so smoke runs never collide with full runs).
-- Compute-fair `CLIP_START_STRIDE` defaults: all `T1 = 32` arms (`01, 03, 05, 06, 08–11`) default to **`CLIP_START_STRIDE = 5`** (with `ep % 5` phase rotation in `HDF5Dataset`, giving `32/5 = 6.4` ViT frame-passes/raw frame/epoch vs. original H-JEPA's `7/1 = 7.0`—**5× faster**), while Arm 1a (`04, 07, 12`, `T1 = 7`) defaults to `CLIP_START_STRIDE = 1`.
+- Default `CLIP_START_STRIDE`: all v2 variable-clip arms (`01, 03, 05, 06, 08–11`) default to **`CLIP_START_STRIDE = 3`** (`max_level1_frames = 16` with `ep % 3` phase rotation in `HDF5Dataset`), while Arm 1a (`04, 07, 12`) defaults to `CLIP_START_STRIDE = 1`.
 - Official Arm 1a notebooks (`04_baseline_l2.ipynb`, `07_baseline_l3.ipynb`, `12_baseline_lewm_l1.ipynb`) default to `TRAIN_FROM_SCRATCH = False` (downloads official pretrained checkpoint + `normalizer.pt` from `jepa-world-models/h-jepa`, 0 training compute). `02_every_step_replan_l2.ipynb` omits the training cell entirely and reuses `01_nadijepa_l2.ipynb`'s checkpoint on Google Drive.
 - Regenerate or check sync across all 32 notebooks at any time with `uv run python scripts/generate_notebooks.py --check`.
 
@@ -92,7 +93,7 @@ ln -sfn /content/drive/MyDrive/Document/research/nadiJEPA/ckpts "$HJEPA_HOME/ckp
 git clone https://github.com/hanriman/nadiJEPA.git && cd nadiJEPA
 uv sync --python 3.11 --extra train --extra pusht --group dev
 
-# 3. Full 1-GPU training (GLOBAL_BATCH_SIZE=128, clip_start_stride=5 compute-matched, bf16-mixed, NO DDP overhead)
+# 3. Full 1-GPU training (GLOBAL_BATCH_SIZE=128, v2 Option A T1=16 / stride=3, bf16-mixed, NO DDP overhead)
 cd h_jepa
 uv run python main_hjepa.py \
   --config-name pusht_nadijepa_l2 \
@@ -111,4 +112,15 @@ uv run python main_hjepa.py \
 - **Do NOT** disable NCCL P2P/SHM on NVLink clusters.
 - When `SLURM_JOB_ID` is present, `main_hjepa.py` automatically enables `spt` requeue checkpointing (while keeping it off on Kaggle/Colab to avoid 266 MiB/epoch `last.ckpt` bloat).
 - Keep `GLOBAL_BATCH_SIZE = 128` invariant across $N$ GPUs by passing `loader.batch_size=$((128 / N))`.
-- See [SLURM.md](SLURM.md) for upstream `submitit` launcher examples.
+- Set cluster options in `scripts/slurm/local.yaml` (gitignored), overriding `scripts/slurm/default.yaml` (`venv`, `partition`, `account`, `qos`), and launch from `h_jepa/`:
+
+```bash
+# One job per seed: $HJEPA_HOME/ckpts/<env>/<sweep>_<timestamp>/<model>/seed<seed>/
+python scripts/slurm/launch.py train --config-name pusht_nadijepa_l2 --sweep my_sweep --seeds 42,43,44
+# Relaunch one run from lightning_resume/last.ckpt
+python scripts/slurm/launch.py resume <run_dir>
+# One eval.py job per saved epoch checkpoint: <run_dir>/eval_epoch/epoch_<N>/
+python scripts/slurm/launch.py eval <sweep_dir|run_dir> --epochs last
+```
+
+Use `--grid key=v1,v2` (repeatable) for Hydra grids and `--dry` to preview submissions. Sweeps run from a submission-time repo copy (`<sweep_dir>/code`); wall-clock limits are controlled by `time` (training) and `eval.time_by_env` (eval), or overridden via `--time`.

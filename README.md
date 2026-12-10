@@ -6,10 +6,10 @@
 
 ## Key Capabilities
 
-- **Calibrated Split-Temperature Mamba-2 Routing ($\ell \ge 2$):** Outer 2-layer causal Mamba-2 encoders and cosine dissimilarity routers ($s_t^{\text{cos}} \in [0, 1]$) with sequential outer-to-inner quantile threshold calibration ($\tau_\ell \in [0.15, 0.75]$ at Step 0 and `recalibrate_step: 300`, stored as non-trainable buffers) and split-temperature sigmoids ($T_{\text{ratio}} = 0.10$ for $\mathcal{L}_{\text{ratio}}$; $T_{\text{smooth}} = 0.25$ for Causal EMA + STE dechunking).
+- **Calibrated Non-Saturating Mamba-2 Routing ($\ell \ge 2$):** Outer 2-layer causal Mamba-2 encoders and cosine dissimilarity routers ($s_t^{\text{cos}} \in [0, 1]$) with sequential outer-to-inner quantile threshold calibration ($\tau_\ell \in [0.25, 0.75]$ at Step 0 and end of Epoch 1, stored as non-trainable buffers), non-saturating piecewise-linear `p_ratio` ramp anchored at $\tau_\ell$ for $\mathcal{L}_{\text{ratio}}$ (`ratio_prob_mode: piecewise_linear`), and gentle sigmoid $T_{\text{smooth}} = 0.25$ for Causal EMA + STE dechunking.
 - **Unbounded Action Pooling & Duration Prediction:** Single-pass 1-layer Causal Segment-Masked Transformer ($A^{(\ell)}$) with sinusoidal intra-chunk positions and native PyTorch SDPA (zero jagged `cu_seqlens` packing), paired with a scalar log-duration head $D^{(\ell)}$.
 - **Top-Down Slow-to-Fast Feedback:** Strictly causal EMA smoothing and a 1-layer residual Mamba-2 dechunker ($\mathcal{D}_{\text{hnet}}^{(\ell)}$) extrapolate active chunk anchors into lower-level predictor AdaLN conditioning gates with exact train–test parity.
-- **DDP-Invariant Compression & Anti-Collapse:** Global count-synced $\mathcal{L}_{\text{ratio}}^{(\ell)}$ ($\alpha_{\text{ratio}} = 0.02$) and per-timestep masked DDP `SIGReg` match single-GPU global-batch gradients across uneven clip lengths and dynamic chunk counts.
+- **DDP-Invariant Compression & Anti-Collapse:** Global count-synced $\mathcal{L}_{\text{ratio}}^{(\ell)}$ ($\alpha_{\text{ratio}} = 0.15$) and per-timestep masked DDP `SIGReg` match single-GPU global-batch gradients across uneven clip lengths and dynamic chunk counts.
 - **Cascading Async Planner & Compute Pareto Slider:** Persistent multi-level Mamba-2 caches wake upper levels only on router pulses, scheduled arrivals, or slow-space surprise, and sweep Success Rate vs. Planner TFLOPs at test time via `nadi_plan.threshold_multiplier` ($r \in [0.8, 1.25]$) without retraining.
 - **Multi-Runtime Portability & Same-GPU Resumable Training:** Runs identically across **Kaggle `T4 x2`** (`16-mixed`, pure-PyTorch SSD fallback, chunked ViT grad checkpointing, 11h graceful commit pauses), **Google Colab `T4`/`L4`/`A100`** (Drive-persisted multi-session chunks), and **Linux/SLURM** clusters (`bf16-mixed`, optional `mamba-ssm` CUDA kernels) with `GLOBAL_BATCH_SIZE = 128`, fail-loud `RESUME_MODE = "fresh" | "require"` hardware/schedule locks, live metric polling, and post-session Tier A/B diagnostics.
 
@@ -36,7 +36,7 @@ uv run pytest tests/ -v
 - **Kaggle `T4 x2` — Official FourRoom Distractors (Split `train/` & `eval/`):**
   - **Training (8 trainable arms):** [`notebooks/kaggle/fourroom/train/`](notebooks/kaggle/fourroom/train/) (`01`, `03`, `05`, `06`, `08`–`11`; 11h graceful commit pause + multi-session resume via `RESUME_MODE = "require"` with automatic `/kaggle/input` discovery)
   - **Evaluation (all 12 arms, incl. official pretrained `04`/`07`/`12` & eval-only `02`):** [`notebooks/kaggle/fourroom/eval/`](notebooks/kaggle/fourroom/eval/) (start with [`eval/04_baseline_l2.ipynb`](notebooks/kaggle/fourroom/eval/04_baseline_l2.ipynb) or [`train/01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/train/01_nadijepa_l2.ipynb) → [`eval/01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/eval/01_nadijepa_l2.ipynb))
-- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (12 arms `01`–`12`):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (lean core matrix: [`01_nadijepa_l2.ipynb`](notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/colab/pusht/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/colab/pusht/04_baseline_l2.ipynb); defaults to compute-fair `CLIP_START_STRIDE = 5` on `T1 = 32` arms, explicit single-responsibility cells, strict same-GPU `RESUME_MODE`, and Tier A/B post-session diagnostics)
+- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (12 arms `01`–`12`):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (lean core matrix: [`01_nadijepa_l2.ipynb`](notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/colab/pusht/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/colab/pusht/04_baseline_l2.ipynb); defaults to v2 Option A `T1 = 16`, `CLIP_START_STRIDE = 3`, `level1.lr = 8e-5`, explicit single-responsibility cells, strict same-GPU `RESUME_MODE`, and Tier A/B post-session diagnostics)
 
 ---
 
@@ -82,13 +82,13 @@ Run training and evaluation commands from `h_jepa/`:
 ```bash
 cd h_jepa
 
-# Full NadiJEPA (L=2 and L=3; calibrated split-temp routing, alpha_ratio=0.02)
+# Full NadiJEPA (L=2 and L=3; Epoch-1 calibrated piecewise-linear routing, alpha_ratio=0.15)
 uv run python main_hjepa.py --config-name pusht_nadijepa_l2 seed=42
 uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 uv run python main_hjepa.py --config-name fourroom_nadijepa_l2 seed=42
 uv run python main_hjepa.py --config-name fourroom_nadijepa_l3 seed=42
 
-# Mandatory Control (Arm 1b: fixed-stride H-JEPA + variable-length T1=32 loader, 0% episode rejection)
+# Mandatory Control (Arm 1b: fixed-stride H-JEPA + variable-length T1=16, stride=3 loader, 0% episode rejection)
 uv run python main_hjepa.py --config-name pusht_hjepa_varclip_l2 seed=42
 uv run python main_hjepa.py --config-name pusht_hjepa_varclip_l3 seed=42
 uv run python main_hjepa.py --config-name fourroom_hjepa_varclip_l2 seed=42
@@ -142,14 +142,11 @@ uv run python scripts/probe_latents.py \
 | [`docs/README.md`](docs/README.md) | Documentation index & 60-second quickstart |
 | [`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md) | Reverse-chronological research & experiment log (latest at top: decisions, bugs, fixes & next steps) |
 | [`docs/RESULTS.md`](docs/RESULTS.md) | Dedicated living benchmark tables (Push-T & FourRoom planning, X-Ray probes, compute & hardware speeds) |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Codebase module map, two-pass U-Net dataflow, Mamba-2 parity & planner design |
-| [`docs/TRAINING_AND_ABLATIONS.md`](docs/TRAINING_AND_ABLATIONS.md) | Full ablation matrix (Arms 1a–6), stage-specific LRs, AMP/RoPE settings |
-| [`docs/EVAL_AND_PROBING.md`](docs/EVAL_AND_PROBING.md) | Sharded multi-GPU eval, threshold slider sweeps, `planning_compute.json`, and `probe_latents.py` |
+| [`docs/AUDIT_AND_FIXES.md`](docs/AUDIT_AND_FIXES.md) | Repository & empirical forensic audit log (resolved fixes + v2 forensic fixes) |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Codebase module map, two-pass U-Net dataflow, Mamba-2 parity, planner design & **96-test** `pytest` verification suite |
+| [`docs/TRAINING_AND_EVAL.md`](docs/TRAINING_AND_EVAL.md) | Ablation matrix (Arms 1a–6), v2 schedules (`T1=16`, `stride=3`, `level1.lr=8e-5`), sharded eval, threshold slider & `probe_latents.py` X-Ray |
 | [`docs/KAGGLE_AND_RUNTIMES.md`](docs/KAGGLE_AND_RUNTIMES.md) | Kaggle `T4 x2`, Google Colab, and Linux/SLURM runtime playbooks |
-| [`docs/TESTING.md`](docs/TESTING.md) | Automated `pytest` verification suite (93 tests: Phase 0–5, routing/ratio-loss upgrades, and resumable training / diagnostics) |
-| [`docs/AUDIT_AND_FIXES.md`](docs/AUDIT_AND_FIXES.md) | Repository & empirical forensic audit log (resolved fixes + open pre-run blockers) |
-| [`docs/nadiJEPA.md`](docs/nadiJEPA.md) | Complete unified technical specification (Mamba-2 DC, clamped calibration, split-temp routing, DDP ratio sync, inference slider, and multi-runtime playbook) |
-| [`docs/SLURM.md`](docs/SLURM.md) | SLURM cluster launch reference |
+| [`docs/nadiJEPA.md`](docs/nadiJEPA.md) | Complete unified technical specification (Phases 0–5 + v2 amendments) |
 
 ---
 

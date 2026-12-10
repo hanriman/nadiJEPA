@@ -1,0 +1,178 @@
+# Training, Ablations & Evaluation Guide
+
+All NadiJEPA modules are gated behind Hydra configuration flags so unmodified **H-JEPA (Arm 1a)**, **Fixed-Stride Variable-Clip Control (Arm 1b)**, **Full NadiJEPA (Arm 6)**, and component ablations (**Arms 2–5**) run from the exact same codebase. See [RESULTS.md](RESULTS.md) for all benchmark tables, X-Ray probes, and baseline references.
+
+---
+
+## 1. Environment Setup with `uv` & Training Configs
+
+Requires Python `3.11` (`pyproject.toml` pins `>=3.11,<3.12` and `torch==2.7.1`). Set `HJEPA_HOME` to the directory holding your `.h5` datasets (`ckpts/` is written under `$HJEPA_HOME/ckpts/`).
+
+```bash
+# Push-T / lightweight training + dev (uses opencv-python-headless; skips mujoco/jax)
+uv sync --python 3.11 --extra train --extra pusht --group dev
+
+# Full environment suite (adds MuJoCo, dm_control, OGBench, JAX/Flax for Cube & AntMaze)
+uv sync --python 3.11 --extra train --extra env --group dev
+
+export HJEPA_HOME=/path/to/hjepa_data
+```
+
+| Config File (`h_jepa/config/train/`) | Arm | Description |
+| :--- | :---: | :--- |
+| `pusht_hjepa_l{2,3}.yaml` | **1a** | Official baseline Push-T H-JEPA ($L=2,3$, fixed stride $s_\ell=2$, fixed clip) |
+| `pusht_hjepa_varclip_l{2,3}.yaml` | **1b** | Push-T fixed-stride H-JEPA ($L=2,3$) + padded variable-clip loader ($T_1=16$, `clip_start_stride=3`, `level1.lr=8e-5`, 0% rejection, `use_rope=true`, `warmup_ratio=0.01`) |
+| `pusht_nadijepa_l{2,3}.yaml` | **6** | Full Push-T NadiJEPA v2 ($L=2,3$, Epoch-1 calibrated piecewise-linear Mamba-2 DC, CausalSeg $A^{(\ell)}$, Residual $\mathcal{D}_{\text{hnet}}^{(\ell)}$, AdaLN, `use_rope=true`) |
+| `fourroom_hjepa_l{2,3}.yaml` | **1a** | Official baseline FourRoom Distractors H-JEPA ($L=2,3$, `sigreg.weight=0.18`, `max_epochs=7`) |
+| `fourroom_hjepa_varclip_l{2,3}.yaml` | **1b** | FourRoom fixed-stride H-JEPA ($L=2,3$) + padded variable-clip loader ($T_1=16$, `clip_start_stride=3`, `level1.lr=8e-5`, `use_rope=true`, `warmup_ratio=0.01`) |
+| `fourroom_nadijepa_l{2,3}.yaml` | **6** | Full FourRoom NadiJEPA v2 ($L=2,3$, Epoch-1 calibrated piecewise-linear Mamba-2 DC, `ratio_weight=0.15`, `use_rope=true`) |
+
+---
+
+## 2. Running All 6 Unconfounded Ablation Arms
+
+Run commands from `h_jepa/`:
+
+```bash
+cd h_jepa
+
+# Arm 1a: Standard H-JEPA baseline (L=2)
+uv run python main_hjepa.py --config-name pusht_hjepa_l2 seed=42
+
+# Arm 1b: Fixed-Stride + Variable-Clip Control (matched T1=16, stride=3, level1.lr=8e-5)
+uv run python main_hjepa.py --config-name pusht_hjepa_varclip_l2 seed=42
+uv run python main_hjepa.py --config-name pusht_hjepa_varclip_l3 seed=42
+
+# Arm 2: No Top-Down AdaLN Feedback (keeps D_hnet + L_dechunk for training, disables AdaLN gate)
+uv run python main_hjepa.py --config-name pusht_nadijepa_l2 \
+  output_model_name=pusht_nadijepa_l2_no_adaln \
+  nadijepa.use_topdown_adaln=false seed=42
+
+# Arm 3: No Bottleneck Dechunker Loss (proves L_dechunk prevents lazy router collapse)
+uv run python main_hjepa.py --config-name pusht_nadijepa_l2 \
+  output_model_name=pusht_nadijepa_l2_no_dechunk \
+  nadijepa.dechunk_weight=0.0 seed=42
+
+# Arm 4: Pointwise-Only Upper Input (removes dual-stream zero_proj_in(H_chk) residual)
+uv run python main_hjepa.py --config-name pusht_nadijepa_l2 \
+  output_model_name=pusht_nadijepa_l2_pointwise \
+  nadijepa.use_chunk_context_residual=false seed=42
+
+# Arm 4b: Uncalibrated Fixed Threshold (tau = 0.5, single raw s_cos routing fallback)
+uv run python main_hjepa.py --config-name pusht_nadijepa_l2 \
+  output_model_name=pusht_nadijepa_l2_uncalibrated \
+  nadijepa.calibrate_thresholds=false \
+  nadijepa.use_split_temp_sigmoid=false seed=42
+
+# Arm 6: Full NadiJEPA v2 (L=2 and L=3, 3 seeds: 42, 43, 44)
+uv run python main_hjepa.py --config-name pusht_nadijepa_l2 seed=42
+uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
+```
+
+*(Arm 5 — Every-Step vs. Cascading Replanning — evaluates the trained Arm 6 checkpoint with `nadi_plan.every_step_replan=true`.)*
+
+---
+
+## 3. Key Hyperparameters & Schedules (v2)
+
+### Default NadiJEPA Loss Weights & Calibration
+| Term | Hydra Key | Default | Notes |
+| :--- | :--- | :---: | :--- |
+| Latent prediction $\mathcal{L}_{\text{pred}}^{(\ell)}$ | `level{l}.loss.embed.pred.weight` | `1.0` | Masked teacher-forced MSE over valid transitions |
+| Masked `SIGReg` $\lambda_{\text{sig}}$ | `level{l}.loss.embed.sigreg.weight` | `0.09` (`0.18` FourRoom) | `float32`, per-timestep masked DDP matching baseline `(T, B, D)` scale, `n_min=16` |
+| Bottleneck dechunker $\alpha_{\text{dec}}$ | `nadijepa.dechunk_weight` | `0.5` | Masked MSE vs `sg[Y^(l)]` (rebalanced from `1.0` in v2) |
+| Compression ratio $\alpha_{\text{ratio}}$ | `nadijepa.ratio_weight` | `0.15` | `float32` DDP-global count-synced H-Net ratio loss ($N_\ell = 2.0$, piecewise-linear `p_ratio` ramp) |
+| Router threshold calibration | `nadijepa.calibrate_thresholds` | `true` | Clamped sequential outer-to-inner calibration (`calibration_clips=1024`, `threshold_clamp=[0.25, 0.75]`, `recalibrate_epoch=1`, `recalibrate_step=null`) |
+| Split-temperature router | `nadijepa.use_split_temp_sigmoid` | `true` | Non-saturating piecewise-linear `p_ratio` for $\mathcal{L}_{\text{ratio}}$ (`ratio_prob_mode: piecewise_linear`; legacy `"sigmoid"` fallback on v1 ckpts); `t_smooth=0.25` sigmoid for EMA + STE |
+| Log-duration head $\alpha_{\text{dur}}$ | `nadijepa.dur_weight` | `0.05` | Masked Smooth-L1 ($\beta=0.2$) in log-duration space |
+| Optional SADL supply guard | `level{l}.sadl.enabled` | `false` (`weight: 0.01`) | Enable only if `erank_min` shows collapse |
+
+### Stage-Specific Learning Rates (`build_hjepa_param_groups`)
+- **Level 1 WM (`level1_wm`):** `8e-5` (Option A matched with `clip_start_stride=3` on both Arm 6 & Arm 1b)
+- **Level 2 H-Net (`level2_hnet`):** `1e-4` (`outer_encoder`, `router`, `dechunker`, `zero_proj_in`, `zero_proj_adaln`)
+- **Level 3+ H-Net (`level{l}_hnet`):** Auto-scaled by $1 / \sqrt{N_{\ell-1}}$ (`~7.07e-5` at $N_2 = 2.0$)
+- **Level 2 WM (`level2_wm`):** `1.5e-5` (`E^(2), A^(2), F^(2), D^(2)`)
+- **Level 3+ WM (`level{l}_wm`):** `1.0e-5`
+- **Scheduler & Clipping:** 1% linear warmup + cosine decay stepped per **optimizer step** (`interval="step"`); `GradClipModule` defers `clip_gradients()` to `on_before_optimizer_step()` when `GradScaler` is active under `16-mixed`.
+
+### Clip Budget (`max_level1_frames: 16`, `clip_start_stride: 3`)
+- At $T_1 = 16$ (`80` raw frames — covering the full `75`-step Push-T/FourRoom horizon, ~8 Level-2 chunks, and ~4 Level-3 chunks with `min_level1_frames = 4` = 0% episode rejection), `clip_start_stride = 3` rotates the phase `ep % 3` across episodes, providing `1.67×` more optimizer updates than `T1=32, stride=5` (`~46.4k` Push-T steps / `~18.2k` FourRoom steps) while running `~10–15%` faster.
+- Official Arm 1a keeps unmodified `T1 = 7` ($L=2$) / `T1 = 13` ($L=3$) with `CLIP_START_STRIDE = 1`. Override `CLIP_START_STRIDE = 2` or `1` in notebook Cell 1/2 if you want denser optimizer steps at proportionally higher compute.
+
+---
+
+## 4. Phased Validation Roadmap
+
+1. **Stage 1 — Fast End-to-End Smoke Test:** Open [`notebooks/kaggle/fourroom/train/01_nadijepa_l2.ipynb`](../notebooks/kaggle/fourroom/train/01_nadijepa_l2.ipynb) or [`notebooks/colab/pusht/01_nadijepa_l2.ipynb`](../notebooks/colab/pusht/01_nadijepa_l2.ipynb) with `MAX_EPOCHS=1`, `TRAIN_STEPS_PER_EPOCH=100`, `VAL_STEPS_PER_EPOCH=10`, `EVAL_NUM_TASKS=2`, `PROBE_MAX_EPISODES=8`, and verify finite losses, calibrated $\tau_\ell \in [0.25, 0.75]$, non-collapsing `erank_min`, and flat VRAM (`~6.2–6.5 GiB`).
+2. **Stage 2 — Free Kaggle `T4 x2` FourRoom First (`CLIP_START_STRIDE=3`, `MAX_EPOCHS=7`):**
+   - Run [`eval/04_baseline_l2.ipynb`](../notebooks/kaggle/fourroom/eval/04_baseline_l2.ipynb) (official pretrained baseline, 0 training cost).
+   - Run [`train/01_nadijepa_l2.ipynb`](../notebooks/kaggle/fourroom/train/01_nadijepa_l2.ipynb) (single 12h commit) and verify the **Epoch-2 health gate** (`F_l2` in `0.35–0.65`, `tau2` strictly inside `(0.26, 0.74)`, `erank >= 15`) → evaluate via [`eval/01_nadijepa_l2.ipynb`](../notebooks/kaggle/fourroom/eval/01_nadijepa_l2.ipynb) and [`eval/02_every_step_replan_l2.ipynb`](../notebooks/kaggle/fourroom/eval/02_every_step_replan_l2.ipynb).
+   - Run [`train/03_varclip_l2.ipynb`](../notebooks/kaggle/fourroom/train/03_varclip_l2.ipynb) → [`eval/03_varclip_l2.ipynb`](../notebooks/kaggle/fourroom/eval/03_varclip_l2.ipynb), followed by `05`–`07` ($L=3$) and `08`–`12` (ablations + slider sweeps $r \in \{0.8, 1.0, 1.25\}$).
+3. **Stage 3 — Colab `L4`/`A100` Push-T v2 (`MAX_EPOCHS=9`, `EVAL_NUM_TASKS=50`, seeds `42–44`):** Run [`01_nadijepa_l2.ipynb`](../notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](../notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](../notebooks/colab/pusht/03_varclip_l2.ipynb) alongside `04` (`0.7.12` official baselines on `T4`), checking Tier A `block_ori R²` and `F_l2` at paused session boundaries (`MAX_SESSION_EPOCHS=2`).
+
+---
+
+## 5. Standalone, Sharded Eval & Inference Threshold Slider (`h_jepa/eval.py`)
+
+`eval.py` (and `PlanningEvalCallback` via `load_eval_config()`) automatically dispatches `model.dynamic_chunking == True` to `NadiHierarchicalSolver` (with top-level `h_dyn` scaled up to `max(horizon, h_cap=12)` and upper `num_samples=100` across NadiJEPA & VarClip eval configs to stay under `100 TFLOPs/ep`).
+
+```bash
+cd h_jepa
+
+# Cascading event-triggered planning (default r = 1.0 uses stored checkpoint tau directly)
+uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
+  policy="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt" \
+  eval.num_eval=50 output.dir=eval_cascading
+
+# Arm 5: Every-step replanning ablation (same checkpoint)
+uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
+  policy="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt" \
+  eval.num_eval=50 nadi_plan.every_step_replan=true output.dir=eval_everystep
+
+# Inference-time threshold slider sweep (r != 1.0 requires explicit eval_calibration_dataset)
+for R in 0.8 1.25; do
+  uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
+    policy="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt" \
+    eval.num_eval=50 nadi_plan.threshold_multiplier=$R \
+    nadi_plan.eval_calibration_dataset="$HJEPA_HOME/pusht_expert_val.h5" \
+    output.dir="eval_r${R}"
+done
+```
+
+### Sharded 2-GPU Evaluation (Kaggle `T4 x2` / Multi-GPU)
+Pass `hydra.output_subdir=null hydra.run.dir=.` so concurrent shards never race on Hydra's log directory:
+```bash
+OUT_DIR="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/eval_sharded"
+CUDA_VISIBLE_DEVICES=0 uv run python eval.py --config-name pusht_nadijepa_l2 hydra.output_subdir=null hydra.run.dir=. \
+  policy="$CKPT" eval.num_eval=50 +eval.num_shards=2 +eval.shard_idx=0 output.dir="$OUT_DIR" &
+CUDA_VISIBLE_DEVICES=1 uv run python eval.py --config-name pusht_nadijepa_l2 hydra.output_subdir=null hydra.run.dir=. \
+  policy="$CKPT" eval.num_eval=50 +eval.num_shards=2 +eval.shard_idx=1 output.dir="$OUT_DIR" &
+wait
+CUDA_VISIBLE_DEVICES=0 uv run python eval.py --config-name pusht_nadijepa_l2 hydra.output_subdir=null hydra.run.dir=. \
+  policy="$CKPT" eval.num_eval=50 output.dir="$OUT_DIR"
+```
+
+### Compute Telemetry (`planning_compute.json`)
+Logs `level`, `horizon`, `num_samples`, `n_iters`, `wall_clock`, `wall_clock_per_env`, `hit_max_iters`, `predictor_calls`, `estimated_tflops`, and `highest_replan_level`.
+
+---
+
+## 6. Offline 3-in-1 Latent X-Ray + GD Landscape Audit (`scripts/probe_latents.py`)
+
+```bash
+uv run python scripts/probe_latents.py \
+  --ckpt "$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt" \
+  --h5 "$HJEPA_HOME/pusht_expert_val.h5" \
+  --device auto --max-episodes 40 \
+  --planning-compute "$OUT_DIR/planning_compute.json" \
+  --out "$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/probe_xray.json"
+```
+
+*(Per-arm notebooks automatically run this in a dedicated cell and save `probe_xray_{eval_tag}n{num_eval}.json`, plus fast 16-episode Tier A + 2-task Tier B reports under `session_diagnostics/` on paused sessions.)*
+
+### `probe_xray.json` Schema
+1. **`ridge_probes`:** Episode-disjoint closed-form `RidgeCV` (`R²`, `NMSE`, `macro_nmse`, optimal `alpha`) on `pre_proj` and `post_proj` features for Push-T (`agent_xy`, `block_xy`, `block_ori`, `agent_vel`, `state`) and FourRoom (`xy`, `distractor0_xy`, `min_distractor_dist`, `state`).
+2. **`open_loop_rollout`:** Level-1 rollout `mse` / `nmse` for `h = 1..20` plus `mean_nmse` (including `2 -> 1` AdaLN conditioning when enabled).
+3. **`goal_monotonicity`:** Per-level Pearson $r$ and Spearman $\rho$ across $\Delta t \in \{5, 15, 30, 50, 75\}$ raw steps.
+4. **`gd_landscape_audit`:** `cost_gt_mean`, `gd_final_mean`, `init_grad_norm_mean`, `gt_planned_cosine_mean` (`SDPBackend.MATH`), `hit_max_iters_fraction`, and `total_tflops`.
+5. **`nadijepa_boundaries`:** Boundary rate $F_\ell$, calibrated threshold $\tau_\ell$, chunk duration $\Delta t_k^{(\ell)}$ histogram, Push-T `contact_alignment`, and FourRoom `distractor_teleport_immunity`.

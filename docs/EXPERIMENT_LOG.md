@@ -2,7 +2,7 @@
 
 > **Ordering:** Strictly **reverse-chronological (latest at the top)**. Every architectural decision, implementation milestone, bug, fix, forensic audit, and empirical result is recorded here so any future session can resume with full context.
 >
-> **Companion docs:** See [RESULTS.md](RESULTS.md) for full benchmark/X-Ray/per-seed tables, [AUDIT_AND_FIXES.md](AUDIT_AND_FIXES.md) for deep technical root-cause analyses of every code/training/planner bug, [EVAL_AND_PROBING.md](EVAL_AND_PROBING.md) for probing/eval schemas, and [KAGGLE_AND_RUNTIMES.md](KAGGLE_AND_RUNTIMES.md) for Colab/Kaggle execution playbooks.
+> **Companion docs:** See [RESULTS.md](RESULTS.md) for full benchmark/X-Ray/per-seed tables, [AUDIT_AND_FIXES.md](AUDIT_AND_FIXES.md) for deep technical root-cause analyses, [TRAINING_AND_EVAL.md](TRAINING_AND_EVAL.md) for training/eval/probing guides, and [KAGGLE_AND_RUNTIMES.md](KAGGLE_AND_RUNTIMES.md) for Colab/Kaggle/SLURM execution playbooks.
 
 ---
 
