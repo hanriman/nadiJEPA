@@ -11,6 +11,7 @@ NadiJEPA extends [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) by re
 | Document | Purpose |
 | :--- | :--- |
 | **[EXPERIMENT_LOG.md](EXPERIMENT_LOG.md)** | **Start here to resume research:** reverse-chronological log (latest at top) of all implementations, decisions, bugs, fixes, forensic checkpoint audits, empirical results scoreboard, and immediate open fixes before the next training run. |
+| **[RESULTS.md](RESULTS.md)** | Dedicated living benchmark tables across Push-T and FourRoom Distractors (paper references, reproduced official baselines, NadiJEPA arms, per-seed breakdowns, Latent X-Ray probes, AdaLN ablations, and hardware speed benchmarks). |
 | **[ARCHITECTURE.md](ARCHITECTURE.md)** | Grounded codebase module map, two-pass recursive U-Net dataflow, dual-backend Mamba-2 state-dict parity, stop-gradient / DDP contracts, and event-space planner design. |
 | **[TRAINING_AND_ABLATIONS.md](TRAINING_AND_ABLATIONS.md)** | `uv` installation, Hydra training configs, CLI commands for all unconfounded ablation arms (1a, 1b, 2–6, including uncalibrated fixed-$\tau$), stage-specific LR schedules, `16-mixed` AMP / RoPE notes, and phased Kaggle-to-A100 validation roadmap. |
 | **[KAGGLE_AND_RUNTIMES.md](KAGGLE_AND_RUNTIMES.md)** | Multi-runtime playbook for **Kaggle `T4 x2` (FourRoom Distractors)**, **Google Colab `L4`/`A100` (Push-T / `pusht5k`)**, and **Linux/SLURM** clusters (adaptive precision, ViT grad checkpointing, NCCL guards, pipe-safe polling). |
