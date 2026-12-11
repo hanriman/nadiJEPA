@@ -18,9 +18,9 @@
 | `12` | **Arm 1a: Official Flat LeWM (L=1)** | Official pretrained ckpt (FP32) | 42–44 | — | *TBD* | *TBD* | *TBD* | N/A | *TBD* |
 | `03` | **Arm 1b: VarClip Control (L=2)** | Fixed `s=2` + varclip + RoPE | 42–44 | — | *TBD* | *TBD* | *TBD* | — | *TBD* |
 | `01` | **Arm 6: NadiJEPA (L=2) — v1 *(pre-fix)*** | `T1=32, s=5`, 9 ep *(router sat. bug)* | **42** | 27,864 | **`10.0`** (5/50) | `84.40` | `605.3` *(L1: 14.0, L2: 591.3)* | `89.6%` (806/900) | `216.1m` (`L4`) |
-| `01` | **Arm 6: NadiJEPA (L=2) — v2 *(post-fix)*** | Non-sat. `p_ratio` + `T1=16` + `L2=100` | 42–44 | — | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| `02` | **Arm 5: Every-Step Replan (L=2)** | Eval-only on `01` v2 ckpt | 42–44 | 0 | *TBD* | *TBD* | *TBD* | `100%` | *TBD* |
-| `05` | **Arm 6: NadiJEPA (L=3) — v2** | 3-level recursive DC | 42–44 | — | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| `01` | **Arm 6: NadiJEPA (L=2) — v3 *(ready)*** | `LayerNorm` + angular `MomentumSurprise` + `min_dt=2` + 4-DOF pooler | 42–44 | — | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| `02` | **Arm 5: Every-Step Replan (L=2)** | Eval-only on `01` v3 ckpt | 42–44 | 0 | *TBD* | *TBD* | *TBD* | `100%` | *TBD* |
+| `05` | **Arm 6: NadiJEPA (L=3) — v3** | 3-level recursive DC | 42–44 | — | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | `06` | **Arm 1b: VarClip Control (L=3)** | Fixed `s2=s3=2` + varclip + RoPE | 42–44 | — | *TBD* | *TBD* | *TBD* | — | *TBD* |
 
 ### 1.1 Push-T Per-Seed Breakdown (`outputs/pusht/`)
@@ -89,11 +89,26 @@
 | `eval/04` | **Arm 1a: Official H-JEPA (L=2)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
 | `eval/07` | **Arm 1a: Official H-JEPA (L=3)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
 | `eval/12` | **Arm 1a: Official Flat LeWM (L=1)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | N/A | — |
-| `03` | **Arm 1b: VarClip Control (L=2)** | Pending (post-fix, Kaggle `T4 x2`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
-| `01` | **Arm 6: NadiJEPA (L=2) — v2** | Pending (post-fix, Kaggle `T4 x2`) | 42–44 | *TBD* | *TBD* | *TBD* | *TBD* |
-| `eval/02` | **Arm 5: Every-Step Replan (L=2)** | Eval-only on `01` v2 ckpt | 42–44 | *TBD* | *TBD* | *TBD* | — |
-| `06` | **Arm 1b: VarClip Control (L=3)** | Pending (post-fix) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
-| `05` | **Arm 6: NadiJEPA (L=3) — v2** | Pending (post-fix) | 42–44 | *TBD* | *TBD* | *TBD* | *TBD* |
+| `03` | **Arm 1b: VarClip Control (L=2)** | Pending (v3 `LayerNorm`, Kaggle `T4 x2`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
+| `01` | **Arm 6: NadiJEPA (L=2) — v2 *(FourRoom-Mini 250k)*** | `T1=16, s=2`, 7 ep (`6,503` steps, `CosineRouter` + `BN`) | **42** | **`24.0`** (12/50) | `399.5` *(L1: 45.6, L2: 354.0; `98.1%` L2 wake)* | `0.588 / 1.63` *(`80.1% dt=1`, `tau=0.25`)* | `0.601 vs 0.586` *(immune)* |
+| `01` | **Arm 6: NadiJEPA (L=2) — v3 *(ready)*** | `LayerNorm` + angular `MomentumSurprise` + `min_dt=2` + 4-DOF pooler + `sched_slack=1` | 42–44 | *TBD* | *TBD* | *TBD* | *TBD* |
+| `eval/02` | **Arm 5: Every-Step Replan (L=2)** | Eval-only on `01` v3 ckpt | 42–44 | *TBD* | *TBD* | *TBD* | — |
+| `06` | **Arm 1b: VarClip Control (L=3)** | Pending (v3 `LayerNorm`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
+| `05` | **Arm 6: NadiJEPA (L=3) — v3** | Pending (v3) | 42–44 | *TBD* | *TBD* | *TBD* | *TBD* |
+
+### 4.1 FourRoom-Mini v2 Latent X-Ray (`fourroommini_6_nadijepa_l2`, Seed 42, 40 Val Ep)
+- **State Probing & Abstraction:** `L1 pre_proj xy R² = 0.942`, `L1 post_proj xy R² = 0.917`, `L2 post_proj xy R² = 0.844`; selective distractor filtering drops `distractor0_xy R²` from `0.683` (`L1 pre`) → `0.096` (`L1 post`) → `-1.006` (`L2 post`).
+- **Rollout & Monotonicity:** `open_loop_nmse = 0.130` (`h=1..20`), `goal_monotonicity` Spearman $\rho = 0.928$ (L1) / `0.922` (L2), `gd_landscape_audit`: `gd_final = 0.045 < cost_gt = 0.076`, `cos = 0.597`.
+- **Root-Cause Failure Signals:** `80.1%` (`1,483 / 1,852`) of L2 chunks had `dt = 1` alongside `21` stall chunks (`dt = 10..40`); `BatchNorm1d` eval drift caused `val_p1 = 732 → 903 → 0.021` (Ep 1–7) and `20.6×` val SIGReg mismatch; `sched_fired` woke L2 on `98.1%` of ticks (`steps_to_success = 187.7`).
+
+### 4.2 Zero-GPU Real-FourRoom v3 Verification (`swm/FourRoomDistractors-v0`, State-MLP Backbone, 8 Cross-Room Tasks, `H_2=10`)
+
+| Model (`embed_dim=64`, 350 steps, `50/50 expert+explore`) | Cross-Room Success | Mean Final Dist | L2 Calls / Ep (`Wakeup %`) | Wall Time (CPU) | Router / Motion X-Ray |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Fixed-Stride H-JEPA (`stride=2`)** | `0.0%` (0/8) | `95.7 px` | `32.0` (`88.9%`) | `1080.2 s` | Fixed `F=0.50, dt=2.0` |
+| **NadiJEPA v3 (`MomentumSurprise` + 4-DOF Pooler)** | **`50.0%` (4/8)** | **`28.2 px`** | **`15.4` (`43.9%`)** | **`768.2 s`** | **`[OK]`** `F=0.173`, `mov_dt=3.40`, `dt1=0%`, `sel=2.27×`, `tau=0.092`, `dur R²=+0.731` |
+
+*(Wakeup breakdown for NadiJEPA v3: `router = 75 (55%)`, `sched = 32 (24%)`, `surprise = 29 (21%)`. At matched `H_2 = 10`, NadiJEPA's `mean_dt = 3.40` reaches `170` raw steps vs. Fixed-Stride's `100` raw steps at less than half the L2 replanning calls.)*
 
 ---
 

@@ -6,27 +6,27 @@
 
 ---
 
-## Current Status & Immediate Handoff (As of 2026-12-10)
+## Current Status & Immediate Handoff (As of 2026-12-11)
 
-- **Test & Notebook Status:** `96` automated pytest tests (`95` CPU/T4 passing + `1` Ampere CUDA parity test; `32` generated notebooks verified in sync via `--check`).
-- **Completed Empirical Runs (Saved Locally under `outputs/pusht/`):**
-  1. **Official H-JEPA L=2 Baseline (`pusht_hjepa_l2`, seeds `42, 43, 44`, Colab `T4`, locked `uv.lock`):** **`34.7 ± 2.7%`** (`32.0%, 32.0%, 40.0%`), `39.0 TFLOPs/ep`, `~37 min` per 50-task eval.
-  2. **NadiJEPA L=2 v1 (`pushtfull_6_nadijepa_l2`, seed `42`, 9 full epochs, `T1=32, clip_start_stride=5`, Colab `L4`):** **`10.0%` (5/50)**, `605.3 TFLOPs/ep`, `216.1 min` eval (`~24.1h` total training across 3 L4 sessions).
-- **What Is Confirmed Working:**
-  - Top-down AdaLN (`c_topdown`) cuts Level-1 prediction MSE in half on the trained Epoch-9 checkpoint (`0.0128` with both `a1 + c_td` vs. `0.0265` with `a1` only vs. `0.1668` with `c_td` only).
-  - SIGReg & Effective Rank are completely healthy (`erank_level1 = 41.3`, `erank_level2 = 36.2`, `dim_std = 0.985`), `open_loop_nmse = 0.774` beats official H-JEPA `seed42` (`0.783`), and GD landscape is smoother (`gd_final / cost_gt = 1.34×` vs. `1.78×`).
-  - Push-T simulator & renderer (`pymunk 7.4.0`, `pygame 2.6.1`, `opencv-python-headless 5.1.0`) replay `20/20` (`100%`) ground-truth expert trajectories (`0.12 px` / `0.0014 rad` error) and match saved frames at `cos = 0.9980` (L1) / `0.9983` (L2).
-- **IMPLEMENTED IN v2 — 3 Verified Forensic Fixes Ready for FourRoom & Push-T v2 Runs:**
-  1. **Router Saturation Collapse (`CosineRouter` + `compression_ratio_loss` — FIXED):** Sharp `T_ratio = 0.10 < T_smooth = 0.25` + Step-300 `tau = 0.150` floor lock + `dechunk_weight = 1.0` vs. `ratio_weight = 0.02` caused `p_ratio` to saturate (`sigmoid'(+8.4) = 0.0002`, killing ratio-loss gradient) while `dechunk_loss` drove `75%+` of frames to `s_cos ≈ 0.99` (`F = 0.835`, `83%` `dt = 1` chunks, `L2 goal_mono = 0.439 < L1 = 0.505`).
-     - **v2 Fix:** Replaced saturating `p_ratio` sigmoid with non-saturating `piecewise_linear` ramp anchored at `tau` (`p_ratio(tau) = 0.5`, derivative $\ge 0.5$ everywhere on `(0, 1)`, with legacy `"sigmoid"` fallback for v1 checkpoints), rebalanced weights (`ratio_weight: 0.15`, `dechunk_weight: 0.5`), raised `threshold_clamp: [0.25, 0.75]`, and moved recalibration to `recalibrate_epoch: 1` (end of Epoch 1).
-  2. **Optimizer Step Starvation (`27,864` vs. Official H-JEPA's `119,628` steps — FIXED):** Verified directly via `BatchNorm1d.num_batches_tracked`. With `T1 = 32, stride = 5` and `lr = 5e-5`, ViT had `4.3×` fewer weight updates (`L1 pre_proj block_ori = -1.244`, `L1 post_proj block_xy = -0.547`).
-     - **v2 Fix (Option A across both Arm 6 & Arm 1b):** `max_level1_frames: 16`, `clip_start_stride: 3`, `level1.lr: 8e-5` (`~46.4k` Push-T steps / `~18.2k` FourRoom steps = `1.67×` more updates, **`~20–21h` on Colab L4** / **`~6.5–7.5h` single commit on Kaggle FourRoom**).
-  3. **Planner Horizon Truncation & Level-2 Compute Blowup (`605.3 TFLOPs/ep` — FIXED):** `h_dyn = min(lvl_cfg.horizon=8, ...)` truncated L2 reach to `51.6` steps (`< 75`-step goal) when `mean_dt = 1.29`, and `level2.num_samples = 400` (inherited from memoryless `HS = 1` H-JEPA) burned `591.3 TFLOPs/ep` under full-context RoPE (`HS = 1..8`) + `receding_horizon = 1`.
-     - **v2 Fix:** `h_dyn` now scales up to `max(int(lvl_cfg.horizon), self.h_cap)` (`12`) in `h_jepa/nadi_solver.py`, and upper-level `num_samples` is set to `100` across NadiJEPA & VarClip eval configs (`< 100 TFLOPs/ep` paper budget, `~25–45 min` / 50 tasks).
-- **Next Execution Order (Ready Now):**
-  1. *(Done)* Implemented all 3 fixes + updated unit tests (`95 passed, 1 skipped`) + regenerated all 32 notebooks.
-  2. Validate first on **free Kaggle `T4 x2` FourRoom** (`train/01_nadijepa_l2.ipynb` + `train/03_varclip_l2.ipynb`, `~7.5h` per run under Option A, pure-NumPy renderer immune to physics/render drift) + `eval/04_baseline_l2.ipynb`.
-  3. Once FourRoom confirms healthy `F ∈ [0.45, 0.55]`, `L2 goal_mono > L1`, and strong planning success vs. Arm 1b/1a, re-run Push-T `01_nadijepa_l2` and `03_varclip_l2` on Colab `L4`.
+- **Test & Notebook Status:** `100` automated pytest tests (`99` CPU/T4 passing + `1` Ampere CUDA parity test; `32` generated notebooks verified in sync via `--check`).
+- **Completed Empirical Runs:**
+  1. **Official H-JEPA L=2 Baseline on Push-T (`pusht_hjepa_l2`, seeds `42, 43, 44`, Colab `T4`):** **`34.7 ± 2.7%`** (`32.0%, 32.0%, 40.0%`), `39.0 TFLOPs/ep`, `~36.1 min` per 50-task eval.
+  2. **NadiJEPA L=2 v1 on Push-T (`pushtfull_6_nadijepa_l2`, seed `42`, 9 ep, Colab `L4`):** **`10.0%` (5/50)**, `605.3 TFLOPs/ep`, `216.1 min` eval (`~24.1h` training).
+  3. **NadiJEPA L=2 v2 on FourRoom-Mini (`fourroommini_6_nadijepa_l2`, seed `42`, `250k` transitions, 7 ep, `stride=2`, Kaggle `T4 x2`):** **`24.0%` (12/50)**, `399.5 TFLOPs/ep`, `218.6 min` eval (`5.4h` training, flat `5.4 GiB` VRAM). World model was strong (`L1 xy R² = 0.942`, `L2 xy R² = 0.844`, `open_loop_nmse = 0.130`, `distractor0_xy R² = -1.006`), **but forensic audit uncovered 4 remaining root causes**:
+     - `CosineRouter` (`cos(q_t, k_{t-1})`) fires on 1st-order motion (`80.1% dt=1`) and merges on pauses (`dt=10..40`).
+     - `BatchNorm1d(2048)` projector exploded in `eval()` during Ep 1–6 (`val_p1 = 732.6 → 903.6 → 0.021`, `d_std = 31.8`, `val_erank = 1.3`, `20.6×` val SIGReg mismatch), slamming `[recal_epoch1]` to `tau = 0.25`.
+     - `CausalSegmentActionPooler`'s `LayerNorm(4)` collapsed 4D macro-actions onto a 2-DOF sphere $S^2$, bottlenecking variable-`dt` `P^(2)` prediction (`+38%` NMSE) and `ScalarDurationHead` (`R² = 0.527` vs `0.975` without `final_ln`).
+     - `sched_fired` (`elapsed >= max(1, tau_plan)`) hijacked L2 on `98.1%` (`2,061/2,100`) of planning ticks.
+- **IMPLEMENTED & CPU-VERIFIED IN v3 (`ca1d99a`, `d853e59`, `d4befb2`) — Ready for FourRoom-Mini v3 GPU Run:**
+  1. **`LayerNorm(2048)` Projector (`h_jepa/models/module.py`):** Enabled (`norm: layernorm`) on all 8 variable-clip train configs (Arm 1b & Arm 6 aligned; official Arm 1a untouched). Zero train/eval drift.
+  2. **Angular `MomentumSurpriseRouter` + Causal `min_chunk_dt=2` Debounce (`h_jepa/models/dynamic_chunking.py`):** Predicts `y_hat_t = pred(h_{t-1})` without peeking at `a_{t-1}`, routes on linear angular surprise $\sin(\theta/2) = \sqrt{0.5(1 - \cos)} \in [0, 1]$, enforces causal `min_chunk_dt=2` (`dt=1 = 0%`), and tracks `tau` via DDP-synced EMA quantiles (`target_ratio: 3.0`, `threshold_clamp: [0.01, 0.90]`).
+  3. **4-DOF `CausalSegmentActionPooler` (`final_ln: false` + `pre_out_ln`):** Normalizes the `128`-d hidden state before `out_proj` so the 4D macro-action keeps all 4 DOF (direction + duration/norm) while staying $O(1)$-bounded.
+  4. **Planner `sched_fired` Floor/Slack + Wakeup Telemetry (`h_jepa/nadi_solver.py`):** `min_sched_steps: 2`, `sched_slack: 1`, and per-solve `wake_reason` (`router` / `sched` / `surprise`) logged in `planning_compute.json`.
+  5. **X-Ray Motion/Turn/Pause Alignment (`scripts/probe_latents.py`, `scripts/notebook_runner.py`):** Every X-Ray now reports `dt1_fraction`, `motion_alignment` (`F(move/pause/turn/straight)`, `turn_over_straight_ratio`, `moving_chunks`, `speed_score_spearman`), and automatic `router_motion_l2` health flags.
+  6. **Zero-GPU Real-FourRoom Verification:** On real `swm/FourRoomDistractors-v0` (50/50 noisy `expert` + `explore`), jointly trained NadiJEPA v3 achieved `[OK]` X-Ray (`F=0.173`, `mov_dt=3.40`, `dt1=0%`, `TURN/STRAIGHT = 2.27×`, `tau=0.092`, `dur R² = +0.731`) and solved `50.0%` (4/8, mean dist `28.2px`, `43.9%` L2 wakeups driven `55%` by `router`, `-52%` L2 calls, `-29%` wall time) vs. Fixed-Stride `stride=2` `0.0%` (`95.7px`, `88.9%` L2 wakeups) at matched `H_2=10`.
+- **Next Execution Order:**
+  1. Push v3 (`ca1d99a`, `d853e59`, `d4befb2`) and run a fast `fourroom_mini` v3 validation (`train/01_nadijepa_l2.ipynb` + `train/03_varclip_l2.ipynb` + `eval/04_baseline_l2.ipynb`) on Kaggle `T4 x2`.
+  2. Once FourRoom-Mini confirms `[OK]` `router_motion_l2`, healthy val curves from Epoch 1, `< 100 TFLOPs/ep`, and strong closed-loop success vs. Arm 1b/1a, scale to full FourRoom (`1M`) and Push-T on Colab `L4`.
 
 ---
 
@@ -55,6 +55,29 @@
 ---
 
 ## Reverse-Chronological Log (Latest at Top)
+
+### 2026-12-11 — NadiJEPA v3 Fixes & Zero-GPU Real-FourRoom Verification (`ca1d99a`, `d853e59`, `d4befb2`)
+- **Motivation:** Before spending more GPU hours after the FourRoom-Mini v2 forensic audit, we proved on CPU that `CosineRouter` (`cos(q_t, k_{t-1})`) is structurally biased against continuous-control merging (`F(STRAIGHT)=0.69`, `F(PAUSE)=0.06`, `TURN/STRAIGHT=0.80×`, `COLLIDE/STRAIGHT=0.51×`) and that adding an anti-burst penalty only turns it into a blind fixed-period metronome (`TURN/STRAIGHT=0.50–0.75×`).
+- **Diagnostic Upgrade (`ca1d99a`):** Added scale-invariant `motion_alignment` (`F(moving/pause/straight/turn/stop_start)`, `turn_over_straight_ratio`, `moving_chunks`, `speed_score_spearman`) and `dt1_fraction` / `dt_2_to_5_fraction` / `dt_ge_10_fraction` to `scripts/probe_latents.py`, plus `router_motion_l2` automatic health flags (`WARNING` on `dt1 > 65%` or anti-aligned `sel < 1.0×`) in `scripts/notebook_runner.py`.
+- **v3 Core Fixes (`d853e59`, `d4befb2`):**
+  1. **`LayerNorm(2048)` MLP projector** (`h_jepa/models/module.py` + all 8 VarClip & NadiJEPA train configs): eliminates `BatchNorm1d` train/eval running-stats explosion while keeping the final linear output unconstrained for `SIGReg`.
+  2. **Angular `MomentumSurpriseRouter` + causal `min_chunk_dt=2`** (`h_jepa/models/dynamic_chunking.py`, `hjepa.py`, `hjepa_utils.py`): predicts `y_hat_t = pred(h_{t-1})` without `a_{t-1}` (supervised by `surp_loss_level{l}`, `surprise_weight: 0.5`), routes on linear angular distance $\sin(\theta/2) = \sqrt{0.5(1-\cos)} \in [0,1]$ (preventing quadratic `0.005` floor collapse), enforces causal `min_chunk_dt=2` (`dt=1 = 0%`), and updates `tau` via DDP-synced EMA quantiles (`target_ratio: 3.0`, `threshold_clamp: [0.01, 0.90]`). Bit-for-bit parallel vs. online `step()` parity verified.
+  3. **4-DOF `CausalSegmentActionPooler` (`final_ln: false` + `pre_out_ln`):** Real-FourRoom stress testing revealed `LayerNorm(4)` projected 4D macro-actions onto a 2-DOF sphere $S^2$, crippling `ScalarDurationHead` (`R² = +0.527 → +0.975`, MAE `0.63 → 0.16`) and `P^(2)` NMSE (`0.1203 → 0.0874`). Replacing post-output `LayerNorm(4)` with pre-output `LayerNorm(d_model)` restores all 4 DOF while staying $O(1)$-bounded for GD planning.
+  4. **Planner `sched_fired` floor/slack & wakeup telemetry (`h_jepa/nadi_solver.py`):** Respects `max(min_sched_steps, router.min_chunk_dt, tau_plan + sched_slack)` (`min_sched_steps: 2`, `sched_slack: 1` in all 4 NadiJEPA eval configs) and logs `wake_reason` (`router` / `sched` / `surprise` / `init` / `every_step` / `horizon_decay`) in `planning_compute.json`.
+- **Zero-GPU Real-FourRoom Verification:**
+  - Jointly trained state-MLP `HJEPA` L=2 (`embed_dim=64`, 350 steps) on `180` real `swm/FourRoomDistractors-v0` trajectories (`50% expert action_noise=1.0 + 50% explore`, `frameskip=5`): NadiJEPA v3 converged cleanly (`tau=0.0920`, `F=0.173`, `mov_dt=3.40`, `dt1=0%`, `TURN/STRAIGHT=2.27×`, `dur R²=+0.731`).
+  - Real 8-task closed-loop cross-room showdown (`eval_budget=180`, `H_2=10`, `num_samples=24`, `AdamW(lr=0.1)`): **NadiJEPA v3 solved `50.0%` (4/8, mean dist `28.2px`, `L2=15.4` calls/ep = `43.9%` wakeups, `router:75 / sched:32 / surprise:29`, `768s`)** vs. **Fixed-Stride `stride=2` `0.0%` (0/8, mean dist `95.7px`, `L2=32.0` calls/ep = `88.9%` wakeups, `1080s`)**.
+  - Full test suite: **`99 passed, 1 skipped`**, `generate_notebooks.py --check` passed.
+
+### 2026-12-11 — FourRoom-Mini Support, Live CSV Polling Fix & FourRoom-Mini v2 Forensic Audit (`e8c756c`, `70272ef`, `1db2940`)
+- **Infra (`e8c756c`, `70272ef`, `1db2940`):** Added `DATASET_MODE = "fourroom_mini"` (`250k` transitions, isolated `fourroommini_*` checkpoints) across `download_dataset.py`, `notebook_runner.py`, and all 20 Kaggle notebooks; fixed `parse_training_metrics_csv()` to read `spt/runs/**/metrics.csv` and `_step`/`_epoch` suffixes from `spt.Manager`'s `RegistryLogger`.
+- **Completed Empirical Run (`fourroommini_6_nadijepa_l2`, Seed 42, 7 ep = `6,503` steps, `stride=2`, `5.4h` Kaggle `T4 x2`):**
+  - **Planning Eval (`50` tasks, `218.6 min` on 2× T4):** **`24.0%` (12/50)**, `steps_to_success = 187.7`, **`399.50 TFLOPs/ep`** (`L1: 45.55`, `L2: 353.95`, `L2` woke up on **`98.1%`** = `2,061/2,100` ticks).
+  - **Latent X-Ray (40 val ep):** Strong world model (`L1 pre/post xy R² = 0.942 / 0.917`, `L2 post xy R² = 0.844`, `distractor0_xy R² = 0.683 → 0.096 → -1.006`, `open_loop_nmse = 0.130`, `goal_mono = 0.928 / 0.922`, `distractor_teleport_immunity = 0.601 vs 0.586`).
+  - **Forensic Root Causes Uncovered:**
+    1. `dt_histogram` (`1,852` chunks) was severely bimodal despite `F = 0.523 / 0.588`: **`80.1%` (`1,483`) had `dt = 1`** alongside `21` stall chunks (`dt = 10..40`, `35×` more than i.i.d. random) — proving `CosineRouter` fires on motion and merges on standstills.
+    2. `metrics.csv` exposed live **`BatchNorm1d(2048)` eval-mode explosion** across Epochs 1–6 (`val_p1 = 732.6 → 903.6 → 327.0 → 285.9 → 15.3 → 9.75 → 0.0206`, `d_std = 28.3 → 31.8 → 1.00`, `val_erank = 1.3 → 13.2`, and `20.6×` train/val `SIGReg` mismatch even at Ep 7), which caused `[recal_epoch1]` to slam `tau` onto the `0.25` floor.
+    3. `sched_fired` (`elapsed >= max(1, tau_plan)`) with `tau_plan = 1` overrode the router on `98.1%` of ticks.
 
 ### 2026-12-10 — Forensic Audit of Completed NadiJEPA L=2 v1 Push-T Run (`pushtfull_6_nadijepa_l2`, Seed 42)
 - **Result:** Finished all 9 epochs (`27,864` steps, `~24.1h` across 3 Colab L4 sessions) + 50-task eval (`216.1 min`) + 40-ep Latent X-Ray. Scored **`10.0%` (5/50)** at **`605.3 TFLOPs/ep`** (vs. official H-JEPA `seed42` `32.0%` at `38.7 TFLOPs/ep`; solved tasks `[13, 24, 37, 41, 48]`, overlap = 3 with H-JEPA).
