@@ -849,6 +849,25 @@ def test_live_csv_parsing_health_flags_and_session_diagnostics_routing(tmp_path:
     table = format_epoch_summary_table(ep_rows)
     assert "Training Epoch Diagnostics" in table and "F_l2" in table and "0.2400" in table
 
+    # 1b) spt RegistryLogger writes metrics.csv under spt/runs/<run_id>/metrics.csv with _step/_epoch suffixes
+    spt_run = tmp_path / "spt_run"
+    spt_csv = spt_run / "spt" / "runs" / "abc123" / "metrics.csv"
+    spt_csv.parent.mkdir(parents=True, exist_ok=True)
+    spt_csv.write_text(
+        "epoch,step,fit/loss_step,fit/pred_loss_level1_step,fit/dechunk_loss_level2_step,fit/ratio_loss_level2_step,"
+        "fit/boundary_rate_level2_step,fit/router_tau_level2_step,validate/loss_epoch,validate/boundary_rate_level2_epoch\n"
+        "0,99,0.52,0.18,0.09,0.04,0.48,0.41,,\n"
+        "0,99,,,,,,,0.39,0.51\n",
+        encoding="utf-8",
+    )
+    spt_latest, spt_rows = parse_training_metrics_csv(spt_run)
+    assert len(spt_rows) == 1
+    spt_snip = format_live_metrics_snippet(spt_latest)
+    for tok in ("loss=0.520", "pred1=0.180", "dec2=0.090", "rat2=0.040", "F2=0.48", "tau2=0.41"):
+        assert tok in spt_snip
+    spt_table = format_epoch_summary_table(spt_rows)
+    assert "dec2" in spt_table and "rat2" in spt_table and "0.510" in spt_table
+
     # 2) Health flag evaluation (healthy vs collapsed/red-flag)
     healthy_xray = {
         "ridge_probes": {"level1": {"post_proj": {"agent_xy": {"r2": 0.82}, "block_xy": {"r2": 0.74}}}},

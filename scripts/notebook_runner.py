@@ -414,11 +414,15 @@ def parse_training_metrics_csv(
     *,
     since_ts: float | None = None,
 ) -> tuple[dict[str, float], list[dict[str, float]]]:
-    """Read newest Lightning CSVLogger `metrics.csv` into `(latest_scalars, per_epoch_rows)`."""
-    csv_files = sorted(
-        (Path(p) for p in glob.glob(str(Path(run_dir) / "lightning_logs" / "version_*" / "metrics.csv"))),
-        key=lambda p: p.stat().st_mtime,
+    """Read newest spt `RegistryLogger` or Lightning `CSVLogger` `metrics.csv` into `(latest_scalars, per_epoch_rows)`."""
+    patterns = (
+        str(Path(run_dir) / "spt" / "runs" / "**" / "metrics.csv"),
+        str(Path(run_dir) / "lightning_logs" / "version_*" / "metrics.csv"),
     )
+    found: list[Path] = []
+    for pat in patterns:
+        found.extend(Path(p) for p in glob.glob(pat, recursive=True))
+    csv_files = sorted(found, key=lambda p: p.stat().st_mtime)
     if since_ts is not None:
         fresh = [p for p in csv_files if p.stat().st_mtime >= since_ts - 1.0]
         if fresh:
@@ -452,8 +456,9 @@ def parse_training_metrics_csv(
 
 def _pick_metric(d: dict[str, float], *keys: str) -> float | None:
     for k in keys:
-        if k in d and math.isfinite(d[k]):
-            return d[k]
+        for cand in (k, f"{k}_epoch", f"{k}_step"):
+            if cand in d and math.isfinite(d[cand]):
+                return d[cand]
     return None
 
 
@@ -463,13 +468,15 @@ def format_live_metrics_snippet(latest: dict[str, float]) -> str:
         return ""
     parts: list[str] = []
     specs = (
-        ("loss", ("fit/loss", "fit/loss_step", "fit/loss_epoch"), ".3f"),
+        ("loss", ("fit/loss",), ".3f"),
         ("pred1", ("fit/pred_loss_level1", "fit/teacher_forcing_loss_level1"), ".3f"),
         ("pred2", ("fit/pred_loss_level2", "fit/teacher_forcing_loss_level2"), ".3f"),
+        ("dec2", ("fit/dechunk_loss_level2",), ".3f"),
+        ("rat2", ("fit/ratio_loss_level2",), ".3f"),
         ("erank", ("fit/erank_min", "validate/erank_min", "fit/erank_level1"), ".1f"),
         ("F2", ("fit/boundary_rate_level2", "validate/boundary_rate_level2"), ".2f"),
         ("clen", ("fit/mean_chunk_len_level2", "validate/mean_chunk_len_level2"), ".1f"),
-        ("tau2", ("fit/router_tau_level2",), ".2f"),
+        ("tau2", ("fit/router_tau_level2", "validate/router_tau_level2"), ".2f"),
     )
     for label, keys, fmt in specs:
         val = _pick_metric(latest, *keys)
@@ -488,8 +495,8 @@ def format_epoch_summary_table(epoch_rows: list[dict[str, float]]) -> str:
     )
     cols = [
         ("ep", 4, lambda r: f"{int(r['epoch']) + 1}"),
-        ("tr_loss", 8, lambda r: _fmt_opt(_pick_metric(r, "fit/loss", "fit/loss_epoch", "fit/loss_step"), ".4f")),
-        ("val_loss", 8, lambda r: _fmt_opt(_pick_metric(r, "validate/loss", "validate/loss_epoch"), ".4f")),
+        ("tr_loss", 8, lambda r: _fmt_opt(_pick_metric(r, "fit/loss"), ".4f")),
+        ("val_loss", 8, lambda r: _fmt_opt(_pick_metric(r, "validate/loss"), ".4f")),
         ("val_p1", 8, lambda r: _fmt_opt(_pick_metric(r, "validate/teacher_forcing_loss_level1", "validate/pred_loss_level1"), ".4f")),
         ("val_p2", 8, lambda r: _fmt_opt(_pick_metric(r, "validate/teacher_forcing_loss_level2", "validate/pred_loss_level2"), ".4f")),
         ("erank", 7, lambda r: _fmt_opt(_pick_metric(r, "validate/erank_min", "fit/erank_min", "validate/erank_level1"), ".1f")),
@@ -498,6 +505,8 @@ def format_epoch_summary_table(epoch_rows: list[dict[str, float]]) -> str:
     if has_router:
         cols.extend(
             [
+                ("dec2", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/dechunk_loss_level2", "fit/dechunk_loss_level2"), ".3f")),
+                ("rat2", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/ratio_loss_level2", "fit/ratio_loss_level2"), ".3f")),
                 ("F_l2", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/boundary_rate_level2", "fit/boundary_rate_level2"), ".3f")),
                 ("clen", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/mean_chunk_len_level2", "fit/mean_chunk_len_level2"), ".2f")),
                 ("tau2", 6, lambda r: _fmt_opt(_pick_metric(r, "fit/router_tau_level2", "validate/router_tau_level2"), ".3f")),
