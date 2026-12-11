@@ -82,7 +82,7 @@ def _colab_config_source(spec: ArmSpec) -> str:
         'REPO_BRANCH = "main"',
         "",
         "SEED = 42                      # 42 | 43 | 44 (official H-JEPA checkpoints exist for 42, 43, 44)",
-        'DATASET_MODE = "pusht_full"    # "pusht_full" (18,487-ep paper parity) | "pusht5k" (5k-ep fast test)',
+        'DATASET_MODE = "pusht_full"    # "pusht_full" (18,487-ep paper parity) | "pusht10k" (10k-ep) | "pusht5k" (5k-ep)',
     ]
 
     if spec.arm_kind == "official_1a":
@@ -769,24 +769,24 @@ KAGGLE_TEST_SPECS: tuple[dict[str, object], ...] = (
         "download_desc": "Download FourRoom Distractors dataset & eval suite",
     },
     {
-        "filename": "pusht5k_e2e.ipynb",
-        "title": "Push-T 5k End-to-End Test (Train -> Eval -> X-Ray -> Zip)",
+        "filename": "pusht10k_e2e.ipynb",
+        "title": "Push-T 10k End-to-End Test (Train -> Eval -> X-Ray -> Zip)",
         "description": (
-            "Single-notebook Kaggle `T4 x2` end-to-end validation on **`Hanifanrn/pusht-5k`** "
-            "(sub-capped via `TOTAL_TRANSITIONS = 250_000` by default for fast single-commit turnaround, "
-            "or set e.g. `10_000` / `None` for full `pusht-5k`), outputting one downloadable `*_artifacts.zip`."
+            "Single-notebook Kaggle `T4 x2` end-to-end validation on **`Hanifanrn/pusht-10k`** "
+            "(`10,000` episodes, `1.25M` transitions, pre-augmented with `block_ori`, `7.76 GB` `.zst` download) "
+            "with `MAX_EPOCHS = 3` (`~8.3k` steps, ~8-8.5h total including 50-task eval + 40-ep X-Ray + lean `.zip`)."
         ),
         "env": "pusht",
         "arm": "6_nadijepa_l2",
-        "dataset_mode": "pusht5k",
-        "dataset_options_comment": '"pusht5k" (Hanifanrn/pusht-5k small Push-T) | "pusht_full"',
-        "total_transitions": 250_000,
-        "transitions_comment": "250_000 (sub-cap for fast 1-commit E2E) | 10_000 (10k micro-test) | None (full pusht-5k)",
-        "max_epochs": 5,
-        "epochs_comment": "5 (fast E2E) | 9 (full Push-T schedule)",
+        "dataset_mode": "pusht10k",
+        "dataset_options_comment": '"pusht10k" (Hanifanrn/pusht-10k, 10k eps) | "pusht5k" (5k eps) | "pusht_full" (18.6k eps)',
+        "total_transitions": None,
+        "transitions_comment": "None (full 10k eps / 1.25M transitions) | 250_000 (fast sub-cap) | 10_000 (micro-test)",
+        "max_epochs": 3,
+        "epochs_comment": "3 (~8.3k steps, ~7h train + ~1.2h eval/xray) | 4 (~9h train) | 1 (quick smoke test)",
         "clip_start_stride": 3,
-        "stride_comment": "3 (Option A: T1=16) | 1 (dense T1=7)",
-        "download_desc": "Download public Push-T 5k dataset & 50-task eval trajectories",
+        "stride_comment": "3 (Option A: T1=16, ~2.77k steps/ep) | 4 (~2.08k steps/ep, fits 4 ep) | 1 (dense)",
+        "download_desc": "Download public Push-T 10k dataset (.zst) & 50-task eval trajectories",
     },
 )
 

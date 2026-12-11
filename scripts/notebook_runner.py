@@ -805,8 +805,10 @@ class ExperimentRunner:
 
         if env == "pusht":
             self.dataset_mode = dataset_mode or "pusht_full"
-            if self.dataset_mode not in ("pusht_full", "pusht5k"):
-                raise ValueError(f"Invalid DATASET_MODE={self.dataset_mode!r}; expected 'pusht_full' or 'pusht5k'.")
+            if self.dataset_mode not in ("pusht_full", "pusht10k", "pusht5k"):
+                raise ValueError(
+                    f"Invalid DATASET_MODE={self.dataset_mode!r}; expected 'pusht_full', 'pusht10k', or 'pusht5k'."
+                )
             self.val_h5_name = "pusht_expert_val.h5"
         else:
             self.dataset_mode = dataset_mode or "fourroom_full"
@@ -940,7 +942,12 @@ class ExperimentRunner:
         else:
             ckpt_arm = "6_nadijepa_l2" if self.spec.arm_kind == "eval_only_arm5" else self.arm
             if self.env == "pusht":
-                prefix = "pusht5k" if self.dataset_mode == "pusht5k" else "pushtfull"
+                if self.dataset_mode == "pusht5k":
+                    prefix = "pusht5k"
+                elif self.dataset_mode == "pusht10k":
+                    prefix = "pusht10k"
+                else:
+                    prefix = "pushtfull"
             else:
                 prefix = "fourroommini" if self.dataset_mode == "fourroom_mini" else "fourroom"
             base_name = f"{prefix}_{ckpt_arm}"

@@ -245,7 +245,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     # 2 Kaggle end-to-end test notebooks (Train -> Eval -> X-Ray -> Zip)
     expected_kaggle_test = {
         "fourroom_mini_e2e.ipynb": ('ENV = "fourroom"', 'DATASET_MODE = "fourroom_mini"', "TOTAL_TRANSITIONS = 250000"),
-        "pusht5k_e2e.ipynb": ('ENV = "pusht"', 'DATASET_MODE = "pusht5k"', "TOTAL_TRANSITIONS = 250000"),
+        "pusht10k_e2e.ipynb": ('ENV = "pusht"', 'DATASET_MODE = "pusht10k"', "TOTAL_TRANSITIONS = None"),
     }
     actual_kaggle_test = {p.name for p in (ROOT / "notebooks" / "kaggle" / "test").glob("*.ipynb")}
     assert actual_kaggle_test == set(expected_kaggle_test)
@@ -543,6 +543,24 @@ def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
     cmd_pt_e2e, _ = r_kag_pusht_e2e.build_train_command(n_gpus=2)
     assert "+data.dataset.total_transitions=10000" in cmd_pt_e2e
     assert "+trainer.strategy=ddp" in cmd_pt_e2e
+
+    r_kag_pusht10k = ExperimentRunner(
+        platform="kaggle",
+        mode="full",
+        env="pusht",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="pusht10k",
+        total_transitions=None,
+        clip_start_stride=3,
+        max_epochs=3,
+        work_root=tmp_path / "kag_e2e_pt10k",
+    )
+    assert r_kag_pusht10k.model_name == "pusht10k_6_nadijepa_l2"
+    cmd_pt10k, _ = r_kag_pusht10k.build_train_command(n_gpus=2)
+    assert not any("total_transitions" in x for x in cmd_pt10k)
+    assert "trainer.max_epochs=3" in cmd_pt10k
+    assert "+trainer.strategy=ddp" in cmd_pt10k
 
 
 @pytest.mark.parametrize(
@@ -895,9 +913,10 @@ def test_probe_latents_fourroom_distractors_teleport_immunity(tmp_path: Path):
     assert "dt1_fraction" in report["nadijepa_boundaries"]["levels"]["level2"]
 
 
-def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Path):
-    """Verify scripts/data/download_dataset.py across fourroom, pusht5k, pusht_full, official ckpt, and SHA-256."""
+def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Path, monkeypatch):
+    """Verify scripts/data/download_dataset.py across fourroom, pusht5k, pusht10k, pusht_full, official ckpt, and SHA-256."""
     import hashlib
+    from scripts.data import download_dataset as dl_mod
     from scripts.data.download_dataset import download_dataset_assets, verify_sha256sums
 
     script_src = (ROOT / "scripts" / "data" / "download_dataset.py").read_text()
@@ -914,9 +933,10 @@ def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Pat
         dst.parent.mkdir(parents=True, exist_ok=True)
         if filename == "SHA256SUMS":
             lines = []
-            for p in sorted(Path(local_dir).glob("*.h5")):
-                digest = hashlib.sha256(p.read_bytes()).hexdigest()
-                lines.append(f"{digest}  {p.name}")
+            for pat in ("*.h5", "*.h5.zst"):
+                for p in sorted(Path(local_dir).glob(pat)):
+                    digest = hashlib.sha256(p.read_bytes()).hexdigest()
+                    lines.append(f"{digest}  {p.name}")
             dst.write_text("\n".join(lines) + "\n")
         elif filename.endswith(".h5") and "pusht" in filename:
             with h5py.File(dst, "w") as f:
@@ -994,6 +1014,50 @@ def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Pat
         downloader=_fake_download,
     )
     assert calls == []
+
+    # 3. Push-T pusht10k downloads .h5.zst, verifies SHA-256 BEFORE decompressing, and re-runs cleanly
+    decompressed: list[str] = []
+
+    def _fake_decompress(zst_path: Path, data_dir: Path) -> None:
+        decompressed.append(zst_path.name)
+        assert (data_dir / ".pusht10k_sha256_verified").is_file()
+        out_h5 = data_dir / zst_path.name[:-4]
+        with h5py.File(out_h5, "w") as f:
+            st = np.zeros((10, 7), dtype=np.float32)
+            st[:, 4] = np.linspace(-1.0, 1.0, 10, dtype=np.float32)
+            f.create_dataset("state", data=st)
+            f.create_dataset("block_ori", data=np.stack([np.cos(st[:, 4]), np.sin(st[:, 4])], axis=1))
+        zst_path.unlink()
+
+    monkeypatch.setattr(dl_mod, "_decompress_zst", _fake_decompress)
+    calls.clear()
+    pt10k_data = tmp_path / "pt10k_data"
+    download_dataset_assets(
+        env="pusht",
+        dataset_mode="pusht10k",
+        data_dir=pt10k_data,
+        assets_dir=pt_assets,
+        downloader=_fake_download,
+    )
+    assert ("Hanifanrn/pusht-10k", "dataset", "pusht_expert_train.h5.zst") in calls
+    assert ("Hanifanrn/pusht-10k", "dataset", "pusht_expert_val.h5") in calls
+    assert ("Hanifanrn/pusht-10k", "dataset", "SHA256SUMS") in calls
+    assert decompressed == ["pusht_expert_train.h5.zst"]
+    assert (pt10k_data / "pusht_expert_train.h5").is_file()
+    assert not (pt10k_data / "pusht_expert_train.h5.zst").exists()
+    assert '"pusht10k"' in script_src
+
+    # Re-running pusht10k on decompressed cache skips re-download & re-hash cleanly
+    calls.clear()
+    decompressed.clear()
+    download_dataset_assets(
+        env="pusht",
+        dataset_mode="pusht10k",
+        data_dir=pt10k_data,
+        assets_dir=pt_assets,
+        downloader=_fake_download,
+    )
+    assert calls == [] and decompressed == []
 
 
 def test_motion_alignment_diagnostics_and_health_flags():

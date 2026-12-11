@@ -5,9 +5,10 @@ Supports:
   - FourRoom Distractors (`--env fourroom`): official `jepa-world-models/h-jepa` dataset
     (`fourroom_tp35_d1.h5`, `fourroom_tp35_d1_val.h5`, `SHA256SUMS`) and 50-task eval suite.
   - Push-T (`--env pusht`): either original 18,487-episode `pusht_full` (`quentinll/lewm-pusht`
-    + `jepa-world-models/h-jepa`, auto-decompressed with `unzstd --rm`) or 5,000-episode
-    `pusht5k` (`Hanifanrn/pusht-5k`), plus `eval_trajs/pusht/goal_offset_75_val.pt` and
-    automatic `block_ori` column verification.
+    + `jepa-world-models/h-jepa`, auto-decompressed with `unzstd --rm`), 10,000-episode
+    `pusht10k` (`Hanifanrn/pusht-10k`, `.zst`-compressed + `block_ori` pre-augmented), or
+    5,000-episode `pusht5k` (`Hanifanrn/pusht-5k`), plus `eval_trajs/pusht/goal_offset_75_val.pt`
+    and automatic `block_ori` column verification.
   - Official pretrained Arm 1a checkpoints (`--official-ckpt <train_cfg> --seed <42|43|44>`).
 """
 
@@ -157,11 +158,13 @@ def download_dataset_assets(
         verify_sha256sums(data_dir)
         return
 
-    # Push-T (`pusht_full` or `pusht5k`)
-    if mode not in ("pusht_full", "pusht5k"):
-        raise ValueError(f"Unsupported dataset_mode={mode!r} for pusht; expected 'pusht_full' or 'pusht5k'.")
+    # Push-T (`pusht_full`, `pusht10k`, or `pusht5k`)
+    if mode not in ("pusht_full", "pusht10k", "pusht5k"):
+        raise ValueError(
+            f"Unsupported dataset_mode={mode!r} for pusht; expected 'pusht_full', 'pusht10k', or 'pusht5k'."
+        )
 
-    pusht5k_downloaded_h5 = False
+    pusht_subset_downloaded = False
     if mode == "pusht5k":
         files = (
             ("pusht_expert_val.h5", "SHA256SUMS")
@@ -178,7 +181,48 @@ def download_dataset_assets(
                 downloader=downloader,
             )
             if fname.endswith(".h5") and not existed_before:
-                pusht5k_downloaded_h5 = True
+                pusht_subset_downloaded = True
+    elif mode == "pusht10k":
+        train_h5 = data_dir / "pusht_expert_train.h5"
+        train_zst = data_dir / "pusht_expert_train.h5.zst"
+        if not skip_train_h5:
+            if not train_h5.exists():
+                if not train_zst.exists():
+                    _download_if_missing(
+                        repo_id="Hanifanrn/pusht-10k",
+                        repo_type="dataset",
+                        filename="pusht_expert_train.h5.zst",
+                        local_dir=data_dir,
+                        downloader=downloader,
+                    )
+                    pusht_subset_downloaded = True
+            else:
+                print(f"Cached: {train_h5} ({train_h5.stat().st_size / 1e6:.1f} MB)")
+        else:
+            print("Eval-only mode (--skip-train-h5) -> skipping pusht_expert_train.h5 download.")
+
+        for fname in ("pusht_expert_val.h5", "SHA256SUMS"):
+            existed_before = (data_dir / fname).exists()
+            _download_if_missing(
+                repo_id="Hanifanrn/pusht-10k",
+                repo_type="dataset",
+                filename=fname,
+                local_dir=data_dir,
+                downloader=downloader,
+            )
+            if fname.endswith(".h5") and not existed_before:
+                pusht_subset_downloaded = True
+
+        # Verify SHA-256 BEFORE decompressing .zst (SHA256SUMS hashes pusht_expert_train.h5.zst)
+        verified_marker = data_dir / ".pusht10k_sha256_verified"
+        if pusht_subset_downloaded or not verified_marker.exists():
+            verify_sha256sums(data_dir)
+            verified_marker.write_text("ok\n", encoding="utf-8")
+        else:
+            print("Cached pusht10k files already SHA-256 verified; skipping re-hash.")
+
+        if not skip_train_h5 and not train_h5.exists() and train_zst.exists():
+            _decompress_zst(train_zst, data_dir)
     else:
         if not skip_train_h5:
             train_h5 = data_dir / "pusht_expert_train.h5"
@@ -217,7 +261,7 @@ def download_dataset_assets(
 
     if mode == "pusht5k":
         verified_marker = data_dir / ".pusht5k_sha256_verified"
-        if pusht5k_downloaded_h5 or not verified_marker.exists():
+        if pusht_subset_downloaded or not verified_marker.exists():
             verify_sha256sums(data_dir)
             verified_marker.write_text("ok\n", encoding="utf-8")
         else:
@@ -237,7 +281,7 @@ def main() -> None:
     parser.add_argument("--env", choices=["pusht", "fourroom"], required=True)
     parser.add_argument(
         "--dataset-mode",
-        choices=["pusht_full", "pusht5k", "fourroom_full", "fourroom_mini"],
+        choices=["pusht_full", "pusht10k", "pusht5k", "fourroom_full", "fourroom_mini"],
         default=None,
     )
     parser.add_argument("--data-dir", type=Path, required=True)
