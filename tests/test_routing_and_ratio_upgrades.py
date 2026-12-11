@@ -690,3 +690,182 @@ def test_recalibrate_epoch_fires_once_at_epoch1_end():
     trainer.current_epoch = 1
     cb.on_train_epoch_end(trainer, module)
     assert cb.calibration_count == 2
+
+
+def test_layernorm_projector_has_zero_train_eval_drift():
+    """Verify v3 LayerNorm(2048) MLP projector has no BatchNorm1d and zero train/eval output drift."""
+    from models.module import build_projector
+
+    proj_ln = build_projector({"type": "mlp", "norm": "layernorm"}, input_dim=192, output_dim=192)
+    assert any(isinstance(m, torch.nn.LayerNorm) for m in proj_ln.modules())
+    assert not any(isinstance(m, torch.nn.BatchNorm1d) for m in proj_ln.modules())
+
+    # Default remains BatchNorm1d for backward compatibility with official Arm 1a
+    proj_bn = build_projector({"type": "mlp"}, input_dim=192, output_dim=192)
+    assert any(isinstance(m, torch.nn.BatchNorm1d) for m in proj_bn.modules())
+
+    torch.manual_seed(0)
+    x = torch.randn(4, 192)
+    proj_ln.train()
+    y_train = proj_ln(x)
+    proj_ln.eval()
+    y_eval = proj_ln(x)
+    assert torch.allclose(y_train, y_eval, atol=1e-6)
+
+
+def test_momentum_surprise_router_parallel_online_parity_and_min_dt():
+    """Verify MomentumSurpriseRouter parallel/step parity, min_dt=2 zero-dt1 invariant, and EMA tau."""
+    from models.dynamic_chunking import MomentumSurpriseRouter, apply_causal_min_dt
+
+    torch.manual_seed(7)
+    B, T, D = 3, 12, 32
+    router = MomentumSurpriseRouter(
+        d_model=D,
+        min_chunk_dt=2,
+        target_ratio=3.0,
+        tau_ema_momentum=0.1,
+    )
+    h = torch.randn(B, T, D, requires_grad=True)
+    y = torch.randn(B, T, D, requires_grad=True)
+    vm = torch.ones(B, T, dtype=torch.bool)
+    vm[2, -3:] = False
+
+    # 1. Training mode updates EMA tau and flows gradients to pred + h, NOT to y
+    tau_before = float(router.tau.item())
+    router.train()
+    out_tr = router.forward_detailed(h, valid_mask=vm, y_target=y)
+    assert out_tr.aux_loss is not None and out_tr.aux_loss.requires_grad
+    assert float(router.tau.item()) != tau_before
+    out_tr.aux_loss.backward()
+    assert h.grad is not None and h.grad.abs().sum().item() > 0.0
+    assert y.grad is None  # y_target must stay detached!
+    assert all(p.grad is not None for p in router.pred.parameters())
+
+    # 2. min_dt=2 enforces zero dt=1 chunks even when tau=0 (every step above threshold)
+    router.eval()
+    tau_frozen = float(router.tau.item())
+    with torch.no_grad():
+        out_all_high = router.forward_detailed(h.detach(), valid_mask=vm, tau_override=0.0, y_target=y.detach())
+    assert float(router.tau.item()) == tau_frozen  # frozen in eval()
+    for i in range(B):
+        idx = torch.nonzero(out_all_high.b[i], as_tuple=False).squeeze(-1).tolist()
+        dts = [idx[k + 1] - idx[k] for k in range(len(idx) - 1)]
+        assert all(d >= 2 for d in dts), f"Found dt < 2 with min_chunk_dt=2: {dts}"
+
+    # 3. Bit-for-bit parallel vs online step() parity on full valid sequence
+    vm_full = torch.ones(B, T, dtype=torch.bool)
+    with torch.no_grad():
+        out_par = router.forward_detailed(h.detach(), valid_mask=vm_full, y_target=y.detach())
+        state = None
+        s_steps, p_r_steps, p_s_steps, b_steps = [], [], [], []
+        for t in range(T):
+            s_t, p_r_t, p_s_t, b_t, state = router.step(
+                h.detach()[:, t], state, y_t=y.detach()[:, t], return_details=True
+            )
+            s_steps.append(s_t)
+            p_r_steps.append(p_r_t)
+            p_s_steps.append(p_s_t)
+            b_steps.append(b_t)
+    assert torch.allclose(torch.stack(s_steps, dim=1), out_par.s_cos, atol=1e-6)
+    assert torch.allclose(torch.stack(p_r_steps, dim=1), out_par.p_ratio, atol=1e-6)
+    assert torch.allclose(torch.stack(p_s_steps, dim=1), out_par.p_smooth, atol=1e-6)
+    assert torch.equal(torch.stack(b_steps, dim=1), out_par.b)
+
+    # Sanity check apply_causal_min_dt helper directly
+    b_ones = torch.ones(1, 6, dtype=torch.bool)
+    b_deb = apply_causal_min_dt(b_ones, b_ones, min_dt=2)
+    assert b_deb[0].tolist() == [True, False, True, False, True, False]
+
+
+def test_momentum_surprise_end_to_end_hjepa_and_nadi_solver_sched_floor():
+    """Verify full v3 HJEPA (LayerNorm + MomentumSurpriseRouter + min_dt=2) train, calibrate & NadiSolver."""
+    from models.dynamic_chunking import MomentumSurpriseRouter
+    from nadi_solver import NadiHierarchicalSolver, NadiLevelCostModel
+
+    torch.manual_seed(13)
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg.level1.encoder.projector.norm = "layernorm"
+    cfg.level1.predictor.projector.norm = "layernorm"
+    cfg.level2.predictor.projector.norm = "layernorm"
+    cfg.nadijepa.router_type = "momentum_surprise"
+    cfg.nadijepa.min_chunk_dt = 2
+    cfg.nadijepa.surprise_weight = 0.5
+    cfg.nadijepa.threshold_clamp = [0.005, 0.85]
+    cfg.level2.dc.target_ratio = 3.0
+    cfg.level2.dc.min_chunk_dt = 2
+
+    model, losses = create_world_model(cfg)
+    assert isinstance(model.get_dc_stage(2).router, MomentumSurpriseRouter)
+    assert not any(isinstance(m, torch.nn.BatchNorm1d) for m in model.modules())
+
+    # 1. Calibrate + forward/backward pass with zero unused params
+    ds = _SyntheticClipDataset(n_clips=8, T=12, img_size=32, seed=9)
+    batch = {
+        "pixels_level1": torch.stack([ds[i]["pixels_level1"] for i in range(4)], dim=0),
+        "action_level1": torch.stack([ds[i]["action_level1"] for i in range(4)], dim=0),
+        "valid_mask_level1": torch.stack([ds[i]["valid_mask_level1"] for i in range(4)], dim=0),
+    }
+    taus = calibrate_router_thresholds(model, [batch], num_clips=4, clamp_range=(0.005, 0.85))
+    assert 0.005 - 1e-6 <= taus[2] <= 0.85 + 1e-6
+
+    model.train()
+    module = _DummyTrainerModule(model, losses)
+    out = hjepa_forward(module, batch, "fit", cfg, normalize_batch=lambda b: None)
+    assert "surp_loss_level2" in out and torch.isfinite(out["surp_loss_level2"])
+    out["loss"].backward()
+    for name, p in model.get_dc_stage(2).router.named_parameters():
+        assert p.grad is not None, f"Missing grad on MomentumSurpriseRouter.{name}"
+
+    # 2. NadiHierarchicalSolver online cascade + sched_floor / sched_slack + wake_reason telemetry
+    model.eval()
+    import gymnasium as gym
+    import numpy as np
+
+    level_solvers = {}
+    for lvl in (1, 2):
+        cm = NadiLevelCostModel(hjepa=model, level=lvl)
+        level_solvers[lvl] = GradientSolver(
+            model=cm,
+            batch_size=2,
+            num_samples=2,
+            n_steps=1,
+            min_its=1,
+            device="cpu",
+        )
+    solver = NadiHierarchicalSolver(
+        hjepa=model,
+        level_solvers=level_solvers,
+        min_sched_steps=2,
+        sched_slack=1,
+        surprise_kappa=float("inf"),
+    )
+    plan_cfg = HierarchicalPlanConfig(
+        receding_horizon=1,
+        levels=(
+            PlanConfig(receding_horizon=1, horizon=3, pre_decay_horizon=3, action_block=5, cost_last_n=1, action_cost_weight=0.0),
+            PlanConfig(receding_horizon=1, horizon=4, action_block=1, action_dim=4, cost_last_n=1, action_cost_weight=0.0, horizon_one_goal_cost_space="upper"),
+        ),
+    )
+    act_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(1, 2), dtype=np.float32)
+    solver.configure(action_space=act_space, n_envs=1, config=plan_cfg)
+
+    obs = torch.randn(1, 1, 3, 32, 32)
+    goal = torch.randn(1, 1, 3, 32, 32)
+    res0 = solver.solve({"pixels": obs, "goal": goal}, steps_taken=0, eval_budget=40)
+    assert res0["highest_replan_level"] == 2
+    assert solver.caches[2].tau_plan >= 2  # respects min_sched_steps=2 & min_chunk_dt=2
+    assert solver.level_solvers[2].solve_records[-1]["wake_reason"] == "init"
+
+    # Force tau_plan=2 with sched_slack=1 -> sched_threshold=3; with router suppressed:
+    # step 1 (elapsed=1): stays in chunk (cascade=1)
+    # step 2 (elapsed=2): stays in chunk (cascade=1)
+    # step 3 (elapsed=3): sched_fired wakes L2 (cascade=2, wake_reason='sched')
+    solver.caches[2].tau_plan = 2
+    r1 = solver.solve({"pixels": obs, "goal": goal}, steps_taken=5, eval_budget=40, forced_router_pulse={2: False})
+    r2 = solver.solve({"pixels": obs, "goal": goal}, steps_taken=10, eval_budget=40, forced_router_pulse={2: False})
+    r3 = solver.solve({"pixels": obs, "goal": goal}, steps_taken=15, eval_budget=40, forced_router_pulse={2: False})
+    assert r1["highest_replan_level"] == 1
+    assert r2["highest_replan_level"] == 1
+    assert r3["highest_replan_level"] == 2
+    assert solver.wake_reason_counts[2]["sched"] == 1
+    assert solver.level_solvers[2].solve_records[-1]["wake_reason"] == "sched"

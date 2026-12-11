@@ -105,6 +105,7 @@ class HJEPA(nn.Module):
 			compression_ratio_loss,
 			gather_and_pad,
 			log_duration_loss,
+			router_forward_detailed,
 			shift_prev_actions,
 		)
 		from .module import build_causal_padding_mask
@@ -167,14 +168,18 @@ class HJEPA(nn.Module):
 				else None
 			)
 
-			# Outer Mamba-2 encoder + calibrated split-temp cosine router
+			# Outer Mamba-2 encoder + calibrated split-temp router (cosine or momentum_surprise)
 			a_prev_shifted = shift_prev_actions(a_emb_prev, T_prev)
 			h_dense = stage.outer_encoder(y_dense, a_prev_shifted, valid_mask=vm_prev)
-			r_out = stage.router.forward_detailed(h_dense, valid_mask=vm_prev)
+			r_out = router_forward_detailed(
+				stage.router, h_dense, valid_mask=vm_prev, y_target=y_dense
+			)
 			s_cos_dense = r_out.s_cos
 			p_ratio_dense = r_out.p_ratio
 			p_smooth_dense = r_out.p_smooth
 			b_dense = r_out.b
+			if r_out.aux_loss is not None:
+				out[f"surp_loss_level{level}"] = r_out.aux_loss
 			if forced_boundaries is not None and level in forced_boundaries:
 				b_dense = forced_boundaries[level].to(device=device, dtype=torch.bool) & vm_prev
 

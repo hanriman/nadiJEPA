@@ -8,7 +8,10 @@ dynamic_chunking: true
 
 nadijepa:
   mamba_backend: auto
-  target_ratio: 2.0
+  router_type: momentum_surprise
+  min_chunk_dt: 2
+  tau_ema_momentum: 0.02
+  target_ratio: 3.0
   enc_layers: 2
   dec_layers: 1
   d_state: 64
@@ -20,10 +23,11 @@ nadijepa:
   dechunk_weight: 0.5
   ratio_weight: 0.15
   dur_weight: 0.05
+  surprise_weight: 0.5
   hnet_lr: 1.0e-04
   calibrate_thresholds: true
   calibration_clips: 1024
-  threshold_clamp: [0.25, 0.75]
+  threshold_clamp: [0.005, 0.85]
   recalibrate_step: null
   recalibrate_epoch: 1
   ratio_prob_mode: piecewise_linear
@@ -54,15 +58,21 @@ planning_eval:
 
 level1:
   lr: 8.0e-05
+  encoder:
+    projector:
+      norm: layernorm
   predictor:
     max_seq_len: 32
     use_rope: true
+    projector:
+      norm: layernorm
 
 level2:
   lr: 1.5e-05
   hnet_lr: 1.0e-04
   dc:
-    target_ratio: 2.0
+    target_ratio: 3.0
+    min_chunk_dt: 2
   action_encoder:
     type: causal_segment
     output_dim: 4
@@ -74,11 +84,14 @@ level2:
   predictor:
     max_seq_len: 32
     use_rope: true
+    projector:
+      norm: layernorm
 
 level3:
   lr: 1.0e-05
   dc:
     target_ratio: 2.0
+    min_chunk_dt: 1
   action_encoder:
     type: causal_segment
     output_dim: 4
@@ -90,3 +103,5 @@ level3:
   predictor:
     max_seq_len: 32
     use_rope: true
+    projector:
+      norm: layernorm

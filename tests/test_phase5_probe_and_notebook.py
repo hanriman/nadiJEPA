@@ -571,13 +571,23 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
             assert cfg.level1.predictor.use_rope is True
             assert cfg.level2.predictor.use_rope is True
             assert float(cfg.level2.lr) == pytest.approx(1.5e-5)
+            assert cfg.level1.encoder.projector.norm == "layernorm"
+            assert cfg.level1.predictor.projector.norm == "layernorm"
+            assert cfg.level2.predictor.projector.norm == "layernorm"
+            if int(cfg.num_levels) >= 3:
+                assert cfg.level3.predictor.projector.norm == "layernorm"
             assert int(cfg.data.dataset.max_level1_frames) == 16
             assert int(cfg.data.dataset.clip_start_stride) == 3
             if "nadijepa" in name:
+                assert cfg.nadijepa.router_type == "momentum_surprise"
+                assert int(cfg.nadijepa.min_chunk_dt) == 2
+                assert float(cfg.nadijepa.surprise_weight) == pytest.approx(0.5)
                 assert float(cfg.nadijepa.ratio_weight) == pytest.approx(0.15)
                 assert float(cfg.nadijepa.dechunk_weight) == pytest.approx(0.5)
                 assert cfg.nadijepa.ratio_prob_mode == "piecewise_linear"
-                assert list(cfg.nadijepa.threshold_clamp) == [0.25, 0.75]
+                assert list(cfg.nadijepa.threshold_clamp) == [0.005, 0.85]
+                assert float(cfg.level2.dc.target_ratio) == pytest.approx(3.0)
+                assert int(cfg.level2.dc.min_chunk_dt) == 2
                 assert cfg.nadijepa.recalibrate_step is None
                 assert int(cfg.nadijepa.recalibrate_epoch) == 1
                 assert cfg.nadijepa.calibrate_thresholds is True

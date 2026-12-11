@@ -434,6 +434,8 @@ class NadiHierarchicalSolver:
         surprise_kappa: float = 3.0,
         every_step_replan: bool = False,
         threshold_multiplier: float = 1.0,
+        min_sched_steps: int = 1,
+        sched_slack: int = 0,
     ):
         self.hjepa = hjepa
         self.level_solvers = dict(level_solvers)
@@ -444,6 +446,8 @@ class NadiHierarchicalSolver:
         self.surprise_kappa = float(surprise_kappa)
         self.every_step_replan = bool(every_step_replan)
         self.threshold_multiplier = float(threshold_multiplier)
+        self.min_sched_steps = max(1, int(min_sched_steps))
+        self.sched_slack = max(0, int(sched_slack))
 
         self._n_envs: int | None = None
         self._action_dim: int | None = None
@@ -452,6 +456,11 @@ class NadiHierarchicalSolver:
         self.last_l1_action_emb: torch.Tensor | None = None
         self.last_l1_pred_next: torch.Tensor | None = None
         self.replan_counts: dict[int, int] = {l: 0 for l in range(1, hjepa.num_levels + 1)}
+        self.wake_reason_counts: dict[int, dict[str, int]] = {
+            l: {"router": 0, "sched": 0, "surprise": 0}
+            for l in range(2, hjepa.num_levels + 1)
+        }
+        self._last_wake_reasons: dict[int, str] = {}
         self.episode_step_count: int = 0
         self._skipped_goal_level: int | None = None
 
@@ -491,8 +500,18 @@ class NadiHierarchicalSolver:
         self.last_l1_action_emb = None
         self.last_l1_pred_next = None
         self.replan_counts = {l: 0 for l in range(1, self.hjepa.num_levels + 1)}
+        self.wake_reason_counts = {
+            l: {"router": 0, "sched": 0, "surprise": 0}
+            for l in range(2, self.hjepa.num_levels + 1)
+        }
+        self._last_wake_reasons = {}
         self.episode_step_count = 0
         self._skipped_goal_level = None
+
+    def _sched_floor(self, level: int) -> int:
+        stage = self.hjepa.get_dc_stage(level)
+        router_min_dt = int(getattr(stage.router, "min_chunk_dt", 1))
+        return max(1, int(self.min_sched_steps), router_min_dt)
 
     @property
     def n_envs(self) -> int:
@@ -563,8 +582,10 @@ class NadiHierarchicalSolver:
             dec_cache = stage.dechunker.allocate_inference_cache(B, dtype=dtype)
 
             with torch.no_grad():
+                from models.dynamic_chunking import router_step
+
                 h0, enc_cache = stage.outer_encoder.step(y0, a_zero, enc_cache)
-                p0, _, k0 = stage.router.step(h0, None)
+                p0, _, k0 = router_step(stage.router, h0, None, y_t=y0)
                 u_bar0 = stage.dechunker.step_ema_anchor(None, y0, y0, p0)
                 c0, dec_cache = stage.dechunker.step_dechunk(u_bar0, a_zero, dec_cache)
 
@@ -608,6 +629,9 @@ class NadiHierarchicalSolver:
         a_exec_lower = a_exec_l1_emb
 
         with torch.no_grad():
+            from models.dynamic_chunking import router_step
+
+            self._last_wake_reasons = {}
             for level in range(2, self.hjepa.num_levels + 1):
                 jepa_l = self.hjepa.get_level(level)
                 stage = self.hjepa.get_dc_stage(level)
@@ -615,7 +639,9 @@ class NadiHierarchicalSolver:
 
                 y_l = _encode_upper_state(self.hjepa, level, z_lower)
                 h_t, cache.enc_cache = stage.outer_encoder.step(y_l, a_exec_lower, cache.enc_cache)
-                p_t, b_router, cache.k_prev = stage.router.step(h_t, cache.k_prev)
+                p_t, b_router, cache.k_prev = router_step(
+                    stage.router, h_t, cache.k_prev, y_t=y_l
+                )
                 cache.h_cur = h_t
 
                 cache.a_exec_buf.append(a_exec_lower.detach())
@@ -628,7 +654,10 @@ class NadiHierarchicalSolver:
                 else:
                     router_fired = bool(b_router.any().item())
 
-                sched_fired = cache.elapsed >= max(1, int(cache.tau_plan))
+                sched_threshold = max(
+                    self._sched_floor(level), int(cache.tau_plan) + int(self.sched_slack)
+                )
+                sched_fired = cache.elapsed >= sched_threshold
 
                 surprise_fired = False
                 if (
@@ -651,6 +680,18 @@ class NadiHierarchicalSolver:
                         cache.u_bar_cur, a_exec_lower, cache.dec_cache
                     )
                     break
+
+                reasons = []
+                if router_fired:
+                    self.wake_reason_counts[level]["router"] += 1
+                    reasons.append("router")
+                if sched_fired:
+                    self.wake_reason_counts[level]["sched"] += 1
+                    reasons.append("sched")
+                if surprise_fired:
+                    self.wake_reason_counts[level]["surprise"] += 1
+                    reasons.append("surprise")
+                self._last_wake_reasons[level] = "+".join(reasons) if reasons else "none"
 
                 # Boundary pulse triggered at level l -> wake level l and continue upward
                 cascade_level = max(cascade_level, level)
@@ -860,13 +901,23 @@ class NadiHierarchicalSolver:
                 eval_budget=eval_budget,
             )
 
-            # Enrich latest GradientSolver solve_record with NadiJEPA compute telemetry
+            # Enrich latest GradientSolver solve_record with NadiJEPA compute & wakeup telemetry
             if solver.solve_records:
                 rec = solver.solve_records[-1]
                 rec["hit_max_iters"] = [int(it >= solver.n_steps) for it in rec["n_iters"]]
                 rec["predictor_calls"] = int(cost_model.predictor_calls)
                 rec["estimated_tflops"] = float(cost_model.estimated_flops / 1e12)
                 rec["highest_replan_level"] = int(highest_replan_level)
+                if level >= 2:
+                    if self.episode_step_count == 1:
+                        w_reason = "init"
+                    elif level in self._last_wake_reasons:
+                        w_reason = self._last_wake_reasons[level]
+                    elif self.every_step_replan:
+                        w_reason = "every_step"
+                    else:
+                        w_reason = "horizon_decay"
+                    rec["wake_reason"] = w_reason
 
             # Update planned arrival step tau_plan at fresh handoff (plan_elapsed == 0) using
             # the WINNING optimized trajectory (works for all levels < num_levels and any batch_size).
@@ -901,7 +952,7 @@ class NadiHierarchicalSolver:
                             beta=0.0,
                         )
                         best_tau = int(win_weights.mean(dim=(0, 1)).argmax().item()) + 1
-                        upper_cache.tau_plan = max(1, best_tau)
+                        upper_cache.tau_plan = max(self._sched_floor(level + 1), best_tau)
             elif (
                 level < self.hjepa.num_levels
                 and (level + 1) in self.caches
@@ -923,7 +974,7 @@ class NadiHierarchicalSolver:
                     dur_pred = stage.duration_head(obs_embeds[level], cache.target_macro_action)
                     cache.expected_dur = float(dur_pred.mean().item())
                 if level in chunk_opened_levels:
-                    cache.tau_plan = max(1, int(round(cache.expected_dur)))
+                    cache.tau_plan = max(self._sched_floor(level), int(round(cache.expected_dur)))
                 # Reset planning-relative prefix tracking for the fresh subgoal handoff
                 cache.plan_elapsed = 0
                 cache.plan_a_exec_buf = []
@@ -971,6 +1022,8 @@ def build_nadi_hierarchical_solver(cfg: Any, model: Any) -> NadiHierarchicalSolv
         nadi_plan_cfg.get("every_step_replan", replan_mode == "every_step")
     )
     threshold_multiplier = float(nadi_plan_cfg.get("threshold_multiplier", 1.0))
+    min_sched_steps = int(nadi_plan_cfg.get("min_sched_steps", 2))
+    sched_slack = int(nadi_plan_cfg.get("sched_slack", 1))
 
     level_solvers = {}
     for level in range(1, model.num_levels + 1):
@@ -993,4 +1046,6 @@ def build_nadi_hierarchical_solver(cfg: Any, model: Any) -> NadiHierarchicalSolv
         surprise_kappa=surprise_kappa,
         every_step_replan=every_step_replan,
         threshold_multiplier=threshold_multiplier,
+        min_sched_steps=min_sched_steps,
+        sched_slack=sched_slack,
     )

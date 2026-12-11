@@ -244,6 +244,7 @@ def _compute_rollout_metrics(
                 and int(getattr(model, "num_levels", 1)) >= 2
             )
             if use_dc_adaln:
+                from models.dynamic_chunking import router_step
                 from nadi_solver import _encode_upper_state
 
                 stage2 = model.get_dc_stage(2)
@@ -255,7 +256,7 @@ def _compute_rollout_metrics(
                 dec_cache = stage2.dechunker.allocate_inference_cache(1, dtype=dtype)
                 a_zero = torch.zeros(1, stage2.outer_encoder.action_dim_prev, device=device, dtype=dtype)
                 h0, enc_cache = stage2.outer_encoder.step(y0, a_zero, enc_cache)
-                p0, _, k_prev = stage2.router.step(h0, None)
+                p0, _, k_prev = router_step(stage2.router, h0, None, y_t=y0)
                 u_bar = stage2.dechunker.step_ema_anchor(None, y0, y0, p0)
                 c_cur, dec_cache = stage2.dechunker.step_dechunk(u_bar, a_zero, dec_cache)
                 a_exec_buf: list[torch.Tensor] = []
@@ -293,7 +294,7 @@ def _compute_rollout_metrics(
                     a_step = a_win[:, h - 1]
                     y_next = _encode_upper_state(model, 2, pred_next[0])
                     h_next, enc_cache = stage2.outer_encoder.step(y_next, a_step, enc_cache)
-                    p_next, b_next, k_prev = stage2.router.step(h_next, k_prev)
+                    p_next, b_next, k_prev = router_step(stage2.router, h_next, k_prev, y_t=y_next)
                     a_exec_buf.append(a_step)
                     if bool(b_next.any().item()):
                         a_done_raw = jepa2.action_encoder.forward_prefix(

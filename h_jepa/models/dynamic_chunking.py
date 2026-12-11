@@ -132,13 +132,85 @@ class OuterMambaEncoder(nn.Module):
 
 @dataclass
 class RouterOutput:
-    """Detailed float32 outputs from CosineRouter."""
+    """Detailed float32 outputs from CosineRouter / MomentumSurpriseRouter."""
 
-    s_cos: torch.Tensor      # (B, T) raw cosine dissimilarity in [0, 1]
-    p_ratio: torch.Tensor    # (B, T) sharp sigmoid probability for L_ratio G_l
-    p_smooth: torch.Tensor   # (B, T) gentle sigmoid probability for EMA & STE (p_smooth[:, 0] == 1)
-    b: torch.Tensor          # (B, T) bool discrete boundaries (b = (s_cos >= tau) & vm, b[:, 0] = vm[:, 0])
+    s_cos: torch.Tensor      # (B, T) routing score in [0, 1] (cosine change or momentum surprise)
+    p_ratio: torch.Tensor    # (B, T) probability for L_ratio G_l
+    p_smooth: torch.Tensor   # (B, T) gentle probability for EMA & STE (p_smooth[:, 0] == 1)
+    b: torch.Tensor          # (B, T) bool discrete boundaries (b[:, 0] = vm[:, 0])
     tau: torch.Tensor        # scalar float32 threshold actually used
+    aux_loss: torch.Tensor | None = None  # optional router self-supervised loss (e.g. momentum MSE)
+
+
+def apply_causal_min_dt(
+    b_raw: torch.Tensor,
+    valid_mask: torch.Tensor,
+    min_dt: int = 1,
+) -> torch.Tensor:
+    """Apply strictly causal refractory cooldown so consecutive boundaries are separated by >= min_dt."""
+    vm = valid_mask.to(device=b_raw.device, dtype=torch.bool)
+    b_bool = b_raw.to(dtype=torch.bool) & vm
+    if b_bool.size(1) == 0:
+        return b_bool
+    if int(min_dt) <= 1 or b_bool.size(1) <= 1:
+        out = b_bool.clone()
+        out[:, 0] = vm[:, 0]
+        return out
+
+    B, T = b_bool.shape
+    min_gap = int(min_dt)
+    out = torch.zeros_like(b_bool)
+    out[:, 0] = vm[:, 0]
+    since_last = torch.zeros(B, device=b_bool.device, dtype=torch.long)
+    zeros = torch.zeros_like(since_last)
+    for t in range(1, T):
+        since_last = since_last + 1
+        fire = b_bool[:, t] & (since_last >= min_gap)
+        out[:, t] = fire
+        since_last = torch.where(fire, zeros, since_last)
+    return out
+
+
+def router_forward_detailed(
+    router: nn.Module,
+    h: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    *,
+    y_target: torch.Tensor | None = None,
+    tau_override: float | torch.Tensor | None = None,
+) -> RouterOutput:
+    """Dispatch forward_detailed cleanly for both v3 MomentumSurpriseRouter and legacy CosineRouter."""
+    if getattr(router, "router_type", "cosine") == "momentum_surprise":
+        return router.forward_detailed(
+            h, valid_mask=valid_mask, tau_override=tau_override, y_target=y_target
+        )
+    return router.forward_detailed(h, valid_mask=valid_mask, tau_override=tau_override)
+
+
+def router_step(
+    router: nn.Module,
+    h_t: torch.Tensor,
+    prev_state,
+    *,
+    y_t: torch.Tensor | None = None,
+    tau_override: float | torch.Tensor | None = None,
+    return_details: bool = False,
+):
+    """Dispatch single-step online routing cleanly for v3 MomentumSurpriseRouter and legacy CosineRouter."""
+    if getattr(router, "router_type", "cosine") == "momentum_surprise":
+        return router.step(
+            h_t,
+            prev_state,
+            y_t=y_t,
+            tau_override=tau_override,
+            return_details=return_details,
+        )
+    return router.step(
+        h_t,
+        prev_state,
+        tau_override=tau_override,
+        return_details=return_details,
+    )
 
 
 class CosineRouter(nn.Module):
@@ -375,6 +447,268 @@ class CosineRouter(nn.Module):
         if return_details:
             return s_cos_t, p_ratio_t, p_smooth_t, b_t, k_norm
         return p_smooth_t, b_t, k_norm
+
+
+class MomentumSurpriseRouter(nn.Module):
+    """Causal 2nd-order momentum-surprise router for continuous-control dynamic chunking.
+
+    Predicts the next slow state y_hat_t = pred(h_{t-1}) WITHOUT peeking at a_{t-1}.
+    During smooth constant-velocity motion or steady pauses, momentum prediction is accurate
+    (low surprise -> tokens merge). At turns, doorway decisions, wall collisions, or object
+    contact onsets, prediction error spikes -> semantic event boundary.
+
+    A causal `min_chunk_dt` cooldown suppresses 1-step post-turn conv echoes, and a DDP-synced
+    EMA quantile buffer keeps `tau` tracking the target compression ratio as `pred` sharpens.
+    """
+
+    router_type: str = "momentum_surprise"
+
+    def __init__(
+        self,
+        d_model: int,
+        hidden_dim: int | None = None,
+        eps: float = 1e-6,
+        use_split_temp_sigmoid: bool = True,
+        t_ratio: float = 0.10,
+        t_smooth: float = 0.25,
+        ratio_prob_mode: str = "piecewise_linear",
+        min_chunk_dt: int = 2,
+        target_ratio: float = 3.0,
+        tau_ema_momentum: float = 0.02,
+        tau_clamp: tuple[float, float] = (0.002, 0.90),
+    ):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.hidden_dim = int(hidden_dim or d_model)
+        self.eps = float(eps)
+        self.use_split_temp_sigmoid = bool(use_split_temp_sigmoid)
+        self.t_ratio = float(t_ratio)
+        self.t_smooth = float(t_smooth)
+        if self.t_ratio <= 0.0 or self.t_smooth <= 0.0:
+            raise ValueError(
+                f"Router temperatures must be > 0, got t_ratio={t_ratio}, t_smooth={t_smooth}"
+            )
+        mode = str(ratio_prob_mode)
+        if mode not in ("piecewise_linear", "sigmoid"):
+            raise ValueError(
+                f"ratio_prob_mode must be 'piecewise_linear' or 'sigmoid', got {ratio_prob_mode!r}"
+            )
+        self.ratio_prob_mode = mode
+        self.min_chunk_dt = max(1, int(min_chunk_dt))
+        self.target_ratio = float(target_ratio)
+        self.tau_ema_momentum = float(tau_ema_momentum)
+        self.tau_clamp = (float(tau_clamp[0]), float(tau_clamp[1]))
+
+        self.pred = nn.Sequential(
+            nn.Linear(self.d_model, self.hidden_dim),
+            nn.GELU(),
+            nn.Linear(self.hidden_dim, self.d_model),
+        )
+        self.register_buffer("tau", torch.tensor(0.20, dtype=torch.float32))
+        self.eval_tau: torch.Tensor | None = None
+
+    def set_eval_tau(self, value: float | torch.Tensor | None) -> None:
+        if value is None:
+            self.eval_tau = None
+            return
+        dev = self.tau.device
+        if torch.is_tensor(value):
+            self.eval_tau = value.detach().to(device=dev, dtype=torch.float32).reshape(())
+        else:
+            self.eval_tau = torch.tensor(float(value), device=dev, dtype=torch.float32)
+
+    @property
+    def active_tau(self) -> torch.Tensor:
+        dev = self.tau.device
+        eval_tau = getattr(self, "eval_tau", None)
+        if eval_tau is not None:
+            return eval_tau.to(device=dev, dtype=torch.float32).reshape(())
+        return self.tau.to(device=dev, dtype=torch.float32).reshape(())
+
+    def _resolve_tau(
+        self,
+        tau_override: float | torch.Tensor | None,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if tau_override is not None:
+            if torch.is_tensor(tau_override):
+                return tau_override.detach().to(device=device, dtype=torch.float32).reshape(())
+            return torch.tensor(float(tau_override), device=device, dtype=torch.float32)
+        return self.active_tau.to(device=device, dtype=torch.float32)
+
+    def _compute_ratio_prob(self, s_score: torch.Tensor, tau: torch.Tensor, t_ratio: float) -> torch.Tensor:
+        mode = getattr(self, "ratio_prob_mode", "piecewise_linear")
+        if mode == "sigmoid":
+            return torch.sigmoid((s_score - tau) / t_ratio)
+        tau_safe = tau.clamp(1e-4, 1.0 - 1e-4)
+        low = 0.5 * s_score / tau_safe
+        high = 0.5 + 0.5 * (s_score - tau_safe) / (1.0 - tau_safe)
+        return torch.where(s_score <= tau_safe, low, high).clamp(0.0, 1.0)
+
+    def _smooth_prob(self, s_score: torch.Tensor, tau: torch.Tensor) -> torch.Tensor:
+        # Scale sigmoid temperature with tau so p_smooth remains well-calibrated as pred sharpens
+        t_eff = torch.clamp(0.35 * tau, min=0.01, max=self.t_smooth)
+        return torch.sigmoid((s_score - tau) / t_eff)
+
+    @torch.no_grad()
+    def _update_tau_ema(self, s_rest: torch.Tensor, pair_vm: torch.Tensor) -> None:
+        m = float(getattr(self, "tau_ema_momentum", 0.0))
+        if not self.training or m <= 0.0 or self.target_ratio <= 1.0:
+            return
+        valid_s = s_rest[pair_vm]
+        has_valid = valid_s.numel() > 0
+        q_prob = 1.0 - 1.0 / float(self.target_ratio)
+        lo, hi = self.tau_clamp
+        if has_valid:
+            q_local = torch.quantile(valid_s.float(), q_prob).clamp(lo, hi)
+        else:
+            q_local = self.tau.float().clone()
+
+        is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+        if is_dist:
+            q_sync = q_local.to(device=self.tau.device, dtype=torch.float32)
+            torch.distributed.all_reduce(q_sync, op=torch.distributed.ReduceOp.AVG)
+            q_val = q_sync.clamp(lo, hi)
+        else:
+            q_val = q_local.to(device=self.tau.device, dtype=torch.float32)
+
+        self.tau.mul_(1.0 - m).add_(m * q_val).clamp_(lo, hi)
+
+    def forward_detailed(
+        self,
+        h: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+        tau_override: float | torch.Tensor | None = None,
+        *,
+        y_target: torch.Tensor | None = None,
+    ) -> RouterOutput:
+        """Compute momentum-surprise scores, self-supervised MSE aux_loss, and debounced boundaries."""
+        if y_target is None:
+            raise ValueError("MomentumSurpriseRouter.forward_detailed requires y_target (Y^(l)).")
+        B, T, _ = h.shape
+        device = h.device
+        device_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+        vm = (
+            torch.ones(B, T, device=device, dtype=torch.bool)
+            if valid_mask is None
+            else valid_mask.to(device=device, dtype=torch.bool)
+        )
+        tau_val = self._resolve_tau(tau_override, device=device)
+
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            h_f = h.float()
+            ones0 = torch.ones(B, 1, device=device, dtype=torch.float32)
+            if T > 1:
+                y_hat = self.pred(h_f[:, :-1])  # (B, T-1, d)
+                y_tgt = y_target.detach().float()[:, 1:]  # (B, T-1, d)
+                pair_vm = vm[:, :-1] & vm[:, 1:]
+                sq_err = (y_hat - y_tgt).square().mean(dim=-1)
+                w = pair_vm.float()
+                denom = w.sum()
+                aux_loss = (
+                    (sq_err * w).sum() / denom
+                    if float(denom.item()) > 0.0
+                    else y_hat.sum() * 0.0
+                )
+
+                yh_det = y_hat.detach()
+                yh_n = yh_det / (yh_det.norm(p=2, dim=-1, keepdim=True) + self.eps)
+                yt_n = y_tgt / (y_tgt.norm(p=2, dim=-1, keepdim=True) + self.eps)
+                cos_sim = (yh_n * yt_n).sum(dim=-1)
+                s_rest = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
+                s_score = torch.cat([ones0, s_rest], dim=1)
+
+                p_ratio_rest = self._compute_ratio_prob(s_rest, tau_val, self.t_ratio)
+                p_smooth_rest = self._smooth_prob(s_rest, tau_val)
+                p_ratio = torch.cat([ones0, p_ratio_rest], dim=1)
+                p_smooth = torch.cat([ones0, p_smooth_rest], dim=1)
+
+                b_raw = (s_score >= tau_val) & vm
+                b = apply_causal_min_dt(b_raw, vm, self.min_chunk_dt)
+
+                # Update tau AFTER computing boundaries so forward never leaks current-batch future stats
+                if tau_override is None:
+                    self._update_tau_ema(s_rest, pair_vm)
+            else:
+                aux_loss = self.pred(h_f).sum() * 0.0
+                s_score = ones0
+                p_ratio = ones0
+                p_smooth = ones0
+                b = vm.clone()
+
+            vm_f = vm.float()
+            s_masked = s_score * vm_f
+            p_ratio = p_ratio * vm_f
+            p_smooth = p_smooth * vm_f
+
+        return RouterOutput(
+            s_cos=s_masked,
+            p_ratio=p_ratio,
+            p_smooth=p_smooth,
+            b=b,
+            tau=tau_val.detach(),
+            aux_loss=aux_loss,
+        )
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+        *,
+        y_target: torch.Tensor | None = None,
+        tau_override: float | torch.Tensor | None = None,
+        return_details: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | RouterOutput:
+        out = self.forward_detailed(
+            h, valid_mask=valid_mask, tau_override=tau_override, y_target=y_target
+        )
+        if return_details:
+            return out
+        return out.p_smooth, out.b
+
+    def step(
+        self,
+        h_t: torch.Tensor,
+        prev_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        y_t: torch.Tensor | None = None,
+        tau_override: float | torch.Tensor | None = None,
+        return_details: bool = False,
+    ):
+        """Single-step online momentum-surprise routing matching parallel forward_detailed bit-for-bit."""
+        B = h_t.size(0)
+        device = h_t.device
+        device_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+        tau_eval = self._resolve_tau(tau_override, device=device)
+
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            h_f = h_t.float()
+            if prev_state is None:
+                s_t = torch.ones(B, device=device, dtype=torch.float32)
+                p_ratio_t = torch.ones(B, device=device, dtype=torch.float32)
+                p_smooth_t = torch.ones(B, device=device, dtype=torch.float32)
+                b_t = torch.ones(B, device=device, dtype=torch.bool)
+                since_last_out = torch.zeros(B, device=device, dtype=torch.long)
+            else:
+                if y_t is None:
+                    raise ValueError("MomentumSurpriseRouter.step requires y_t for t >= 1.")
+                h_prev, since_last = prev_state
+                y_hat_t = self.pred(h_prev.to(device=device, dtype=torch.float32))
+                y_f = y_t.detach().float()
+                yh_n = y_hat_t / (y_hat_t.norm(p=2, dim=-1, keepdim=True) + self.eps)
+                yt_n = y_f / (y_f.norm(p=2, dim=-1, keepdim=True) + self.eps)
+                cos_sim = (yh_n * yt_n).sum(dim=-1)
+                s_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
+                since_last_next = since_last.to(device=device, dtype=torch.long) + 1
+                b_t = (s_t >= tau_eval) & (since_last_next >= int(self.min_chunk_dt))
+                since_last_out = torch.where(b_t, torch.zeros_like(since_last_next), since_last_next)
+                p_ratio_t = self._compute_ratio_prob(s_t, tau_eval, self.t_ratio)
+                p_smooth_t = self._smooth_prob(s_t, tau_eval)
+            next_state = (h_f.detach(), since_last_out)
+
+        if return_details:
+            return s_t, p_ratio_t, p_smooth_t, b_t, next_state
+        return p_smooth_t, b_t, next_state
 
 
 @dataclass
@@ -917,12 +1251,18 @@ class DynamicChunkStage(nn.Module):
         t_ratio: float = 0.10,
         t_smooth: float = 0.25,
         ratio_prob_mode: str = "piecewise_linear",
+        router_type: str = "cosine",
+        min_chunk_dt: int = 1,
+        surprise_hidden_dim: int | None = None,
+        tau_ema_momentum: float = 0.02,
+        tau_clamp: tuple[float, float] = (0.002, 0.90),
     ):
         super().__init__()
         self.level = int(level)
         self.d_model = int(d_model)
         self.d_prev = int(d_prev)
         self.target_ratio = float(target_ratio)
+        self.router_type = str(router_type).lower()
 
         self.outer_encoder = OuterMambaEncoder(
             d_model=d_model,
@@ -936,13 +1276,31 @@ class DynamicChunkStage(nn.Module):
             chunk_size=chunk_size,
             mamba_backend=mamba_backend,
         )
-        self.router = CosineRouter(
-            d_model=d_model,
-            use_split_temp_sigmoid=use_split_temp_sigmoid,
-            t_ratio=t_ratio,
-            t_smooth=t_smooth,
-            ratio_prob_mode=ratio_prob_mode,
-        )
+        if self.router_type == "momentum_surprise":
+            self.router = MomentumSurpriseRouter(
+                d_model=d_model,
+                hidden_dim=surprise_hidden_dim,
+                use_split_temp_sigmoid=use_split_temp_sigmoid,
+                t_ratio=t_ratio,
+                t_smooth=t_smooth,
+                ratio_prob_mode=ratio_prob_mode,
+                min_chunk_dt=min_chunk_dt,
+                target_ratio=target_ratio,
+                tau_ema_momentum=tau_ema_momentum,
+                tau_clamp=tau_clamp,
+            )
+        elif self.router_type == "cosine":
+            self.router = CosineRouter(
+                d_model=d_model,
+                use_split_temp_sigmoid=use_split_temp_sigmoid,
+                t_ratio=t_ratio,
+                t_smooth=t_smooth,
+                ratio_prob_mode=ratio_prob_mode,
+            )
+        else:
+            raise ValueError(
+                f"Unsupported router_type={router_type!r}; expected 'cosine' or 'momentum_surprise'."
+            )
         self.duration_head = ScalarDurationHead(
             state_dim=d_model, action_dim=macro_action_dim, hidden_dim=duration_hidden_dim
         )
@@ -1131,7 +1489,9 @@ def _run_stage_pass1_for_calibration(
 
         a_prev_shifted = shift_prev_actions(a_emb_prev, T_prev)
         h_dense = stage.outer_encoder(y_dense, a_prev_shifted, valid_mask=vm_prev)
-        r_out = stage.router.forward_detailed(h_dense, valid_mask=vm_prev)
+        r_out = router_forward_detailed(
+            stage.router, h_dense, valid_mask=vm_prev, y_target=y_dense
+        )
 
         if T_prev > 1:
             valid_rest = vm_prev[:, 1:]
@@ -1178,8 +1538,9 @@ def _chunk_stage_streams_with_tau(
         vm_prev = cb["vm_prev"].to(device=device, dtype=torch.bool)
         B = y_dense.size(0)
 
-        b_dense = (s_cos >= tau_t) & vm_prev
-        b_dense[:, 0] = vm_prev[:, 0]
+        b_raw = (s_cos >= tau_t) & vm_prev
+        min_dt = int(getattr(model.get_dc_stage(level).router, "min_chunk_dt", 1))
+        b_dense = apply_causal_min_dt(b_raw, vm_prev, min_dt=min_dt)
 
         gathered = gather_and_pad(y_dense, h_dense, s_cos, b_dense, valid_mask=vm_prev)
         K_l = gathered.z_chk.size(1)

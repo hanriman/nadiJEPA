@@ -162,6 +162,7 @@ def _nadijepa_forward(self, batch, stage, cfg):
     alpha_dec = float(nadi_cfg.get("dechunk_weight", 1.0))
     alpha_ratio = float(nadi_cfg.get("ratio_weight", 0.02))
     alpha_dur = float(nadi_cfg.get("dur_weight", 0.05))
+    alpha_surp = float(nadi_cfg.get("surprise_weight", 0.5))
 
     total_loss = None
     ddp_zero_touch = None
@@ -240,8 +241,14 @@ def _nadijepa_forward(self, batch, stage, cfg):
             ratio_loss = output[f"ratio_loss{level_suffix}"]
             dur_loss = output[f"dur_loss{level_suffix}"]
             dechunk_loss = output[f"dechunk_loss{level_suffix}"]
+            surp_loss = output.get(f"surp_loss{level_suffix}", None)
 
             aux_loss = alpha_ratio * ratio_loss + alpha_dur * dur_loss
+            if surp_loss is not None and alpha_surp > 0.0:
+                aux_loss = aux_loss + alpha_surp * surp_loss
+            elif surp_loss is not None:
+                touch = _zero_touch_module(dc_stage.router, emb)
+                ddp_zero_touch = touch if ddp_zero_touch is None else ddp_zero_touch + touch
             if alpha_dec > 0.0:
                 aux_loss = aux_loss + alpha_dec * dechunk_loss
             else:
@@ -827,6 +834,40 @@ def create_world_model(cfg):
                         stage_cfg.get(
                             "ratio_prob_mode",
                             nadi_cfg.get("ratio_prob_mode", "piecewise_linear"),
+                        )
+                    ),
+                    router_type=str(
+                        stage_cfg.get(
+                            "router_type",
+                            nadi_cfg.get("router_type", "cosine"),
+                        )
+                    ),
+                    min_chunk_dt=int(
+                        stage_cfg.get(
+                            "min_chunk_dt",
+                            nadi_cfg.get("min_chunk_dt", 1),
+                        )
+                    ),
+                    surprise_hidden_dim=(
+                        int(stage_cfg["surprise_hidden_dim"])
+                        if stage_cfg.get("surprise_hidden_dim", None) is not None
+                        else (
+                            int(nadi_cfg["surprise_hidden_dim"])
+                            if nadi_cfg.get("surprise_hidden_dim", None) is not None
+                            else None
+                        )
+                    ),
+                    tau_ema_momentum=float(
+                        stage_cfg.get(
+                            "tau_ema_momentum",
+                            nadi_cfg.get("tau_ema_momentum", 0.02),
+                        )
+                    ),
+                    tau_clamp=tuple(
+                        float(x)
+                        for x in stage_cfg.get(
+                            "tau_clamp",
+                            nadi_cfg.get("threshold_clamp", (0.002, 0.90)),
                         )
                     ),
                 )
