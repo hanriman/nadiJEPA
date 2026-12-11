@@ -73,17 +73,21 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 
 ---
 
-## 3. Key Hyperparameters & Schedules (v2)
+## 3. Key Hyperparameters & Schedules (v3)
 
 ### Default NadiJEPA Loss Weights & Calibration
 | Term | Hydra Key | Default | Notes |
 | :--- | :--- | :---: | :--- |
+| Projector hidden norm | `level{l}.*.projector.norm` | `layernorm` | `LayerNorm(2048)` on all Arm 1b & Arm 6 encoders/predictors (`BatchNorm1d` kept on Arm 1a) |
+| Router architecture | `nadijepa.router_type` | `momentum_surprise` | Action-free $\hat{y}_t = \text{pred}(h_{t-1})$, angular score $\sin(\theta/2)$, causal `min_chunk_dt=2` at L2 (`1` at L3) |
 | Latent prediction $\mathcal{L}_{\text{pred}}^{(\ell)}$ | `level{l}.loss.embed.pred.weight` | `1.0` | Masked teacher-forced MSE over valid transitions |
 | Masked `SIGReg` $\lambda_{\text{sig}}$ | `level{l}.loss.embed.sigreg.weight` | `0.09` (`0.18` FourRoom) | `float32`, per-timestep masked DDP matching baseline `(T, B, D)` scale, `n_min=16` |
-| Bottleneck dechunker $\alpha_{\text{dec}}$ | `nadijepa.dechunk_weight` | `0.5` | Masked MSE vs `sg[Y^(l)]` (rebalanced from `1.0` in v2) |
-| Compression ratio $\alpha_{\text{ratio}}$ | `nadijepa.ratio_weight` | `0.15` | `float32` DDP-global count-synced H-Net ratio loss ($N_\ell = 2.0$, piecewise-linear `p_ratio` ramp) |
-| Router threshold calibration | `nadijepa.calibrate_thresholds` | `true` | Clamped sequential outer-to-inner calibration (`calibration_clips=1024`, `threshold_clamp=[0.25, 0.75]`, `recalibrate_epoch=1`, `recalibrate_step=null`) |
-| Split-temperature router | `nadijepa.use_split_temp_sigmoid` | `true` | Non-saturating piecewise-linear `p_ratio` for $\mathcal{L}_{\text{ratio}}$ (`ratio_prob_mode: piecewise_linear`; legacy `"sigmoid"` fallback on v1 ckpts); `t_smooth=0.25` sigmoid for EMA + STE |
+| Bottleneck dechunker $\alpha_{\text{dec}}$ | `nadijepa.dechunk_weight` | `0.5` | Masked MSE vs `sg[Y^(l)]` |
+| Momentum surprise $\alpha_{\text{surp}}$ | `nadijepa.surprise_weight` | `0.5` | Self-supervised MSE of $\hat{y}_t = \text{pred}(h_{t-1})$ vs `sg[Y_t^(l)]` |
+| Compression ratio $\alpha_{\text{ratio}}$ | `nadijepa.ratio_weight` | `0.15` | `float32` DDP-global count-synced H-Net ratio loss ($N_2 = 3.0$, $N_3 = 2.0$, piecewise-linear `p_ratio` ramp) |
+| Router threshold calibration | `nadijepa.calibrate_thresholds` | `true` | Step-0 / Ep-1 quantile calibration + DDP-synced EMA tracker (`tau_ema_momentum=0.02`, `threshold_clamp=[0.01, 0.90]`) |
+| Split-temperature router | `nadijepa.use_split_temp_sigmoid` | `true` | Non-saturating piecewise-linear `p_ratio` (`ratio_prob_mode: piecewise_linear`); `tau`-adaptive smooth sigmoid for EMA + STE |
+| Action pooler readout | `level{l}.action_encoder.final_ln` | `false` | Pre-output `LayerNorm(d_model)` + 4-DOF unconstrained linear `out_proj` for variable-`dt` chunks |
 | Log-duration head $\alpha_{\text{dur}}$ | `nadijepa.dur_weight` | `0.05` | Masked Smooth-L1 ($\beta=0.2$) in log-duration space |
 | Optional SADL supply guard | `level{l}.sadl.enabled` | `false` (`weight: 0.01`) | Enable only if `erank_min` shows collapse |
 
@@ -154,7 +158,7 @@ CUDA_VISIBLE_DEVICES=0 uv run python eval.py --config-name pusht_nadijepa_l2 hyd
 ```
 
 ### Compute Telemetry (`planning_compute.json`)
-Logs `level`, `horizon`, `num_samples`, `n_iters`, `wall_clock`, `wall_clock_per_env`, `hit_max_iters`, `predictor_calls`, `estimated_tflops`, and `highest_replan_level`.
+Logs `level`, `horizon`, `num_samples`, `n_iters`, `wall_clock`, `wall_clock_per_env`, `hit_max_iters`, `predictor_calls`, `estimated_tflops`, `highest_replan_level`, and upper-level `wake_reason` (`init`, `router`, `sched`, `surprise`, `every_step`, `horizon_decay`). NadiJEPA v3 eval configs also set `min_sched_steps: 2` and `sched_slack: 1` so `sched_fired` acts as a safety timeout rather than overriding the router.
 
 ---
 
@@ -176,4 +180,4 @@ uv run python scripts/probe_latents.py \
 2. **`open_loop_rollout`:** Level-1 rollout `mse` / `nmse` for `h = 1..20` plus `mean_nmse` (including `2 -> 1` AdaLN conditioning when enabled).
 3. **`goal_monotonicity`:** Per-level Pearson $r$ and Spearman $\rho$ across $\Delta t \in \{5, 15, 30, 50, 75\}$ raw steps.
 4. **`gd_landscape_audit`:** `cost_gt_mean`, `gd_final_mean`, `init_grad_norm_mean`, `gt_planned_cosine_mean` (`SDPBackend.MATH`), `hit_max_iters_fraction`, and `total_tflops`.
-5. **`nadijepa_boundaries`:** Boundary rate $F_\ell$, calibrated threshold $\tau_\ell$, chunk duration $\Delta t_k^{(\ell)}$ histogram, Push-T `contact_alignment`, and FourRoom `distractor_teleport_immunity`.
+5. **`nadijepa_boundaries`:** Boundary rate $F_\ell$, calibrated/EMA threshold $\tau_\ell$, chunk duration $\Delta t_k^{(\ell)}$ histogram + `dt1_fraction`/`dt_2_to_5_fraction`/`dt_ge_10_fraction`, scale-invariant **`motion_alignment`** (`F(moving/pause/straight/turn/stop_start)`, `turn_over_straight_ratio`, `moving_chunks` vs. `pause_chunks`, `speed_score_spearman`), Push-T `contact_alignment`, and FourRoom `distractor_teleport_immunity`. (`notebook_runner.py` flags `WARNING` on `dt1 > 65%` or anti-aligned `sel < 1.0×` via `router_motion_l2`.)

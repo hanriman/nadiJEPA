@@ -178,3 +178,25 @@ Full empirical results and chronological context are logged in [EXPERIMENT_LOG.m
 
 #### 9.4 Push-T Official Baseline Reproduction & Physics/Renderer Audit (**VERIFIED — No Fix Needed**)
 - Verified across all 3 official `pusht_hjepa_l2` seeds (`34.7 ± 2.7%` vs. paper `45.3 ± 1.3%`) and local `sketchs/check_pusht_env.py`: `pymunk 7.4.0` + `cv2 5.1.0` replays `20/20` (`100.0%`) GT expert trajectories to `0.122 px` / `0.0014 rad` (matching `pymunk 7.2.0` + `cv2 4.11.0`'s `20/20`, `0.060 px` / `0.0003 rad`), live-vs-saved ViT cosine similarity is `0.9980` (L1) / `0.9983` (L2), official checkpoints already use `transformers 5.x`, and FourRoom (`stable_worldmodel/envs/four_room/env.py`) uses a pure-NumPy renderer (immune to package drift). Kept `uv.lock` locked across all arms for fair apples-to-apples comparisons.
+
+---
+
+### 10. FourRoom-Mini v2 Forensic Audit (`2026-12-11`) & NadiJEPA v3 Fixes (`ca1d99a`, `d853e59`, `d4befb2`)
+
+Even with v2 Fixes 1–3 eliminating total router saturation collapse (`F = 0.523 / 0.588` vs. `0.835`), completing `fourroommini_6_nadijepa_l2` (seed `42`, `250k` transitions, `7` ep, `5.4h` on Kaggle `T4 x2` → **`24.0%`**, `399.5 TFLOPs/ep`) exposed **4 structural bottlenecks** in continuous control. All 4 were reproduced on CPU and fixed in **v3**:
+
+#### 10.1 1st-Order `CosineRouter` Fires on Motion, Merges on Pauses (**FIXED in v3**)
+- **Direct evidence (`probe_xray_n50.json`, 1,852 chunks):** Even at mean `F = 0.588`, **`80.1%` (`1,483`)** of chunks had `dt = 1` alongside a `dt = 10..40` stall tail (`21` chunks, `35×` more than an i.i.d. coin flip). Controlled CPU experiments proved raw $\cos(q_t, k_{t-1})$ peaks on smooth straight motion (`0.0522`), drops on wall collisions (`0.0016`) and pauses (`0.0001`), yielding anti-aligned turn selectivity (`TURN/STRAIGHT = 0.80×`). Adding an anti-burst loss merely creates a blind fixed-period metronome (`0.50–0.75×`).
+- **v3 Fix (`d853e59`, `d4befb2`):** Replaced default routing with **`MomentumSurpriseRouter`** (`router_type: momentum_surprise`, `surprise_weight: 0.5`): predicts next slow state $\hat{y}_t = \text{pred}(h_{t-1})$ without peeking at $a_{t-1}$, routes on **linear angular distance** $\sin(\theta/2) = \sqrt{0.5(1 - \cos)}$ (preventing quadratic `0.005` floor collapse), applies causal cooldown `min_chunk_dt = 2` (`dt=1 = 0%`), and tracks `tau` smoothly via DDP-synced EMA quantiles (`target_ratio: 3.0` on L2, `threshold_clamp: [0.01, 0.90]`).
+
+#### 10.2 `BatchNorm1d(2048)` Eval-Mode Explosion Under `SIGReg` (**FIXED in v3**)
+- **Direct evidence (`metrics.csv`, Epochs 1–7):** While `tr_loss` dropped smoothly (`2.306 → 0.953`), `val_p1` exploded in `eval()` across Epochs 1–6 (`732.6 → 903.6 → 327.0 → 285.9 → 15.3 → 9.75 → 0.0206`, `d_std = 31.77`, `val_erank = 1.3`, and a `20.6×` train/val `SIGReg` mismatch at Ep 7), forcing `[recal_epoch1]` onto the `0.25` floor.
+- **v3 Fix (`d853e59`):** Added configurable `projector.norm: batchnorm | layernorm | none` to `build_projector()` and enabled **`LayerNorm(2048)`** across all 8 variable-clip Arm 1b & Arm 6 configs (leaving the final `192`-d linear layer unconstrained for `SIGReg`, zero train/eval drift, official Arm 1a untouched).
+
+#### 10.3 `CausalSegmentActionPooler` `LayerNorm(4)` 2-DOF Sphere Bottleneck (**FIXED in v3**)
+- **Direct evidence (`stress_test_real_fourroom.py`, 300 real FourRoom variable-`dt` chunks):** Post-output `LayerNorm(4)` projects 4D macro-actions onto a 2-DOF sphere $S^2$, erasing magnitude/duration cues: `ScalarDurationHead` `R² = +0.527` (`MAE = 0.63`) and `P^(2)` NMSE = `0.1203` vs. `R² = +0.975` (`MAE = 0.16`) and NMSE = `0.0874` without post-output `LayerNorm(4)`.
+- **v3 Fix (`d4befb2`):** Added `final_ln: false` (normalizing the `d_model` hidden representation via `pre_out_ln` *before* `out_proj`) across all 4 NadiJEPA train configs, retaining all 4 DOF while staying $O(1)$-bounded for GD planning.
+
+#### 10.4 Planner `sched_fired` Hijacking `98.1%` of Ticks & Blind X-Ray Metrics (**FIXED in v3**)
+- **Direct evidence:** With `dt = 1` chunks setting `tau_plan = 1`, `sched_fired = elapsed >= max(1, tau_plan)` overrode the router on **`2,061 / 2,100` (`98.1%`)** ticks (`399.5 TFLOPs/ep`), while X-Ray only checked global `F`.
+- **v3 Fix (`ca1d99a`, `d853e59`):** Added `nadi_plan.min_sched_steps=2` and `sched_slack=1` plus per-solve `wake_reason` logging in `nadi_solver.py`, and added per-regime `motion_alignment` (`F(move/pause/turn/straight)`, `mov_dt1%`, `speed_rho`) + `router_motion_l2` health flags in `scripts/probe_latents.py` / `notebook_runner.py`. On a real-`FourRoomDistractors-v0` state-MLP closed-loop check, L2 wakeups dropped `98.1% → 43.9%` (`55%` router-driven) with `50.0%` vs. `0.0%` cross-room success at `H_2 = 10`.
