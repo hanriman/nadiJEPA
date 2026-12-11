@@ -32,7 +32,8 @@ uv sync --python 3.11 --extra train --extra env --group dev
 uv run pytest tests/ -v
 ```
 
-### Turnkey Per-Arm Cloud Notebooks (32 Total, Numbered `01`–`12` in Run Order)
+### Turnkey Cloud Notebooks (34 Total)
+- **Kaggle `T4 x2` — End-to-End Small-Dataset Tests (`notebooks/kaggle/test/`):** Single-notebook `Train → Eval → X-Ray → Zip` pipelines producing one downloadable `*_artifacts.zip` in `/kaggle/working/` ([`fourroom_mini_e2e.ipynb`](notebooks/kaggle/test/fourroom_mini_e2e.ipynb) for `fourroom_mini` `250k`, and [`pusht5k_e2e.ipynb`](notebooks/kaggle/test/pusht5k_e2e.ipynb) for `Hanifanrn/pusht-5k` with configurable `TOTAL_TRANSITIONS` sub-capping).
 - **Kaggle `T4 x2` — Official FourRoom Distractors (Split `train/` & `eval/`):**
   - **Training (8 trainable arms):** [`notebooks/kaggle/fourroom/train/`](notebooks/kaggle/fourroom/train/) (`01`, `03`, `05`, `06`, `08`–`11`; 11h graceful commit pause + multi-session resume via `RESUME_MODE = "require"` with automatic `/kaggle/input` discovery)
   - **Evaluation (all 12 arms, incl. official pretrained `04`/`07`/`12` & eval-only `02`):** [`notebooks/kaggle/fourroom/eval/`](notebooks/kaggle/fourroom/eval/) (start with [`eval/04_baseline_l2.ipynb`](notebooks/kaggle/fourroom/eval/04_baseline_l2.ipynb) or [`train/01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/train/01_nadijepa_l2.ipynb) → [`eval/01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/eval/01_nadijepa_l2.ipynb))

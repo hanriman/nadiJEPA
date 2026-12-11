@@ -1,10 +1,11 @@
-"""Deterministically generate all 32 per-arm NadiJEPA notebooks:
+"""Deterministically generate all 34 NadiJEPA notebooks:
 - 12 Colab Push-T notebooks under `notebooks/colab/pusht/`
 - 8 Kaggle FourRoom training notebooks under `notebooks/kaggle/fourroom/train/` (trainable arms only; official baselines use pretrained checkpoints in `eval/`)
 - 12 Kaggle FourRoom evaluation notebooks under `notebooks/kaggle/fourroom/eval/`
+- 2 Kaggle end-to-end mini/small test notebooks under `notebooks/kaggle/test/` (`Train -> Eval -> X-Ray -> Zip`)
 
 Usage:
-    python scripts/generate_notebooks.py           # Generate / overwrite all 32 notebooks
+    python scripts/generate_notebooks.py           # Generate / overwrite all 34 notebooks
     python scripts/generate_notebooks.py --check   # Verify checked-in notebooks match generator output
 """
 
@@ -747,6 +748,219 @@ ZIP_PATH = runner.package_and_summarize(
     return nb
 
 
+KAGGLE_TEST_SPECS: tuple[dict[str, object], ...] = (
+    {
+        "filename": "fourroom_mini_e2e.ipynb",
+        "title": "FourRoom Mini End-to-End Test (Train -> Eval -> X-Ray -> Zip)",
+        "description": (
+            "Single-notebook Kaggle `T4 x2` end-to-end validation on **FourRoom Mini** (`250k` transitions by default), "
+            "running training, 50-task planning evaluation, 40-episode Latent X-Ray, and lean `.zip` packaging in one commit."
+        ),
+        "env": "fourroom",
+        "arm": "6_nadijepa_l2",
+        "dataset_mode": "fourroom_mini",
+        "dataset_options_comment": '"fourroom_mini" (250k transitions) | "fourroom_full" (1M)',
+        "total_transitions": 250_000,
+        "transitions_comment": "250_000 (FourRoom Mini default) | 50_000 (micro E2E) | None (env default)",
+        "max_epochs": 7,
+        "epochs_comment": "7 (FourRoom Mini standard) | 2 (quick E2E smoke test)",
+        "clip_start_stride": 2,
+        "stride_comment": "2 (FourRoom Mini denser sampling) | 3 (faster) | 1 (dense T1=7)",
+        "download_desc": "Download FourRoom Distractors dataset & eval suite",
+    },
+    {
+        "filename": "pusht5k_e2e.ipynb",
+        "title": "Push-T 5k End-to-End Test (Train -> Eval -> X-Ray -> Zip)",
+        "description": (
+            "Single-notebook Kaggle `T4 x2` end-to-end validation on **`Hanifanrn/pusht-5k`** "
+            "(sub-capped via `TOTAL_TRANSITIONS = 250_000` by default for fast single-commit turnaround, "
+            "or set e.g. `10_000` / `None` for full `pusht-5k`), outputting one downloadable `*_artifacts.zip`."
+        ),
+        "env": "pusht",
+        "arm": "6_nadijepa_l2",
+        "dataset_mode": "pusht5k",
+        "dataset_options_comment": '"pusht5k" (Hanifanrn/pusht-5k small Push-T) | "pusht_full"',
+        "total_transitions": 250_000,
+        "transitions_comment": "250_000 (sub-cap for fast 1-commit E2E) | 10_000 (10k micro-test) | None (full pusht-5k)",
+        "max_epochs": 5,
+        "epochs_comment": "5 (fast E2E) | 9 (full Push-T schedule)",
+        "clip_start_stride": 3,
+        "stride_comment": "3 (Option A: T1=16) | 1 (dense T1=7)",
+        "download_desc": "Download public Push-T 5k dataset & 50-task eval trajectories",
+    },
+)
+
+
+def _kaggle_test_config_source(cfg: dict[str, object]) -> str:
+    lines = [
+        f"# === Cell 1: Session Start & End-to-End Configuration — {cfg['title']} ===",
+        "import datetime",
+        "import time",
+        "from pathlib import Path",
+        "",
+        "NOTEBOOK_START_TIME = time.time()",
+        "NOTEBOOK_START_STR = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')",
+        "print(f'=== Kaggle E2E Test Session Started: {NOTEBOOK_START_STR} ===')",
+        "",
+        'REPO_URL = "https://github.com/hanriman/nadiJEPA.git"',
+        'REPO_BRANCH = "main"',
+        "",
+        "# Target Environment, Model Arm & Small Dataset",
+        f'ENV = "{cfg["env"]}"                  # "fourroom" | "pusht"',
+        f'ARM = "{cfg["arm"]}"          # "6_nadijepa_l2" | "1b_varclip_l2" | any arm in ARM_SPECS[ENV]',
+        "SEED = 42                      # 42 | 43 | 44",
+        f'DATASET_MODE = "{cfg["dataset_mode"]}" # {cfg["dataset_options_comment"]}',
+        f"TOTAL_TRANSITIONS = {cfg['total_transitions']!r}     # {cfg['transitions_comment']}",
+        "",
+        "# Training Schedule (fits inside 1 Kaggle commit with margin for Eval + X-Ray + Zip)",
+        f"MAX_EPOCHS = {cfg['max_epochs']}                 # {cfg['epochs_comment']}",
+        'TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 50 for a ~1-min smoke test)',
+        'VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 for a quick test)',
+        f"CLIP_START_STRIDE = {cfg['clip_start_stride']}          # {cfg['stride_comment']}",
+        "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (64/GPU x 2 T4s = 128)",
+        "",
+        "# Multi-Session Safeguards & Eval / X-Ray Controls",
+        "SKIP_TRAINING = False          # True = skip training & evaluate restored checkpoint",
+        'RESUME_MODE = "fresh"          # "fresh" | "require" (auto-discovers attached Kaggle input)',
+        "RESUME_EVERY_N_MINUTES = 15    # Periodic full-state resume checkpoint interval in minutes",
+        "MAX_SESSION_MINUTES = 540      # 9h training cap so Eval + X-Ray + Zip finish under Kaggle's 12h limit",
+        "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (keeps MAX_EPOCHS LR curve intact)",
+        "SESSION_XRAY_EPISODES = 16     # Interim Tier A X-Ray if paused before completion (0 = off)",
+        "SESSION_EVAL_TASKS = 2         # Interim Tier B eval if paused before completion (0 = off)",
+        "EVAL_NUM_TASKS = 50            # 50 (full benchmark) | 20 | 2 (quick test)",
+        "THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in [0.8, 1.25] (only used for NadiJEPA arms)",
+        "PROBE_MAX_EPISODES = 40        # Validation episodes for Offline Latent X-Ray: 40 (full) | 8 (quick test)",
+        "",
+        "RUN_PREFLIGHT_TESTS = True     # Run pytest suite before downloading data",
+        "USE_WANDB = False",
+    ]
+    return "\n".join(lines)
+
+
+def _kaggle_test_setup_source() -> str:
+    return '''# === Cell 2: Clone Repo, Setup `uv` & Initialize End-to-End Runner ===
+import subprocess
+import sys
+
+IS_KAGGLE = Path("/kaggle/working").exists()
+WORK_ROOT = Path("/kaggle/working") if IS_KAGGLE else Path.cwd() / "_kaggle_local"
+WORK_ROOT.mkdir(parents=True, exist_ok=True)
+# Keep repo + ~6 GB .venv in ephemeral /tmp on Kaggle so they are NOT committed into /kaggle/working output
+REPO_DIR = Path("/tmp/nadiJEPA") if IS_KAGGLE else WORK_ROOT / "nadiJEPA"
+
+if not (REPO_DIR / ".git").exists():
+    subprocess.run(["git", "clone", "--branch", REPO_BRANCH, REPO_URL, str(REPO_DIR)], check=True)
+else:
+    subprocess.run(["git", "fetch", "origin", REPO_BRANCH], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "checkout", REPO_BRANCH], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "pull", "--ff-only", "origin", REPO_BRANCH], cwd=REPO_DIR, check=True)
+
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+
+from scripts.notebook_runner import ExperimentRunner
+
+runner = ExperimentRunner(
+    platform="kaggle",
+    mode="full",
+    env=ENV,
+    arm=ARM,
+    repo_dir=REPO_DIR,
+    seed=SEED,
+    dataset_mode=DATASET_MODE,
+    total_transitions=TOTAL_TRANSITIONS,
+    max_epochs=MAX_EPOCHS,
+    train_steps_per_epoch=TRAIN_STEPS_PER_EPOCH,
+    val_steps_per_epoch=VAL_STEPS_PER_EPOCH,
+    clip_start_stride=CLIP_START_STRIDE,
+    global_batch_size=GLOBAL_BATCH_SIZE,
+    skip_training=SKIP_TRAINING,
+    resume_mode=RESUME_MODE,
+    resume_every_n_minutes=RESUME_EVERY_N_MINUTES,
+    max_session_minutes=MAX_SESSION_MINUTES,
+    max_session_epochs=MAX_SESSION_EPOCHS,
+    session_xray_episodes=SESSION_XRAY_EPISODES,
+    session_eval_tasks=SESSION_EVAL_TASKS,
+    eval_num_tasks=EVAL_NUM_TASKS,
+    threshold_multiplier=THRESHOLD_MULTIPLIER,
+    probe_max_episodes=PROBE_MAX_EPISODES,
+    run_preflight_tests=RUN_PREFLIGHT_TESTS,
+    use_wandb=USE_WANDB,
+)
+runner.setup_env()'''
+
+
+def build_kaggle_test_notebook(cfg: dict[str, object]) -> nbf.NotebookNode:
+    nb = nbf.v4.new_notebook()
+    nb.metadata = {
+        "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+        "language_info": {"name": "python", "version": "3.11"},
+    }
+    stem = Path(str(cfg["filename"])).stem
+    prefix = f"kaggle_test_{stem}"
+    cells = [
+        _md_cell(
+            f"{prefix}_md",
+            f"""# NadiJEPA (Kaggle `T4 x2` E2E Test) — {cfg['title']}
+
+{cfg['description']}
+
+> **All-in-One Kaggle Workflow ("Save & Run All"):** Select **Accelerator: GPU T4 x2** and **Internet: On** (zero tokens or secrets required).
+> - **One Downloadable Output:** Cell 10 writes a single lean `*_artifacts.zip` directly into `/kaggle/working/` containing checkpoints, TensorBoard/CSV logs, `eval/` results, and `xray/` reports (excluding heavy `*_epoch_*_object.ckpt` and `lightning_resume/*` files).
+> - **9h+3h Margin:** Training uses `MAX_SESSION_MINUTES = 540` (9h) so Planning Eval, Latent X-Ray, and `.zip` packaging fit cleanly under Kaggle's 12h commit timeout. If training pauses early, attach the commit output under **Add Input** and re-run with `RESUME_MODE = "require"`.
+
+### Notebook Flow
+1. **Cell 1 *(Edit Here)*:** Environment, arm, small dataset (`DATASET_MODE` / `TOTAL_TRANSITIONS`), epochs/stride, and eval/X-Ray counts.
+2. **Cell 2:** Clone/update repo, setup `uv` Python 3.11, and initialize `ExperimentRunner(..., mode="full")`.
+3. **Cell 3:** Validate resume state & restore any attached Kaggle input (`runner.validate_resume_state()` + `runner.restore_kaggle_input()`).
+4. **Cell 4:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).
+5. **Cell 5:** {cfg['download_desc']} (`runner.download_data()`).
+6. **Cell 6:** Train on `T4 x2` DDP with live scalar polling and 15-min resume checkpoints (`runner.train()`).
+7. **Cell 7:** Post-session diagnostics (runs Tier A+B only if paused early; auto-skipped when training completes).
+8. **Cell 8:** Full Planning Evaluation (`runner.run_eval()`).
+9. **Cell 9:** Offline Latent X-Ray (`runner.run_xray()`).
+10. **Cell 10:** Package lean `*_artifacts.zip` to `/kaggle/working/` & print session timing summary.""",
+        ),
+        _code_cell(f"{prefix}_c1", _kaggle_test_config_source(cfg)),
+        _code_cell(f"{prefix}_c2", _kaggle_test_setup_source()),
+        _code_cell(
+            f"{prefix}_c3_validate",
+            "# === Cell 3: Validate Resume State & Restore Kaggle Input ===\nrunner.validate_resume_state()\nrunner.restore_kaggle_input()",
+        ),
+        _code_cell(
+            f"{prefix}_c4_pytest",
+            "# === Cell 4: Pre-Flight pytest Gate ===\nrunner.run_preflight_tests()",
+        ),
+        _code_cell(
+            f"{prefix}_c5_download",
+            f"# === Cell 5: {cfg['download_desc']} ===\nrunner.download_data()",
+        ),
+        _code_cell(f"{prefix}_c6_train", "# === Cell 6: Train on T4 x2 DDP ===\nrunner.train()"),
+        _code_cell(
+            f"{prefix}_c7_diag",
+            "# === Cell 7: Post-Session Diagnostics (Paused Runs Only) ===\nSESSION_DIAG = runner.run_session_diagnostics()",
+        ),
+        _code_cell(
+            f"{prefix}_c8_eval",
+            "# === Cell 8: Planning Evaluation ===\nCKPT_PATH, EVAL_OUT_DIR = runner.run_eval()",
+        ),
+        _code_cell(
+            f"{prefix}_c9_xray",
+            "# === Cell 9: Offline Latent X-Ray ===\nXRAY_OUT = runner.run_xray(ckpt_path=CKPT_PATH, eval_out_dir=EVAL_OUT_DIR)",
+        ),
+        _code_cell(
+            f"{prefix}_c10_zip",
+            """# === Cell 10: Package Lean Artifact `.zip` & Timing Summary ===
+ZIP_PATH = runner.package_and_summarize(
+    session_start_time=NOTEBOOK_START_TIME,
+    session_start_str=NOTEBOOK_START_STR,
+)""",
+        ),
+    ]
+    nb.cells = cells
+    return nb
+
+
 def generate_all_notebooks(*, check: bool = False) -> list[Path]:
     targets: list[tuple[Path, nbf.NotebookNode]] = []
     for arm in ARM_ORDER:
@@ -767,6 +981,11 @@ def generate_all_notebooks(*, check: bool = False) -> list[Path]:
         targets.append(
             (REPO_ROOT / "notebooks" / "kaggle" / "fourroom" / "eval" / kaggle_spec.notebook_filename, kaggle_eval_nb)
         )
+
+    for test_cfg in KAGGLE_TEST_SPECS:
+        kaggle_test_nb = build_kaggle_test_notebook(test_cfg)
+        nbf.validate(kaggle_test_nb)
+        targets.append((REPO_ROOT / "notebooks" / "kaggle" / "test" / str(test_cfg["filename"]), kaggle_test_nb))
 
     mismatches: list[Path] = []
     written: list[Path] = []
@@ -793,13 +1012,13 @@ def generate_all_notebooks(*, check: bool = False) -> list[Path]:
     else:
         print(
             f"Generated {len(written)} notebooks "
-            "(12 Colab Push-T + 8 Kaggle FourRoom train + 12 Kaggle FourRoom eval)."
+            "(12 Colab Push-T + 8 Kaggle FourRoom train + 12 Kaggle FourRoom eval + 2 Kaggle E2E test)."
         )
     return [p for p, _ in targets]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate or verify all 32 per-arm NadiJEPA notebooks.")
+    parser = argparse.ArgumentParser(description="Generate or verify all 34 NadiJEPA notebooks.")
     parser.add_argument("--check", action="store_true", help="Exit non-zero if any notebook differs from generator output.")
     args = parser.parse_args()
     generate_all_notebooks(check=args.check)

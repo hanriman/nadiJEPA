@@ -678,6 +678,7 @@ class ExperimentRunner:
         repo_dir: Path,
         seed: int = 42,
         dataset_mode: str | None = None,
+        total_transitions: int | None = None,
         train_from_scratch: bool = False,
         max_epochs: int | None = None,
         train_steps_per_epoch: str | int | None = "all",
@@ -765,6 +766,22 @@ class ExperimentRunner:
                     f"Invalid DATASET_MODE={self.dataset_mode!r}; expected 'fourroom_full' or 'fourroom_mini'."
                 )
             self.val_h5_name = "fourroom_tp35_d1_val.h5"
+
+        if total_transitions is not None:
+            if int(total_transitions) <= 0:
+                raise ValueError(f"total_transitions must be positive, got {total_transitions!r}")
+            self.total_transitions: int | None = int(total_transitions)
+            self._custom_total_transitions = not (
+                self.env == "fourroom"
+                and self.dataset_mode == "fourroom_mini"
+                and self.total_transitions == self.FOURROOM_MINI_TRANSITIONS
+            )
+        elif self.env == "fourroom" and self.dataset_mode == "fourroom_mini":
+            self.total_transitions = self.FOURROOM_MINI_TRANSITIONS
+            self._custom_total_transitions = False
+        else:
+            self.total_transitions = None
+            self._custom_total_transitions = False
 
         self.train_from_scratch = bool(train_from_scratch)
         raw_kag_in = None if resume_from_kaggle_input is None else str(resume_from_kaggle_input).strip()
@@ -878,6 +895,8 @@ class ExperimentRunner:
             else:
                 prefix = "fourroommini" if self.dataset_mode == "fourroom_mini" else "fourroom"
             base_name = f"{prefix}_{ckpt_arm}"
+            if self._custom_total_transitions and self.total_transitions is not None:
+                base_name = f"{base_name}_n{self.total_transitions}"
             # Auto-isolate partial step-capped tests (e.g. TRAIN_STEPS_PER_EPOCH=100) so they never
             # overwrite or leave a partial lightning_resume/last.ckpt in your full-run directory.
             if self.spec.arm_kind != "eval_only_arm5" and self.train_step_limit is not None:
@@ -1519,8 +1538,9 @@ class ExperimentRunner:
         else:
             cmd.append(f"+data.dataset.clip_start_stride={self.clip_start_stride}")
 
-        if self.env == "fourroom" and self.dataset_mode == "fourroom_mini":
-            cmd.append(f"data.dataset.total_transitions={self.FOURROOM_MINI_TRANSITIONS}")
+        if self.total_transitions is not None:
+            key = "data.dataset.total_transitions" if self.env == "fourroom" else "+data.dataset.total_transitions"
+            cmd.append(f"{key}={self.total_transitions}")
 
         if self.spec.is_nadi:
             cmd.append(f"nadijepa.mamba_backend={self.mamba_backend}")

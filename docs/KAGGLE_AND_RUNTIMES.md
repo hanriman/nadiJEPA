@@ -59,6 +59,13 @@ Kaggle notebooks are split into dedicated training and evaluation folders under 
 > 3. `03_varclip_l2.ipynb` (mandatory fixed-stride control) and `04_baseline_l2.ipynb` (`TRAIN_FROM_SCRATCH = False`, official pretrained checkpoint).
 > 4. Continue sequentially through `05`–`07` (L=3 depth scaling) and `08`–`12` (ablations + LeWM L=1 anchor). Download each `.zip` archive before the 12-hour session expires.
 
+### 2.1 Single-Notebook End-to-End Small-Dataset Tests (`notebooks/kaggle/test/`)
+
+For rapid single-commit experiments on small datasets (`Train → Eval → X-Ray → Zip` in **10 cells** with `ExperimentRunner(..., mode="full")`), use [`notebooks/kaggle/test/`](../notebooks/kaggle/test/):
+- **[`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb):** Defaults to `ENV = "fourroom"`, `ARM = "6_nadijepa_l2"`, `DATASET_MODE = "fourroom_mini"`, `TOTAL_TRANSITIONS = 250_000`, `CLIP_START_STRIDE = 2`, `MAX_EPOCHS = 7`, `MAX_SESSION_MINUTES = 540` (9h train + 3h Eval/X-Ray/Zip margin).
+- **[`pusht5k_e2e.ipynb`](../notebooks/kaggle/test/pusht5k_e2e.ipynb):** Defaults to `ENV = "pusht"`, `ARM = "6_nadijepa_l2"`, `DATASET_MODE = "pusht5k"` (`Hanifanrn/pusht-5k`), `TOTAL_TRANSITIONS = 250_000` (set e.g. `10_000` for micro-tests or `None` for full `pusht-5k`; isolates output as `*_n{TOTAL_TRANSITIONS}` when non-default), `CLIP_START_STRIDE = 3`, `MAX_EPOCHS = 5`, `MAX_SESSION_MINUTES = 540`.
+- **Single Download:** Cell 10 writes a lean `*_artifacts.zip` directly into `/kaggle/working/` (checkpoints, TensorBoard/CSV logs, `eval/`, `xray/`), omitting `*_epoch_*_object.ckpt` and `lightning_resume/*`. Both notebooks also allow switching `ARM` (e.g., `"1b_varclip_l2"`).
+
 ---
 
 ## 3. Running on Google Colab (`T4` / `L4` / `A100`) for Push-T (12 Per-Arm Notebooks, Ordered `01`–`12`)

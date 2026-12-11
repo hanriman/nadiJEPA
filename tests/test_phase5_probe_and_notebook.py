@@ -242,6 +242,46 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert "RESUME_FROM_KAGGLE_INPUT" not in code_cells[0].source
         assert 'DATASET_MODE = "fourroom_full"' in code_cells[0].source
 
+    # 2 Kaggle end-to-end test notebooks (Train -> Eval -> X-Ray -> Zip)
+    expected_kaggle_test = {
+        "fourroom_mini_e2e.ipynb": ('ENV = "fourroom"', 'DATASET_MODE = "fourroom_mini"', "TOTAL_TRANSITIONS = 250000"),
+        "pusht5k_e2e.ipynb": ('ENV = "pusht"', 'DATASET_MODE = "pusht5k"', "TOTAL_TRANSITIONS = 250000"),
+    }
+    actual_kaggle_test = {p.name for p in (ROOT / "notebooks" / "kaggle" / "test").glob("*.ipynb")}
+    assert actual_kaggle_test == set(expected_kaggle_test)
+    for nb_name, (exp_env, exp_ds, exp_trans) in expected_kaggle_test.items():
+        nb_path = ROOT / "notebooks" / "kaggle" / "test" / nb_name
+        nb = nbformat.read(nb_path, as_version=4)
+        nbformat.validate(nb)
+
+        code_cells = [c for c in nb.cells if c.cell_type == "code"]
+        assert len(code_cells) == 10, f"test/{nb_name}: expected 10 code cells"
+
+        full_source = "\n".join(c.source for c in code_cells)
+        for idx, cell in enumerate(code_cells):
+            ast.parse(cell.source, filename=f"kaggle_test_{nb_name}_cell_{idx}")
+
+        for forbidden in ("HF_TOKEN", "UserSecretsClient", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
+            assert forbidden not in full_source
+        assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None
+        assert "ExperimentRunner" in full_source
+        assert 'mode="full"' in full_source
+        assert "total_transitions=TOTAL_TRANSITIONS" in full_source
+        assert exp_env in code_cells[0].source
+        assert exp_ds in code_cells[0].source
+        assert exp_trans in code_cells[0].source
+        assert "runner.setup_env()" in code_cells[1].source
+        assert 'REPO_DIR = Path("/tmp/nadiJEPA") if IS_KAGGLE' in code_cells[1].source
+        assert "runner.validate_resume_state()" in code_cells[2].source
+        assert "runner.restore_kaggle_input()" in code_cells[2].source
+        assert "runner.run_preflight_tests()" in code_cells[3].source
+        assert "runner.download_data()" in code_cells[4].source
+        assert "runner.train()" in code_cells[5].source
+        assert "runner.run_session_diagnostics()" in code_cells[6].source
+        assert "runner.run_eval()" in code_cells[7].source
+        assert "runner.run_xray(" in code_cells[8].source
+        assert "runner.package_and_summarize(" in code_cells[9].source
+
     # Verify download_data() has no hidden validate_resume_state() or _copy_kaggle_input_artifacts()
     import inspect
     from scripts.notebook_runner import ExperimentRunner
@@ -467,6 +507,42 @@ def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
         work_root=tmp_path / "kag_work_mini",
     )
     assert r_fr_mini_arm5.model_name == "fourroommini_6_nadijepa_l2"
+
+    # 4. Kaggle end-to-end test mode ("full") with explicit total_transitions sub-capping
+    r_kag_fr_e2e = ExperimentRunner(
+        platform="kaggle",
+        mode="full",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="fourroom_mini",
+        total_transitions=100_000,
+        clip_start_stride=2,
+        max_epochs=7,
+        work_root=tmp_path / "kag_e2e_fr",
+    )
+    assert r_kag_fr_e2e.model_name == "fourroommini_6_nadijepa_l2_n100000"
+    cmd_fr_e2e, _ = r_kag_fr_e2e.build_train_command(n_gpus=2)
+    assert "data.dataset.total_transitions=100000" in cmd_fr_e2e
+    assert "+trainer.strategy=ddp" in cmd_fr_e2e
+
+    r_kag_pusht_e2e = ExperimentRunner(
+        platform="kaggle",
+        mode="full",
+        env="pusht",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="pusht5k",
+        total_transitions=10_000,
+        clip_start_stride=3,
+        max_epochs=5,
+        work_root=tmp_path / "kag_e2e_pt",
+    )
+    assert r_kag_pusht_e2e.data_dir.name == "hjepa_data"
+    assert r_kag_pusht_e2e.model_name == "pusht5k_6_nadijepa_l2_n10000"
+    cmd_pt_e2e, _ = r_kag_pusht_e2e.build_train_command(n_gpus=2)
+    assert "+data.dataset.total_transitions=10000" in cmd_pt_e2e
+    assert "+trainer.strategy=ddp" in cmd_pt_e2e
 
 
 @pytest.mark.parametrize(
