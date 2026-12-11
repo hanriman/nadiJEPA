@@ -228,7 +228,7 @@ def main() -> None:
     parser.add_argument("--env", choices=["pusht", "fourroom"], required=True)
     parser.add_argument(
         "--dataset-mode",
-        choices=["pusht_full", "pusht5k", "fourroom_full"],
+        choices=["pusht_full", "pusht5k", "fourroom_full", "fourroom_mini"],
         default=None,
     )
     parser.add_argument("--data-dir", type=Path, required=True)

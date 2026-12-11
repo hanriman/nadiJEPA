@@ -871,6 +871,7 @@ def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Pat
     )
     assert ("jepa-world-models/h-jepa", "dataset", "fourroom_tp35_d1.h5") in calls
     assert ("jepa-world-models/h-jepa", "dataset", "fourroom_tp35_d1_val.h5") in calls
+    assert '"fourroom_mini"' in script_src  # CLI argparse choices includes fourroom_mini
 
     # 2. Push-T pusht5k auto-adds block_ori
     calls.clear()
