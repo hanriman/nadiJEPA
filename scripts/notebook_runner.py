@@ -614,6 +614,8 @@ def evaluate_diagnostic_health(
 class ExperimentRunner:
     """Unified runner for all Colab Push-T (12) and Kaggle FourRoom train/eval (8 + 12) notebooks."""
 
+    FOURROOM_MINI_TRANSITIONS = 250_000
+
     LOCKED_FINGERPRINT_KEYS = (
         "gpu_name",
         "gpu_count",
@@ -716,8 +718,10 @@ class ExperimentRunner:
             self.val_h5_name = "pusht_expert_val.h5"
         else:
             self.dataset_mode = dataset_mode or "fourroom_full"
-            if self.dataset_mode != "fourroom_full":
-                raise ValueError(f"Invalid DATASET_MODE={self.dataset_mode!r}; expected 'fourroom_full'.")
+            if self.dataset_mode not in ("fourroom_full", "fourroom_mini"):
+                raise ValueError(
+                    f"Invalid DATASET_MODE={self.dataset_mode!r}; expected 'fourroom_full' or 'fourroom_mini'."
+                )
             self.val_h5_name = "fourroom_tp35_d1_val.h5"
 
         self.train_from_scratch = bool(train_from_scratch)
@@ -737,7 +741,8 @@ class ExperimentRunner:
             and not self.train_from_scratch
             and not self.resume_from_kaggle_input
         ):
-            custom_1a_name = f"fourroom_{self.arm}"
+            custom_1a_prefix = "fourroommini" if self.dataset_mode == "fourroom_mini" else "fourroom"
+            custom_1a_name = f"{custom_1a_prefix}_{self.arm}"
             has_attached_custom_1a = bool(
                 self._discover_kaggle_input_dirs(kind="eval", model_name=custom_1a_name)
             )
@@ -829,7 +834,7 @@ class ExperimentRunner:
             if self.env == "pusht":
                 prefix = "pusht5k" if self.dataset_mode == "pusht5k" else "pushtfull"
             else:
-                prefix = "fourroom"
+                prefix = "fourroommini" if self.dataset_mode == "fourroom_mini" else "fourroom"
             base_name = f"{prefix}_{ckpt_arm}"
             # Auto-isolate partial step-capped tests (e.g. TRAIN_STEPS_PER_EPOCH=100) so they never
             # overwrite or leave a partial lightning_resume/last.ckpt in your full-run directory.
@@ -1471,6 +1476,9 @@ class ExperimentRunner:
             cmd.append(f"data.dataset.clip_start_stride={self.clip_start_stride}")
         else:
             cmd.append(f"+data.dataset.clip_start_stride={self.clip_start_stride}")
+
+        if self.env == "fourroom" and self.dataset_mode == "fourroom_mini":
+            cmd.append(f"data.dataset.total_transitions={self.FOURROOM_MINI_TRANSITIONS}")
 
         if self.spec.is_nadi:
             cmd.append(f"nadijepa.mamba_backend={self.mamba_backend}")

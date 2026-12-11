@@ -130,8 +130,10 @@ def download_dataset_assets(
 
     # 2. Environment-specific dataset HDF5s + fixed 50-task eval trajectories
     if env == "fourroom":
-        if mode != "fourroom_full":
-            raise ValueError(f"Unsupported dataset_mode={mode!r} for fourroom; expected 'fourroom_full'.")
+        if mode not in ("fourroom_full", "fourroom_mini"):
+            raise ValueError(
+                f"Unsupported dataset_mode={mode!r} for fourroom; expected 'fourroom_full' or 'fourroom_mini'."
+            )
         files = (
             ("fourroom_tp35_d1_val.h5", "SHA256SUMS")
             if skip_train_h5

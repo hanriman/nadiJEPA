@@ -441,6 +441,7 @@ def _kaggle_train_config_source(spec: ArmSpec) -> str:
         'REPO_BRANCH = "main"',
         "",
         "SEED = 42                      # 42 | 43 | 44",
+        'DATASET_MODE = "fourroom_full" # "fourroom_full" (1M, paper parity) | "fourroom_mini" (250k fast A/B; recommend stride=2, 8-10 ep)',
         "",
         "# Training Schedule (keep MAX_EPOCHS fixed across resumed Kaggle commits for exact cosine LR)",
         f"MAX_EPOCHS = {spec.default_epochs}                 # {spec.default_epochs} (FourRoom standard) | 1 (quick test)",
@@ -473,7 +474,7 @@ def _kaggle_train_setup_source(spec: ArmSpec) -> str:
         f'    arm="{spec.arm}",',
         "    repo_dir=REPO_DIR,",
         "    seed=SEED,",
-        '    dataset_mode="fourroom_full",',
+        "    dataset_mode=DATASET_MODE,",
     ]
     if spec.arm_kind == "official_1a":
         runner_kwargs.append("    train_from_scratch=True,")
@@ -601,6 +602,7 @@ def _kaggle_eval_config_source(spec: ArmSpec) -> str:
         'REPO_BRANCH = "main"',
         "",
         "SEED = 42                      # 42 | 43 | 44 (official FourRoom checkpoints exist for 42, 43, 44)",
+        'DATASET_MODE = "fourroom_full" # "fourroom_full" (1M) | "fourroom_mini" (250k fast A/B — must match training notebook)',
         "",
         "# Evaluation & Probing (trained checkpoint is auto-discovered from Kaggle 'Add Input' in Cell 3)",
         "EVAL_NUM_TASKS = 50            # 50 (full FourRoom benchmark) | 20 | 2 (quick test)",
@@ -626,7 +628,7 @@ def _kaggle_eval_setup_source(spec: ArmSpec) -> str:
         f'    arm="{spec.arm}",',
         "    repo_dir=REPO_DIR,",
         "    seed=SEED,",
-        '    dataset_mode="fourroom_full",',
+        "    dataset_mode=DATASET_MODE,",
         "    eval_num_tasks=EVAL_NUM_TASKS,",
     ]
     if spec.is_nadi:

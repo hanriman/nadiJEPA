@@ -196,6 +196,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert 'VAL_STEPS_PER_EPOCH = "all"' in code_cells[0].source
         assert "GLOBAL_BATCH_SIZE = 128" in code_cells[0].source
         assert "CLIP_START_STRIDE = 3" in code_cells[0].source
+        assert 'DATASET_MODE = "fourroom_full"' in code_cells[0].source
 
     # 12 Kaggle FourRoom eval notebooks (strict 01..12 execution order)
     expected_kaggle_eval = {ARM_SPECS["fourroom"][a].notebook_filename for a in ARM_ORDER}
@@ -236,6 +237,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert "runner.package_and_summarize(" in code_cells[7].source
         assert "runner.train(" not in full_source
         assert "RESUME_FROM_KAGGLE_INPUT" not in code_cells[0].source
+        assert 'DATASET_MODE = "fourroom_full"' in code_cells[0].source
 
     # Verify download_data() has no hidden validate_resume_state() or _copy_kaggle_input_artifacts()
     import inspect
@@ -433,6 +435,35 @@ def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
     )
     assert r_1a.is_official_1a is True and r_1a.skip_training is True
     assert r_1a.model_name == "fourroom_hjepa_l2"
+
+    # 3. FourRoom mini (250k transitions) isolates checkpoint dir and appends total_transitions override
+    r_fr_mini = ExperimentRunner(
+        platform="kaggle",
+        mode="train",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="fourroom_mini",
+        clip_start_stride=2,
+        max_epochs=10,
+        work_root=tmp_path / "kag_work_mini",
+    )
+    assert r_fr_mini.model_name == "fourroommini_6_nadijepa_l2"
+    cmd_mini, _ = r_fr_mini.build_train_command(n_gpus=2)
+    assert "data.dataset.total_transitions=250000" in cmd_mini
+    assert "data.dataset.clip_start_stride=2" in cmd_mini
+    assert "trainer.max_epochs=10" in cmd_mini
+
+    r_fr_mini_arm5 = ExperimentRunner(
+        platform="kaggle",
+        mode="eval",
+        env="fourroom",
+        arm="5_every_step_replan_l2",
+        repo_dir=ROOT,
+        dataset_mode="fourroom_mini",
+        work_root=tmp_path / "kag_work_mini",
+    )
+    assert r_fr_mini_arm5.model_name == "fourroommini_6_nadijepa_l2"
 
 
 @pytest.mark.parametrize(
@@ -827,6 +858,19 @@ def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Pat
     (fr_data / "fourroom_tp35_d1_val.h5").write_bytes(b"corrupted")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify_sha256sums(fr_data)
+
+    # 1b. FourRoom mini uses the exact same official HDF5 files (subsetting happens via total_transitions)
+    calls.clear()
+    fr_mini_data = tmp_path / "fr_mini_data"
+    download_dataset_assets(
+        env="fourroom",
+        dataset_mode="fourroom_mini",
+        data_dir=fr_mini_data,
+        assets_dir=fr_assets,
+        downloader=_fake_download,
+    )
+    assert ("jepa-world-models/h-jepa", "dataset", "fourroom_tp35_d1.h5") in calls
+    assert ("jepa-world-models/h-jepa", "dataset", "fourroom_tp35_d1_val.h5") in calls
 
     # 2. Push-T pusht5k auto-adds block_ori
     calls.clear()
