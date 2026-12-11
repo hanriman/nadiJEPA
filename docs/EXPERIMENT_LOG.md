@@ -6,9 +6,9 @@
 
 ---
 
-## Current Status & Immediate Handoff (As of 2026-12-11)
+## Current Status & Immediate Handoff (As of 2026-12-12)
 
-- **Test & Notebook Status:** `100` automated pytest tests (`99` CPU/T4 passing + `1` Ampere CUDA parity test; `32` generated notebooks verified in sync via `--check`).
+- **Test & Notebook Status:** `100` automated pytest tests (`99` CPU/T4 passing + `1` Ampere CUDA parity test; `34` generated notebooks verified in sync via `--check`, including 2 all-in-one Kaggle E2E test notebooks under `notebooks/kaggle/test/`).
 - **Completed Empirical Runs:**
   1. **Official H-JEPA L=2 Baseline on Push-T (`pusht_hjepa_l2`, seeds `42, 43, 44`, Colab `T4`):** **`34.7 ± 2.7%`** (`32.0%, 32.0%, 40.0%`), `39.0 TFLOPs/ep`, `~36.1 min` per 50-task eval.
   2. **NadiJEPA L=2 v1 on Push-T (`pushtfull_6_nadijepa_l2`, seed `42`, 9 ep, Colab `L4`):** **`10.0%` (5/50)**, `605.3 TFLOPs/ep`, `216.1 min` eval (`~24.1h` training).
@@ -25,7 +25,7 @@
   5. **X-Ray Motion/Turn/Pause Alignment (`scripts/probe_latents.py`, `scripts/notebook_runner.py`):** Every X-Ray now reports `dt1_fraction`, `motion_alignment` (`F(move/pause/turn/straight)`, `turn_over_straight_ratio`, `moving_chunks`, `speed_score_spearman`), and automatic `router_motion_l2` health flags.
   6. **Zero-GPU Real-FourRoom Verification:** On real `swm/FourRoomDistractors-v0` (50/50 noisy `expert` + `explore`), jointly trained NadiJEPA v3 achieved `[OK]` X-Ray (`F=0.173`, `mov_dt=3.40`, `dt1=0%`, `TURN/STRAIGHT = 2.27×`, `tau=0.092`, `dur R² = +0.731`) and solved `50.0%` (4/8, mean dist `28.2px`, `43.9%` L2 wakeups driven `55%` by `router`, `-52%` L2 calls, `-29%` wall time) vs. Fixed-Stride `stride=2` `0.0%` (`95.7px`, `88.9%` L2 wakeups) at matched `H_2=10`.
 - **Next Execution Order:**
-  1. Push v3 (`ca1d99a`, `d853e59`, `d4befb2`) and run a fast `fourroom_mini` v3 validation (`train/01_nadijepa_l2.ipynb` + `train/03_varclip_l2.ipynb` + `eval/04_baseline_l2.ipynb`) on Kaggle `T4 x2`.
+  1. Run a single-commit `fourroom_mini` v3 validation via `notebooks/kaggle/test/fourroom_mini_e2e.ipynb` (default `6_nadijepa_l2`, then optionally `ARM = "1b_varclip_l2"`) and/or `notebooks/kaggle/test/pusht5k_e2e.ipynb` on Kaggle `T4 x2` to collect a single downloadable `*_artifacts.zip` (`Train → Eval → X-Ray → Zip`).
   2. Once FourRoom-Mini confirms `[OK]` `router_motion_l2`, healthy val curves from Epoch 1, `< 100 TFLOPs/ep`, and strong closed-loop success vs. Arm 1b/1a, scale to full FourRoom (`1M`) and Push-T on Colab `L4`.
 
 ---
@@ -55,6 +55,12 @@
 ---
 
 ## Reverse-Chronological Log (Latest at Top)
+
+### 2026-12-12 — Kaggle End-to-End Test Notebooks & Pre-Run Audit Fixes (`ca14d7b`, `f22802f`)
+- **All-in-One Kaggle Test Suite (`ca14d7b`):** Added `notebooks/kaggle/test/fourroom_mini_e2e.ipynb` (`fourroom_mini`, `250k` transitions, `stride=2`, `7 ep`) and `notebooks/kaggle/test/pusht5k_e2e.ipynb` (`Hanifanrn/pusht-5k`, configurable `TOTAL_TRANSITIONS = 250_000`, `stride=3`, `5 ep`). Both run `ExperimentRunner(platform="kaggle", mode="full", ...)` (`Train → Eval → X-Ray → Zip` in 10 cells, `MAX_SESSION_MINUTES = 540`) and output a single lean `*_artifacts.zip` into `/kaggle/working/`. Added `total_transitions` support to `ExperimentRunner` (`data.dataset.total_transitions` on FourRoom, `+data.dataset.total_transitions` on Push-T, with `_n{N}` checkpoint isolation).
+- **Pre-Run Validation & Audit Fixes (`f22802f`):** Verified all `100` pytest tests (`99 passed, 1 skipped`), Hydra train/eval composition across `fourroom`/`pusht` arms, headless `swm/PushT-v1` EGL reset, `Hanifanrn/pusht-5k` sizes (`9.770 GB` train + `0.016 GB` val), and v3 `MomentumSurpriseRouter` / `LayerNorm(2048)` / `k_prev` wiring. Caught and fixed two real issues:
+  1. **Live 30s scalar polling (`scripts/notebook_runner.py`):** Added `parse_training_summary_json()` to merge live `spt/runs/**/summary.json` metrics into the 30s polling line (since `RegistryLogger` buffers `metrics.csv`), fixed `tau2` key lookup (`fit/router_tau_2` / `validate/router_tau_2`), and added v3 `surp2` (`fit/surp_loss_level2`).
+  2. **`pusht5k` interactive re-run SHA-256 guard (`scripts/data/download_dataset.py`):** Wrote `.pusht5k_sha256_verified` after initial checksum verification so re-running Cell 5 after `add_block_ori` modifies `pusht_expert_{train,val}.h5` in-place no longer raises a false `SHA-256 mismatch`.
 
 ### 2026-12-11 — NadiJEPA v3 Fixes & Zero-GPU Real-FourRoom Verification (`ca1d99a`, `d853e59`, `d4befb2`)
 - **Motivation:** Before spending more GPU hours after the FourRoom-Mini v2 forensic audit, we proved on CPU that `CosineRouter` (`cos(q_t, k_{t-1})`) is structurally biased against continuous-control merging (`F(STRAIGHT)=0.69`, `F(PAUSE)=0.06`, `TURN/STRAIGHT=0.80×`, `COLLIDE/STRAIGHT=0.51×`) and that adding an anti-burst penalty only turns it into a blind fixed-period metronome (`TURN/STRAIGHT=0.50–0.75×`).
