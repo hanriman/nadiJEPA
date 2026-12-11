@@ -161,6 +161,7 @@ def download_dataset_assets(
     if mode not in ("pusht_full", "pusht5k"):
         raise ValueError(f"Unsupported dataset_mode={mode!r} for pusht; expected 'pusht_full' or 'pusht5k'.")
 
+    pusht5k_downloaded_h5 = False
     if mode == "pusht5k":
         files = (
             ("pusht_expert_val.h5", "SHA256SUMS")
@@ -168,6 +169,7 @@ def download_dataset_assets(
             else ("pusht_expert_train.h5", "pusht_expert_val.h5", "SHA256SUMS")
         )
         for fname in files:
+            existed_before = (data_dir / fname).exists()
             _download_if_missing(
                 repo_id="Hanifanrn/pusht-5k",
                 repo_type="dataset",
@@ -175,6 +177,8 @@ def download_dataset_assets(
                 local_dir=data_dir,
                 downloader=downloader,
             )
+            if fname.endswith(".h5") and not existed_before:
+                pusht5k_downloaded_h5 = True
     else:
         if not skip_train_h5:
             train_h5 = data_dir / "pusht_expert_train.h5"
@@ -212,7 +216,12 @@ def download_dataset_assets(
     )
 
     if mode == "pusht5k":
-        verify_sha256sums(data_dir)
+        verified_marker = data_dir / ".pusht5k_sha256_verified"
+        if pusht5k_downloaded_h5 or not verified_marker.exists():
+            verify_sha256sums(data_dir)
+            verified_marker.write_text("ok\n", encoding="utf-8")
+        else:
+            print("Cached pusht5k HDF5s already SHA-256 verified before block_ori patch; skipping re-hash.")
 
     # Ensure block_ori column exists in Push-T HDF5 files (required by base/pusht.yaml)
     from scripts.data.add_pusht_block_ori import add_block_ori

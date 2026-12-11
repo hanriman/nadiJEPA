@@ -454,6 +454,46 @@ def parse_training_metrics_csv(
     return latest, epoch_rows
 
 
+def parse_training_summary_json(
+    run_dir: Path,
+    *,
+    since_ts: float | None = None,
+) -> tuple[dict[str, object], dict[str, float]]:
+    """Read newest spt `summary.json` into `(meta_dict, scalar_metrics_dict)`.
+
+    `stable_pretraining`'s `RegistryLogger` updates `summary.json` live every log step
+    while buffering `metrics.csv`, so reading `summary.json` ensures live 30s polling
+    displays losses, erank, boundary rate, chunk length, and tau2 immediately.
+    """
+    found = [
+        Path(p)
+        for p in glob.glob(
+            str(Path(run_dir) / "spt" / "runs" / "**" / "summary.json"),
+            recursive=True,
+        )
+    ]
+    json_files = sorted(found, key=lambda p: p.stat().st_mtime)
+    if since_ts is not None:
+        fresh = [p for p in json_files if p.stat().st_mtime >= since_ts - 1.0]
+        json_files = fresh
+    if not json_files:
+        return {}, {}
+    try:
+        sdata = json.loads(json_files[-1].read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {}, {}
+    if not isinstance(sdata, dict):
+        return {}, {}
+    metrics: dict[str, float] = {}
+    raw_metrics = sdata.get("metrics")
+    if isinstance(raw_metrics, dict):
+        for k, v in raw_metrics.items():
+            fv = _safe_float(v)
+            if fv is not None:
+                metrics[str(k)] = fv
+    return sdata, metrics
+
+
 def _pick_metric(d: dict[str, float], *keys: str) -> float | None:
     for k in keys:
         for cand in (k, f"{k}_epoch", f"{k}_step"):
@@ -471,12 +511,13 @@ def format_live_metrics_snippet(latest: dict[str, float]) -> str:
         ("loss", ("fit/loss",), ".3f"),
         ("pred1", ("fit/pred_loss_level1", "fit/teacher_forcing_loss_level1"), ".3f"),
         ("pred2", ("fit/pred_loss_level2", "fit/teacher_forcing_loss_level2"), ".3f"),
+        ("surp2", ("fit/surp_loss_level2", "validate/surp_loss_level2"), ".3f"),
         ("dec2", ("fit/dechunk_loss_level2",), ".3f"),
         ("rat2", ("fit/ratio_loss_level2",), ".3f"),
         ("erank", ("fit/erank_min", "validate/erank_min", "fit/erank_level1"), ".1f"),
         ("F2", ("fit/boundary_rate_level2", "validate/boundary_rate_level2"), ".2f"),
         ("clen", ("fit/mean_chunk_len_level2", "validate/mean_chunk_len_level2"), ".1f"),
-        ("tau2", ("fit/router_tau_level2", "validate/router_tau_level2"), ".2f"),
+        ("tau2", ("fit/router_tau_2", "validate/router_tau_2", "fit/router_tau_level2", "validate/router_tau_level2"), ".3f"),
     )
     for label, keys, fmt in specs:
         val = _pick_metric(latest, *keys)
@@ -493,6 +534,10 @@ def format_epoch_summary_table(epoch_rows: list[dict[str, float]]) -> str:
         _pick_metric(r, "fit/boundary_rate_level2", "validate/boundary_rate_level2") is not None
         for r in epoch_rows
     )
+    has_surp = any(
+        _pick_metric(r, "fit/surp_loss_level2", "validate/surp_loss_level2") is not None
+        for r in epoch_rows
+    )
     cols = [
         ("ep", 4, lambda r: f"{int(r['epoch']) + 1}"),
         ("tr_loss", 8, lambda r: _fmt_opt(_pick_metric(r, "fit/loss"), ".4f")),
@@ -503,13 +548,17 @@ def format_epoch_summary_table(epoch_rows: list[dict[str, float]]) -> str:
         ("d_std", 7, lambda r: _fmt_opt(_pick_metric(r, "validate/dim_std_loss_level1", "fit/dim_std_loss_level1"), ".2f")),
     ]
     if has_router:
+        if has_surp:
+            cols.append(
+                ("surp2", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/surp_loss_level2", "fit/surp_loss_level2"), ".3f"))
+            )
         cols.extend(
             [
                 ("dec2", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/dechunk_loss_level2", "fit/dechunk_loss_level2"), ".3f")),
                 ("rat2", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/ratio_loss_level2", "fit/ratio_loss_level2"), ".3f")),
                 ("F_l2", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/boundary_rate_level2", "fit/boundary_rate_level2"), ".3f")),
                 ("clen", 6, lambda r: _fmt_opt(_pick_metric(r, "validate/mean_chunk_len_level2", "fit/mean_chunk_len_level2"), ".2f")),
-                ("tau2", 6, lambda r: _fmt_opt(_pick_metric(r, "fit/router_tau_level2", "validate/router_tau_level2"), ".3f")),
+                ("tau2", 6, lambda r: _fmt_opt(_pick_metric(r, "fit/router_tau_2", "validate/router_tau_2", "fit/router_tau_level2", "validate/router_tau_level2"), ".3f")),
             ]
         )
     header = " | ".join(f"{name:>{w}}" for name, w, _ in cols)
@@ -1599,23 +1648,13 @@ class ExperimentRunner:
                 while proc.poll() is None:
                     time.sleep(30)
                     elapsed_s = time.time() - t0
-                    summaries = sorted(
-                        p
-                        for p in glob.glob(
-                            str(self.run_dir / "spt" / "runs" / "**" / "summary.json"),
-                            recursive=True,
-                        )
-                        if Path(p).stat().st_mtime >= t0 - 1.0
-                    )
+                    sdata, summary_metrics = parse_training_summary_json(self.run_dir, since_ts=t0)
                     latest_csv, epoch_rows = parse_training_metrics_csv(self.run_dir, since_ts=t0)
+                    live_metrics = {**latest_csv, **summary_metrics}
                     status = f"[{fmt_duration(elapsed_s)}] running..."
-                    if summaries:
-                        try:
-                            sdata = json.loads(Path(summaries[-1]).read_text())
-                            status += f" step={sdata.get('step')} epoch={sdata.get('epoch')}"
-                        except Exception:
-                            pass
-                    status += format_live_metrics_snippet(latest_csv)
+                    if sdata:
+                        status += f" step={sdata.get('step')} epoch={sdata.get('epoch')}"
+                    status += format_live_metrics_snippet(live_metrics)
                     status += _gpu_mem_status()
                     if self.platform == "colab":
                         status += _host_mem_status()

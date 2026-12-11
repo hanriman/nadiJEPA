@@ -868,6 +868,35 @@ def test_live_csv_parsing_health_flags_and_session_diagnostics_routing(tmp_path:
     spt_table = format_epoch_summary_table(spt_rows)
     assert "dec2" in spt_table and "rat2" in spt_table and "0.510" in spt_table
 
+    # 1c) Live spt summary.json fallback (written before metrics.csv flushes) + fit/router_tau_2 & surp2
+    from scripts.notebook_runner import parse_training_summary_json
+
+    live_run = tmp_path / "spt_live_only"
+    live_sum = live_run / "spt" / "runs" / "20261212" / "010101" / "abc123" / "summary.json"
+    live_sum.parent.mkdir(parents=True, exist_ok=True)
+    live_sum.write_text(
+        json.dumps(
+            {
+                "step": 149,
+                "epoch": 0,
+                "metrics": {
+                    "fit/loss": 0.912,
+                    "fit/pred_loss_level1": 0.310,
+                    "fit/surp_loss_level2": 0.062,
+                    "fit/boundary_rate_level2": 0.31,
+                    "fit/mean_chunk_len_level2": 3.2,
+                    "fit/router_tau_2": 0.145,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    smeta, smetrics = parse_training_summary_json(live_run)
+    assert smeta["step"] == 149 and smeta["epoch"] == 0
+    live_snip = format_live_metrics_snippet(smetrics)
+    for tok in ("loss=0.912", "pred1=0.310", "surp2=0.062", "F2=0.31", "clen=3.2", "tau2=0.145"):
+        assert tok in live_snip
+
     # 2) Health flag evaluation (healthy vs collapsed/red-flag)
     healthy_xray = {
         "ridge_probes": {"level1": {"post_proj": {"agent_xy": {"r2": 0.82}, "block_xy": {"r2": 0.74}}}},

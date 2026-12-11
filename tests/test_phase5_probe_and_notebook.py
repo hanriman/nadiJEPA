@@ -984,6 +984,17 @@ def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Pat
     with h5py.File(pt_data / "pusht_expert_train.h5", "r") as f:
         assert "block_ori" in f and f["block_ori"].shape == (10, 2)
 
+    # Re-running pusht5k on already-patched cache must NOT fail SHA-256 verification
+    calls.clear()
+    download_dataset_assets(
+        env="pusht",
+        dataset_mode="pusht5k",
+        data_dir=pt_data,
+        assets_dir=pt_assets,
+        downloader=_fake_download,
+    )
+    assert calls == []
+
 
 def test_motion_alignment_diagnostics_and_health_flags():
     """Verify motion/turn/pause alignment detects both event-aligned merging and dt=1 pause cheating."""
