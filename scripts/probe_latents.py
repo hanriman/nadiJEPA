@@ -474,6 +474,201 @@ def _gd_landscape_audit(
     return out
 
 
+def _summarize_dt_list(dts: list[int]) -> dict[str, Any]:
+    if not dts:
+        return {
+            "count": 0,
+            "mean_dt": float("nan"),
+            "dt1_fraction": float("nan"),
+            "dt_2_to_5_fraction": float("nan"),
+            "dt_ge_10_fraction": float("nan"),
+            "max_dt": 0,
+        }
+    n = len(dts)
+    return {
+        "count": int(n),
+        "mean_dt": float(np.mean(dts)),
+        "dt1_fraction": float(sum(1 for d in dts if d == 1) / n),
+        "dt_2_to_5_fraction": float(sum(1 for d in dts if 2 <= d <= 5) / n),
+        "dt_ge_10_fraction": float(sum(1 for d in dts if d >= 10) / n),
+        "max_dt": int(max(dts)),
+    }
+
+
+def _compute_motion_alignment(
+    windows: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]],
+    *,
+    pause_rel_thresh: float = 0.15,
+    turn_cos_thresh: float = 0.7071067811865476,  # cos(45 deg)
+) -> dict[str, Any]:
+    """Break down Level-2 boundaries by ground-truth motion regime (moving/straight/turn/stop_start/pause).
+
+    Uses a scale-invariant speed threshold (`pause_rel_thresh * median(positive_speed)`) so the
+    diagnostic works identically across FourRoom, Push-T, and normalized or pixel coordinates.
+    """
+    pos_speeds: list[np.ndarray] = []
+    for xy_win, _, _ in windows:
+        if xy_win.shape[0] < 3 or xy_win.shape[-1] < 2:
+            continue
+        xy2 = xy_win[:, :2]
+        pv = np.isfinite(xy2[:-1]).all(axis=-1) & np.isfinite(xy2[1:]).all(axis=-1)
+        if not pv.any():
+            continue
+        sp = np.linalg.norm(np.diff(np.nan_to_num(xy2, nan=0.0), axis=0), axis=-1)
+        pos = sp[pv & (sp > 1e-6)]
+        if pos.size > 0:
+            pos_speeds.append(pos)
+
+    if not pos_speeds:
+        return {
+            "speed_pause_threshold": float("nan"),
+            "moving_boundary_rate": float("nan"),
+            "moving_frames": 0,
+            "pause_boundary_rate": float("nan"),
+            "pause_frames": 0,
+            "straight_boundary_rate": float("nan"),
+            "straight_frames": 0,
+            "turn_boundary_rate": float("nan"),
+            "turn_frames": 0,
+            "stop_start_boundary_rate": float("nan"),
+            "stop_start_frames": 0,
+            "turn_over_straight_ratio": float("nan"),
+            "stop_start_over_straight_ratio": float("nan"),
+            "moving_over_pause_ratio": float("nan"),
+            "speed_score_spearman": float("nan"),
+            "moving_chunks": _summarize_dt_list([]),
+            "pause_chunks": _summarize_dt_list([]),
+        }
+
+    median_speed = float(np.median(np.concatenate(pos_speeds)))
+    pause_thresh = max(1e-6, float(pause_rel_thresh) * median_speed)
+
+    mov_hits = mov_tot = 0
+    pau_hits = pau_tot = 0
+    str_hits = str_tot = 0
+    trn_hits = trn_tot = 0
+    ss_hits = ss_tot = 0
+    moving_chunk_dts: list[int] = []
+    pause_chunk_dts: list[int] = []
+    corr_speeds: list[np.ndarray] = []
+    corr_scores: list[np.ndarray] = []
+
+    for xy_win, b2_full, s2_full in windows:
+        T_use = xy_win.shape[0]
+        if T_use < 3 or xy_win.shape[-1] < 2:
+            continue
+        xy2 = xy_win[:, :2]
+        pair_valid = np.isfinite(xy2[:-1]).all(axis=-1) & np.isfinite(xy2[1:]).all(axis=-1)
+        vel = np.diff(np.nan_to_num(xy2, nan=0.0), axis=0)  # (T_use - 1, 2)
+        speed = np.linalg.norm(vel, axis=-1)
+        moving = pair_valid & (speed >= pause_thresh)
+        paused = pair_valid & (speed < pause_thresh)
+
+        b_step = b2_full[1:T_use].astype(bool)
+        if moving.any():
+            mov_hits += int(b_step[moving].sum())
+            mov_tot += int(moving.sum())
+        if paused.any():
+            pau_hits += int(b_step[paused].sum())
+            pau_tot += int(paused.sum())
+
+        if pair_valid.any():
+            score_step = (
+                s2_full[1:T_use].astype(np.float64)
+                if s2_full is not None
+                else b_step.astype(np.float64)
+            )
+            fin = pair_valid & np.isfinite(score_step)
+            if fin.any():
+                corr_speeds.append(speed[fin].astype(np.float64))
+                corr_scores.append(score_step[fin])
+
+        if T_use >= 4:
+            p2 = pair_valid[:-1] & pair_valid[1:]
+            both_mov = p2 & moving[:-1] & moving[1:]
+            stop_start = p2 & (moving[:-1] != moving[1:])
+            denom = np.maximum(speed[:-1] * speed[1:], 1e-8)
+            cos_theta = np.sum(vel[:-1] * vel[1:], axis=-1) / denom
+            turn = both_mov & (cos_theta < float(turn_cos_thresh))
+            straight = both_mov & (cos_theta >= float(turn_cos_thresh))
+
+            b_step2 = b_step[1:]
+            if straight.any():
+                str_hits += int(b_step2[straight].sum())
+                str_tot += int(straight.sum())
+            if turn.any():
+                trn_hits += int(b_step2[turn].sum())
+                trn_tot += int(turn.sum())
+            if stop_start.any():
+                ss_hits += int(b_step2[stop_start].sum())
+                ss_tot += int(stop_start.sum())
+
+        # Per-chunk dt breakdown separated by moving vs paused chunks
+        b_idx = np.flatnonzero(b2_full[:T_use].astype(bool))
+        for k in range(len(b_idx) - 1):
+            t0, t1 = int(b_idx[k]), int(b_idx[k + 1])
+            dt = t1 - t0
+            if dt <= 0:
+                continue
+            seg_valid = pair_valid[t0:t1]
+            if not seg_valid.any():
+                continue
+            mov_frac = float(moving[t0:t1][seg_valid].mean())
+            if mov_frac >= 0.5:
+                moving_chunk_dts.append(dt)
+            else:
+                pause_chunk_dts.append(dt)
+
+    f_mov = float(mov_hits / mov_tot) if mov_tot > 0 else float("nan")
+    f_pau = float(pau_hits / pau_tot) if pau_tot > 0 else float("nan")
+    f_str = float(str_hits / str_tot) if str_tot > 0 else float("nan")
+    f_trn = float(trn_hits / trn_tot) if trn_tot > 0 else float("nan")
+    f_ss = float(ss_hits / ss_tot) if ss_tot > 0 else float("nan")
+
+    turn_over_str = (
+        float(f_trn / f_str)
+        if (np.isfinite(f_trn) and np.isfinite(f_str) and f_str > 1e-8)
+        else float("nan")
+    )
+    ss_over_str = (
+        float(f_ss / f_str)
+        if (np.isfinite(f_ss) and np.isfinite(f_str) and f_str > 1e-8)
+        else float("nan")
+    )
+    mov_over_pau = (
+        float(f_mov / f_pau)
+        if (np.isfinite(f_mov) and np.isfinite(f_pau) and f_pau > 1e-8)
+        else float("nan")
+    )
+
+    sp_rho = float("nan")
+    if corr_speeds:
+        sp_cat = np.concatenate(corr_speeds)
+        sc_cat = np.concatenate(corr_scores)
+        if sp_cat.size >= 4 and np.std(sp_cat) > 1e-8 and np.std(sc_cat) > 1e-8:
+            sp_rho = float(spearmanr(sp_cat, sc_cat)[0])
+
+    return {
+        "speed_pause_threshold": float(pause_thresh),
+        "moving_boundary_rate": f_mov,
+        "moving_frames": int(mov_tot),
+        "pause_boundary_rate": f_pau,
+        "pause_frames": int(pau_tot),
+        "straight_boundary_rate": f_str,
+        "straight_frames": int(str_tot),
+        "turn_boundary_rate": f_trn,
+        "turn_frames": int(trn_tot),
+        "stop_start_boundary_rate": f_ss,
+        "stop_start_frames": int(ss_tot),
+        "turn_over_straight_ratio": turn_over_str,
+        "stop_start_over_straight_ratio": ss_over_str,
+        "moving_over_pause_ratio": mov_over_pau,
+        "speed_score_spearman": sp_rho,
+        "moving_chunks": _summarize_dt_list(moving_chunk_dts),
+        "pause_chunks": _summarize_dt_list(pause_chunk_dts),
+    }
+
+
 @torch.no_grad()
 def _nadijepa_boundary_diagnostics(
     model: torch.nn.Module,
@@ -483,13 +678,14 @@ def _nadijepa_boundary_diagnostics(
     ep_proprios: list[torch.Tensor] | None = None,
     ep_distractors: list[np.ndarray] | None = None,
 ) -> dict[str, Any]:
-    """Compute empirical boundary rate F_l, chunk duration histograms, Push-T contact alignment, and FourRoom distractor teleport immunity."""
+    """Compute empirical boundary rate F_l, chunk duration histograms, motion/turn/pause alignment, Push-T contact alignment, and FourRoom distractor teleport immunity."""
     if not getattr(model, "dynamic_chunking", False):
         return {"enabled": False}
 
     num_levels = _get_num_levels(model)
     per_level_rates: dict[int, list[float]] = {l: [] for l in range(2, num_levels + 1)}
     per_level_dts: dict[int, list[int]] = {l: [] for l in range(2, num_levels + 1)}
+    motion_windows: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
     contact_hits, contact_total = 0, 0
     bg_hits, bg_total = 0, 0
     tp_hits, tp_total = 0, 0
@@ -533,7 +729,17 @@ def _nadijepa_boundary_diagnostics(
                 valid_dts = dt[tm].detach().cpu().tolist()
                 per_level_dts[lvl].extend(int(x) for x in valid_dts)
 
-            b2 = out["router_b_2"][0, 1:T_use].detach().cpu().numpy().astype(bool)
+            b2_full = out["router_b_2"][0, :T_use].detach().cpu().numpy().astype(bool)
+            s2_t = out.get("router_s_cos_2", None)
+            s2_full = (
+                s2_t[0, :T_use].detach().cpu().numpy().astype(np.float32)
+                if torch.is_tensor(s2_t)
+                else None
+            )
+            if st.shape[-1] >= 2 and T_use >= 4:
+                motion_windows.append((st[w_start:w_end, :2], b2_full, s2_full))
+
+            b2 = b2_full[1:T_use]
 
             # Contact/block-motion onset alignment on Push-T (state[:, 2:4] is block_xy when dim >= 4)
             if st.shape[-1] >= 4 and T_use >= 4:
@@ -573,6 +779,7 @@ def _nadijepa_boundary_diagnostics(
         stage = model.get_dc_stage(lvl)
         tau_buf = getattr(stage.router, "tau", None)
         tau_val = float(tau_buf.item()) if torch.is_tensor(tau_buf) else 0.5
+        dt_stats = _summarize_dt_list(dts)
         levels_summary[f"level{lvl}"] = {
             "tau": tau_val,
             "mean_boundary_rate": float(np.mean(per_level_rates[lvl])) if per_level_rates[lvl] else float("nan"),
@@ -580,12 +787,16 @@ def _nadijepa_boundary_diagnostics(
             "std_chunk_dt": float(np.std(dts)) if dts else float("nan"),
             "min_chunk_dt": int(min(dts)) if dts else 0,
             "max_chunk_dt": int(max(dts)) if dts else 0,
+            "dt1_fraction": dt_stats["dt1_fraction"],
+            "dt_2_to_5_fraction": dt_stats["dt_2_to_5_fraction"],
+            "dt_ge_10_fraction": dt_stats["dt_ge_10_fraction"],
             "dt_histogram": dict(sorted(hist_counts.items(), key=lambda kv: int(kv[0]))),
         }
 
     result: dict[str, Any] = {
         "enabled": True,
         "levels": levels_summary,
+        "motion_alignment": _compute_motion_alignment(motion_windows),
         "contact_alignment": {
             "onset_boundary_rate": float(contact_hits / contact_total) if contact_total > 0 else float("nan"),
             "background_boundary_rate": float(bg_hits / bg_total) if bg_total > 0 else float("nan"),

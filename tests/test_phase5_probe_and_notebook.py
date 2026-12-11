@@ -104,6 +104,9 @@ def test_probe_latents_end_to_end_nadijepa(tmp_path: Path):
     assert report["gd_landscape_audit"]["hit_max_iters_fraction"] == pytest.approx(0.5)
     assert report["nadijepa_boundaries"]["enabled"] is True
     assert "level2" in report["nadijepa_boundaries"]["levels"]
+    assert "dt1_fraction" in report["nadijepa_boundaries"]["levels"]["level2"]
+    assert "motion_alignment" in report["nadijepa_boundaries"]
+    assert report["nadijepa_boundaries"]["motion_alignment"]["moving_frames"] > 0
     assert report["nadijepa_boundaries"]["contact_alignment"]["onset_frames"] > 0
 
 
@@ -799,6 +802,10 @@ def test_probe_latents_fourroom_distractors_teleport_immunity(tmp_path: Path):
     tp = report["nadijepa_boundaries"]["distractor_teleport_immunity"]
     assert tp["teleport_frames"] > 0
     assert tp["non_teleport_frames"] > 0
+    ma = report["nadijepa_boundaries"]["motion_alignment"]
+    assert ma["moving_frames"] > 0
+    assert ma["straight_frames"] > 0
+    assert "dt1_fraction" in report["nadijepa_boundaries"]["levels"]["level2"]
 
 
 def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Path):
@@ -889,3 +896,77 @@ def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Pat
     assert ("jepa-world-models/h-jepa", "dataset", "eval_trajs/pusht/goal_offset_75_val.pt") in calls
     with h5py.File(pt_data / "pusht_expert_train.h5", "r") as f:
         assert "block_ori" in f and f["block_ori"].shape == (10, 2)
+
+
+def test_motion_alignment_diagnostics_and_health_flags():
+    """Verify motion/turn/pause alignment detects both event-aligned merging and dt=1 pause cheating."""
+    from scripts.notebook_runner import evaluate_diagnostic_health
+    from scripts.probe_latents import _compute_motion_alignment
+
+    # Build a 20-step trajectory:
+    # t=0..4: move +x (4 straight steps: t=1..4; t=2,3,4 are STRAIGHT)
+    # t=5..8: 90-deg turn to +y (t=5 is TURN; t=6,7,8 are STRAIGHT)
+    # t=9..13: pause (t=9 is STOP_START; t=10..13 are PAUSE)
+    # t=14..18: resume +x (t=14 is STOP_START; t=15..18 are STRAIGHT)
+    # t=19: 90-deg turn to -y (t=19 is TURN)
+    pts = [(0.0, 0.0)]
+    for _ in range(4):
+        pts.append((pts[-1][0] + 1.0, pts[-1][1]))
+    for _ in range(4):
+        pts.append((pts[-1][0], pts[-1][1] + 1.0))
+    for _ in range(5):
+        pts.append((pts[-1][0], pts[-1][1]))
+    for _ in range(5):
+        pts.append((pts[-1][0] + 1.0, pts[-1][1]))
+    pts.append((pts[-1][0], pts[-1][1] - 1.0))
+    xy = np.asarray(pts, dtype=np.float32)  # (20, 2)
+
+    # Case A: Ideal event-aligned router (fires at t=0, turns t=5,19, and stop/start t=9,14)
+    b_good = np.zeros(len(xy), dtype=bool)
+    b_good[[0, 5, 9, 14, 19]] = True
+    s_good = np.where(b_good, 0.8, 0.1).astype(np.float32)
+    ma_good = _compute_motion_alignment([(xy, b_good, s_good)])
+    assert ma_good["turn_frames"] == 2
+    assert ma_good["turn_boundary_rate"] == pytest.approx(1.0)
+    assert ma_good["straight_boundary_rate"] == pytest.approx(0.0)
+    assert ma_good["pause_frames"] == 5
+    assert ma_good["stop_start_frames"] == 2
+    assert ma_good["stop_start_boundary_rate"] == pytest.approx(1.0)
+    assert ma_good["moving_chunks"]["dt1_fraction"] == pytest.approx(0.0)
+    assert ma_good["moving_chunks"]["mean_dt"] >= 4.0
+
+    # Case B: Speedometer / pause-cheating router (fires dt=1 on moving, silent on pauses)
+    disp = np.linalg.norm(np.diff(xy, axis=0), axis=-1)
+    b_cheat = np.zeros(len(xy), dtype=bool)
+    b_cheat[0] = True
+    b_cheat[1:] = disp > 0.5
+    s_cheat = np.concatenate([[1.0], disp]).astype(np.float32)
+    ma_cheat = _compute_motion_alignment([(xy, b_cheat, s_cheat)])
+    assert ma_cheat["moving_boundary_rate"] == pytest.approx(1.0)
+    assert ma_cheat["pause_boundary_rate"] == pytest.approx(0.0)
+    assert ma_cheat["moving_chunks"]["dt1_fraction"] == pytest.approx(1.0)
+    assert ma_cheat["speed_score_spearman"] > 0.5
+
+    # Health flags should mark WARNING for dt1 > 65% and anti-aligned turn/straight ratio
+    xray_cheat = {
+        "nadijepa_boundaries": {
+            "enabled": True,
+            "levels": {
+                "level2": {
+                    "mean_boundary_rate": 0.55,
+                    "mean_chunk_dt": 1.63,
+                    "dt1_fraction": 0.80,
+                    "tau": 0.25,
+                }
+            },
+            "motion_alignment": ma_cheat,
+        }
+    }
+    flags = {
+        name: (status, msg)
+        for status, name, msg in evaluate_diagnostic_health(xray_cheat, None, None)
+    }
+    assert flags["router_level2"][0] == "WARNING"
+    assert "dt1=80%" in flags["router_level2"][1]
+    assert flags["router_motion_l2"][0] == "WARNING"
+    assert "mov_dt1=100%" in flags["router_motion_l2"][1]

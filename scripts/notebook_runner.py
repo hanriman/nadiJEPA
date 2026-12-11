@@ -549,24 +549,57 @@ def evaluate_diagnostic_health(
         checks.append((status, "dim_std", f"{d_std:.3f} (healthy ~0.8-1.2)"))
 
     if xray:
-        # 3. NadiJEPA router boundary rate
+        # 3. NadiJEPA router boundary rate & merging health
         nb = xray.get("nadijepa_boundaries") or {}
         if nb.get("enabled"):
             for lvl_name, info in sorted((nb.get("levels") or {}).items()):
                 rate = _safe_float(info.get("mean_boundary_rate"))
                 dt = _safe_float(info.get("mean_chunk_dt"))
                 tau = _safe_float(info.get("tau"))
+                dt1 = _safe_float(info.get("dt1_fraction"))
                 if rate is None:
                     checks.append(("WARNING", f"router_{lvl_name}", "non-finite boundary rate"))
                 else:
-                    status = "WARNING" if (rate < 0.05 or rate > 0.70) else "OK"
+                    bad = rate < 0.05 or rate > 0.70 or (dt1 is not None and dt1 > 0.65)
+                    status = "WARNING" if bad else "OK"
+                    dt1_part = f", dt1={100.0 * dt1:.0f}%" if dt1 is not None else ""
                     checks.append(
                         (
                             status,
                             f"router_{lvl_name}",
-                            f"F={rate:.3f}, mean_dt={_fmt_opt(dt, '.2f')}, tau={_fmt_opt(tau, '.3f')} (healthy F in [0.05, 0.70])",
+                            f"F={rate:.3f}, mean_dt={_fmt_opt(dt, '.2f')}{dt1_part}, tau={_fmt_opt(tau, '.3f')} (healthy F in [0.05, 0.70], dt1 <= 65%)",
                         )
                     )
+            ma = nb.get("motion_alignment") or {}
+            f_mov = _safe_float(ma.get("moving_boundary_rate"))
+            f_pau = _safe_float(ma.get("pause_boundary_rate"))
+            f_str = _safe_float(ma.get("straight_boundary_rate"))
+            f_trn = _safe_float(ma.get("turn_boundary_rate"))
+            trn_ratio = _safe_float(ma.get("turn_over_straight_ratio"))
+            sp_rho = _safe_float(ma.get("speed_score_spearman"))
+            mov_chk = ma.get("moving_chunks") or {}
+            mov_dt1 = _safe_float(mov_chk.get("dt1_fraction"))
+            mov_mean_dt = _safe_float(mov_chk.get("mean_dt"))
+            if f_mov is not None:
+                bad_motion = (mov_dt1 is not None and mov_dt1 > 0.65) or (
+                    trn_ratio is not None
+                    and int(ma.get("turn_frames", 0)) >= 10
+                    and int(ma.get("straight_frames", 0)) >= 10
+                    and trn_ratio < 1.0
+                )
+                parts = [f"F(mov)={f_mov:.2f}"]
+                if f_pau is not None:
+                    parts.append(f"F(pau)={f_pau:.2f}")
+                if f_str is not None and f_trn is not None:
+                    parts.append(f"F(trn/str)={f_trn:.2f}/{f_str:.2f}")
+                if trn_ratio is not None:
+                    parts.append(f"sel={trn_ratio:.2f}x")
+                if mov_mean_dt is not None:
+                    dt1_s = f", mov_dt1={100.0 * mov_dt1:.0f}%" if mov_dt1 is not None else ""
+                    parts.append(f"mov_dt={mov_mean_dt:.2f}{dt1_s}")
+                if sp_rho is not None:
+                    parts.append(f"speed_rho={sp_rho:+.2f}")
+                checks.append(("WARNING" if bad_motion else "OK", "router_motion_l2", ", ".join(parts)))
 
         # 4. Linear state probing R^2
         l1_probes = ((xray.get("ridge_probes") or {}).get("level1") or {}).get("post_proj") or {}
