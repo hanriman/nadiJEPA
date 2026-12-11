@@ -585,7 +585,8 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
                 assert float(cfg.nadijepa.ratio_weight) == pytest.approx(0.15)
                 assert float(cfg.nadijepa.dechunk_weight) == pytest.approx(0.5)
                 assert cfg.nadijepa.ratio_prob_mode == "piecewise_linear"
-                assert list(cfg.nadijepa.threshold_clamp) == [0.005, 0.85]
+                assert list(cfg.nadijepa.threshold_clamp) == [0.01, 0.90]
+                assert cfg.level2.action_encoder.final_ln is False
                 assert float(cfg.level2.dc.target_ratio) == pytest.approx(3.0)
                 assert int(cfg.level2.dc.min_chunk_dt) == 2
                 assert cfg.nadijepa.recalibrate_step is None

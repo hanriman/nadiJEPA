@@ -763,6 +763,7 @@ def create_world_model(cfg):
                     nhead=int(action_encoder_kwargs.get("nhead", 4)),
                     ffn_dim=int(action_encoder_kwargs.get("ffn_dim", 256)),
                     dropout=float(action_encoder_kwargs.get("dropout", 0.0)),
+                    final_ln=bool(action_encoder_kwargs.get("final_ln", True)),
                 )
             elif ae_type == "mlp":
                 action_encoder = SequenceMLPEncoder(

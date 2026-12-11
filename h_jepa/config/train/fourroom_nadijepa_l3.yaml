@@ -27,7 +27,7 @@ nadijepa:
   hnet_lr: 1.0e-04
   calibrate_thresholds: true
   calibration_clips: 1024
-  threshold_clamp: [0.005, 0.85]
+  threshold_clamp: [0.01, 0.90]
   recalibrate_step: null
   recalibrate_epoch: 1
   ratio_prob_mode: piecewise_linear
@@ -76,6 +76,7 @@ level2:
   action_encoder:
     type: causal_segment
     output_dim: 4
+    final_ln: false
     input_dim: ${level1.wm.embed_dim}
     d_model: 128
     nhead: 4
@@ -95,6 +96,7 @@ level3:
   action_encoder:
     type: causal_segment
     output_dim: 4
+    final_ln: false
     input_dim: ${level2.wm.embed_dim}
     d_model: 128
     nhead: 4

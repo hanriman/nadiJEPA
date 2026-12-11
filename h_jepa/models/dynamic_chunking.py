@@ -615,7 +615,8 @@ class MomentumSurpriseRouter(nn.Module):
                 yh_n = yh_det / (yh_det.norm(p=2, dim=-1, keepdim=True) + self.eps)
                 yt_n = y_tgt / (y_tgt.norm(p=2, dim=-1, keepdim=True) + self.eps)
                 cos_sim = (yh_n * yt_n).sum(dim=-1)
-                s_rest = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
+                # Linear angular distance sin(theta/2) = sqrt(0.5*(1-cos)) avoids quadratic floor collapse
+                s_rest = torch.sqrt((0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0) + 1e-12).clamp(0.0, 1.0)
                 s_score = torch.cat([ones0, s_rest], dim=1)
 
                 p_ratio_rest = self._compute_ratio_prob(s_rest, tau_val, self.t_ratio)
@@ -698,7 +699,7 @@ class MomentumSurpriseRouter(nn.Module):
                 yh_n = y_hat_t / (y_hat_t.norm(p=2, dim=-1, keepdim=True) + self.eps)
                 yt_n = y_f / (y_f.norm(p=2, dim=-1, keepdim=True) + self.eps)
                 cos_sim = (yh_n * yt_n).sum(dim=-1)
-                s_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
+                s_t = torch.sqrt((0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0) + 1e-12).clamp(0.0, 1.0)
                 since_last_next = since_last.to(device=device, dtype=torch.long) + 1
                 b_t = (s_t >= tau_eval) & (since_last_next >= int(self.min_chunk_dt))
                 since_last_out = torch.where(b_t, torch.zeros_like(since_last_next), since_last_next)
@@ -793,6 +794,7 @@ class CausalSegmentActionPooler(nn.Module):
         nhead: int = 4,
         ffn_dim: int = 256,
         dropout: float = 0.0,
+        final_ln: bool = True,
     ):
         super().__init__()
         self.input_dim = int(input_dim)
@@ -803,6 +805,7 @@ class CausalSegmentActionPooler(nn.Module):
             raise ValueError(f"d_model={d_model} must be divisible by nhead={nhead}")
         self.head_dim = self.d_model // self.nhead
         self.dropout = float(dropout)
+        self.use_final_ln = bool(final_ln)
 
         self.in_proj = nn.Linear(self.input_dim, self.d_model)
         # 1 pre-LN Transformer block using native PyTorch SDPA
@@ -817,8 +820,16 @@ class CausalSegmentActionPooler(nn.Module):
             nn.Linear(int(ffn_dim), self.d_model),
             nn.Dropout(self.dropout),
         )
+        # When final_ln=False, normalize the d_model hidden representation BEFORE out_proj
+        # so the low-dim macro-action keeps all output_dim degrees of freedom (direction + duration/norm)
+        # without collapsing onto an (output_dim - 2)-sphere, while staying O(1)-bounded for GD planning.
+        self.pre_out_ln = nn.Identity() if self.use_final_ln else nn.LayerNorm(self.d_model)
         self.out_proj = nn.Linear(self.d_model, self.output_dim)
-        self.final_ln = nn.LayerNorm(self.output_dim, elementwise_affine=True, eps=1e-6)
+        self.final_ln = (
+            nn.LayerNorm(self.output_dim, elementwise_affine=True, eps=1e-6)
+            if self.use_final_ln
+            else nn.Identity()
+        )
 
     def _run_transformer(
         self,
@@ -843,6 +854,9 @@ class CausalSegmentActionPooler(nn.Module):
         attn = attn.transpose(1, 2).reshape(B, L, self.d_model)
         x = x + self.attn_out(attn)
         x = x + self.ffn(self.norm2(x))
+        pre_ln = getattr(self, "pre_out_ln", None)
+        if pre_ln is not None:
+            x = pre_ln(x)
         return self.final_ln(self.out_proj(x))
 
     @staticmethod
