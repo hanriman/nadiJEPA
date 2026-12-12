@@ -17,17 +17,18 @@
      - `BatchNorm1d(2048)` projector exploded in `eval()` during Ep 1–6 (`val_p1 = 732.6 → 903.6 → 0.021`, `d_std = 31.8`, `val_erank = 1.3`, `20.6×` val SIGReg mismatch), slamming `[recal_epoch1]` to `tau = 0.25`.
      - `CausalSegmentActionPooler`'s `LayerNorm(4)` collapsed 4D macro-actions onto a 2-DOF sphere $S^2$, bottlenecking variable-`dt` `P^(2)` prediction (`+38%` NMSE) and `ScalarDurationHead` (`R² = 0.527` vs `0.975` without `final_ln`).
      - `sched_fired` (`elapsed >= max(1, tau_plan)`) hijacked L2 on `98.1%` (`2,061/2,100`) of planning ticks.
-- **IMPLEMENTED & VERIFIED IN v3 (`ca1d99a`, `d853e59`, `d4befb2`, `47982c2`) — Kaggle FourRoom-Mini v3 Run Live & Healthy:**
+  4. **NadiJEPA L=2 v3 on FourRoom-Mini (`fourroommini_6_nadijepa_l2`, seed `42`, commit `47982c2`, `250k` transitions, 7 ep, `stride=2`, Kaggle `T4 x2`):** **`62.0%` (31/50)** (`+38.0 pts` / `2.58×` vs. v2 `24.0%`), **`166.35 TFLOPs/ep`** (`-58.4%` total; L2 `-76.1%` from `353.95 → 84.49 TFLOPs/ep`), **`17.5` L2 calls/ep (`41.6%` wakeup rate, `76.0%` router-driven)**, `~120.3 min` eval wall (`240.7 min` summed across `2× T4`), `~5.4h` training (flat `5.2 GiB` VRAM), **`9 / 9 [OK]`** health checks (`dt1 = 0.0%`, `TURN/STRAIGHT = 1.77×`, `mov_dt = 3.87`, `L1/L2 xy R² = 0.918 / 0.880`, `open_loop_nmse = 0.1023`, `d_std = 1.00–1.02` across all 7 epochs).
+- **IMPLEMENTED & VERIFIED IN v3 (`ca1d99a`, `d853e59`, `d4befb2`, `47982c2`) — End-to-End Validated on Kaggle FourRoom-Mini:**
   1. **Refreshed `BatchNorm1d(2048)` Projector (`47982c2`, `h_jepa/utils.py`, `h_jepa/main_hjepa.py`):** Keeps H-JEPA's `norm: batchnorm` on all 8 Arm 1b & Arm 6 configs (preventing Step-0 collinear-background collapse seen under `LayerNorm`) paired with DDP-synced `refresh_batchnorm_stats()` (`BatchNormRefreshCallback`) before every `validate()`, router calibration, and checkpoint save (eliminating Ep 0–5 BN eval drift without `SyncBatchNorm` deadlock risk).
   2. **Angular `MomentumSurpriseRouter` + Causal `min_chunk_dt=2` Debounce (`h_jepa/models/dynamic_chunking.py`):** Predicts `y_hat_t = pred(h_{t-1})` without peeking at `a_{t-1}`, routes on linear angular surprise $\sin(\theta/2) = \sqrt{0.5(1 - \cos)} \in [0, 1]$, enforces causal `min_chunk_dt=2` (`dt=1 = 0%`), and tracks `tau` via DDP-synced EMA quantiles (`target_ratio: 3.0`, `threshold_clamp: [0.01, 0.90]`).
   3. **4-DOF `CausalSegmentActionPooler` (`final_ln: false` + `pre_out_ln`):** Normalizes the `128`-d hidden state before `out_proj` so the 4D macro-action keeps all 4 DOF (direction + duration/norm) while staying $O(1)$-bounded.
   4. **Planner `sched_fired` Floor/Slack + Wakeup Telemetry (`h_jepa/nadi_solver.py`):** `min_sched_steps: 2`, `sched_slack: 1`, and per-solve `wake_reason` (`router` / `sched` / `surprise`) logged in `planning_compute.json`.
   5. **X-Ray Motion/Turn/Pause Alignment (`scripts/probe_latents.py`, `scripts/notebook_runner.py`):** Every X-Ray now reports `dt1_fraction`, `motion_alignment` (`F(move/pause/turn/straight)`, `turn_over_straight_ratio`, `moving_chunks`, `speed_score_spearman`), and automatic `router_motion_l2` health flags.
-  6. **Live Kaggle `fourroom_mini_e2e` v3 Verification (`47982c2`, steps 49–249):** Confirmed immediate resolution of Step-0 collapse (`loss: 9.430 → 3.798`, `erank: 53.7 → 13.4 → 19.5`, `pred1 = 0.299`, `pred2 = 0.341`, `surp2 = 0.154`, `dec2 = 0.138`, `tau2: 0.662 → 0.346`, `F2 = 0.17–0.19`, `clen = 3.0–4.0`, flat `5.2 GiB` VRAM).
+  6. **Completed Kaggle `fourroom_mini_e2e` v3 Validation (`47982c2`):** Every single v3 fix held end-to-end across 7 epochs (`val_p1: 0.2474 → 0.0182`, `d_std = 1.00–1.02`), 40-ep X-Ray (`dt1=0%`, `TURN/STRAIGHT=1.77×`, `mov_dt=3.87`, `9/9 [OK]`), and 50-task planning (`62.0%` success, `166.35 TFLOPs/ep`, `76.0%` router-driven L2 wakeups).
 - **Research Targets & Next Execution Order:**
   1. **Target 1 (Primary Controlled Claim):** Beat Arm 1b (`1b_varclip_l2`, identical `T1=16`, `stride`, `RoPE`, `BN+refresh`, `receding_horizon=1`, optimizer steps) in success rate and/or **30–50% fewer L2 planning calls**, and retain `≥ 95%` of Arm 5 (`every_step_replan`) success at `~40–60%` of its planning TFLOPs.
   2. **Target 2 (Where Original H-JEPA Breaks):** Scale to **`L=3`** (where Official H-JEPA collapses from `45.3%` down to `17.3%` on Push-T) and longer-horizon regimes.
-  3. **Immediate Runs:** Finish live `fourroom_mini_e2e.ipynb` v3 run (verify clean Ep 0+ `val_loss`/`val_p1` via `BatchNormRefreshCallback`, X-Ray `dt1=0%` + `TURN/STRAIGHT > 1.3×`, `router`-driven wakeups, and `~130–165 TFLOPs/ep` — or `< 100` with `level2.num_samples=50`), then run Arm 1b (`ARM="1b_varclip_l2"`) and `pusht10k_e2e.ipynb` (`Hanifanrn/pusht-10k`, 3 ep, `~8–8.5h`).
+  3. **Immediate Runs:** Run the matched control **`ARM = "1b_varclip_l2"`** on `fourroom_mini_e2e.ipynb` (same `250k` / 7 ep / `T1=16, stride=2` / `BN+refresh` budget) to establish the controlled apples-to-apples delta vs. `62.0%` / `166.35 TFLOPs/ep`, then scale to `fourroom_full` (`1M`) / `L=3` and `pusht10k_e2e.ipynb` (`Hanifanrn/pusht-10k`, 3 ep, `~8–8.5h`).
 
 ---
 
@@ -56,6 +57,40 @@
 ---
 
 ## Reverse-Chronological Log (Latest at Top)
+
+### 2026-12-12 — Completed FourRoom-Mini v3 Run (`fourroommini_6_nadijepa_l2`, Seed 42, Commit `47982c2`): `62.0%` Success, `9/9 [OK]`
+- **Run Setup:** Kaggle `T4 x2`, `notebooks/kaggle/test/fourroom_mini_e2e.ipynb`, `DATASET_MODE = "fourroom_mini"` (`250k` transitions), `T1 = 16`, `stride = 2`, `7` epochs (`6,503` optimizer steps, `929` steps/ep, `~46.5 min/ep`, `~5.4h` total train, flat `5.2 GiB` VRAM), followed by 50-task sharded planning eval (`~120.3 min` wall / `240.7 min` summed across 2 GPUs) and 40-episode Latent X-Ray.
+- **v2 vs. v3 Head-to-Head (Identical Dataset, Seed, Epochs & Steps):**
+
+  | Metric | FourRoom-Mini v2 (`1db2940`) | FourRoom-Mini v3 (`47982c2`) | Delta |
+  | :--- | :---: | :---: | :---: |
+  | **50-Task Planning Success** | `24.0%` (`12 / 50`) | **`62.0%` (`31 / 50`)** | **`+38.0 pts` (`2.58×`)** |
+  | **Mean Steps (Success)** | `187.7` | `185.68` | `-2.0` |
+  | **Total Planner Compute / Ep** | `399.50 TFLOPs` | **`166.35 TFLOPs`** | **`-58.4%` (`2.4×` cheaper)** |
+  | **Level-2 Compute / Ep** | `353.95 TFLOPs` | **`84.49 TFLOPs`** | **`-76.1%` (`4.2×` cheaper)** |
+  | **Level-1 Compute / Ep** | `45.55 TFLOPs` (`42.0/ep`) | `81.86 TFLOPs` (`42.0/ep`) | `+79.7%` *(longer L1 subgoal chunks)* |
+  | **L2 Wakeup Rate (Calls / Ep)** | `95.8%` (`40.2 / ep`) | **`41.6%` (`17.5 / ep`)** | **`-56.5%` calls** |
+  | **L2 Wakeup Driver (`router` vs `sched`)** | `98.1%` `sched` | **`76.0%` `router`** (`626/824`; pure `sched` `16.6%`) | Router-led |
+  | **X-Ray `dt=1` Fraction / `mean_dt`** | `80.1%` / `1.63` | **`0.0%` / `3.98`** (`mov_dt = 3.87`) | Degeneracy gone |
+  | **Motion Selectivity (`TURN / STRAIGHT`)** | Anti-aligned (`< 1.0×`) | **`1.77×`** (`F(turn)=0.389` vs `F(str)=0.219`, `F(pau)=0.085`) | Semantic |
+  | **Open-Loop Rollout NMSE (`h=1..20`)** | `0.130` | **`0.1023`** | **`-21.3%`** |
+  | **Ridge `xy R²` (`L1 pre / L1 post / L2 post`)** | `0.942 / 0.917 / 0.844` | **`0.966 / 0.918 / 0.880`** | Stronger L2 |
+  | **GD Planned Cosine (`gt_planned`)** | `0.597` | **`0.7015`** (`gd_final=0.0547 < cost_gt=0.0781`) | **`+0.105`** |
+  | **Automated Health Checks** | Multiple warnings | **`9 / 9 [OK]`** | Clean |
+
+- **7-Epoch Training Curve (`spt/runs/20261212/040643/e0be25e0d9df/metrics.csv`):**
+  - `BatchNormRefreshCallback` completely eliminated Ep 1–6 BN eval drift (`d_std` stayed locked at `1.00–1.02` every epoch):
+    - Ep 1: `tr_loss=2.6784, val_loss=13.1055, val_p1=0.2474, val_p2=0.3858, erank=12.7, d_std=1.02, surp2=0.179, dec2=0.163, F_l2=0.201, clen=4.10, tau2=0.236`
+    - Ep 2: `tr_loss=1.6915, val_loss=15.3772, val_p1=0.0830, val_p2=0.2121, erank=12.2, d_std=1.01, surp2=0.068, dec2=0.094, F_l2=0.181, clen=4.18, tau2=0.146`
+    - Ep 3: `tr_loss=1.2772, val_loss=15.3346, val_p1=0.0390, val_p2=0.1004, erank=11.1, d_std=1.00, surp2=0.043, dec2=0.068, F_l2=0.191, clen=4.03, tau2=0.109`
+    - Ep 4: `tr_loss=1.1728, val_loss=14.6614, val_p1=0.0285, val_p2=0.0739, erank=11.2, d_std=1.00, surp2=0.039, dec2=0.068, F_l2=0.186, clen=3.99, tau2=0.101`
+    - Ep 5: `tr_loss=1.1600, val_loss=14.5050, val_p1=0.0223, val_p2=0.0676, erank=11.2, d_std=1.00, surp2=0.038, dec2=0.069, F_l2=0.182, clen=4.12, tau2=0.098`
+    - Ep 6: `tr_loss=1.0684, val_loss=14.3471, val_p1=0.0190, val_p2=0.0618, erank=11.2, d_std=1.00, surp2=0.038, dec2=0.070, F_l2=0.178, clen=4.15, tau2=0.096`
+    - Ep 7: `tr_loss=1.0861, val_loss=14.2361, val_p1=0.0182, val_p2=0.0614, erank=11.2, d_std=1.00, surp2=0.038, dec2=0.069, F_l2=0.182, clen=4.10, tau2=0.095`
+- **Detailed Wakeup & X-Ray Notes:**
+  - L2 `wake_reasons` (`874` total = `50` init + `824` post-init): `router: 558`, `sched: 137`, `surprise: 60`, `router+sched: 43`, `router+surprise: 25`, `sched+surprise: 1`.
+  - Chunk length distribution (`dt_2_to_5 = 85.5%`: `dt=2: 426, 3: 119, 4: 54, 5: 34`; `dt_ge_10 = 7.7%`; `pause_chunks mean_dt = 6.50`; `speed_score_spearman = +0.391`; `distractor0_xy R²: 0.8957 → 0.1446 → -1.4510`; `goal_monotonicity = 0.9367 / 0.9070`; `distractor_teleport_immunity = 0.290 vs 0.226`).
+  - Note on `L1` compute (`45.55 → 81.86 TFLOPs/ep`): because L2 chunks are now `~4×` longer (`mean_dt = 3.98` vs `1.63`), L1 plans slightly longer subgoal horizons (`mean_H = 4.59`) to reach each L2 waypoint — a direct, expected consequence of true temporal abstraction that is more than paid for by L2's `4.2×` compute reduction.
 
 ### 2026-12-12 — Kaggle E2E Test Suite, Pre-Run Audit, `LayerNorm` Collapse Diagnosis & `BatchNormRefreshCallback` (`ca14d7b`..`47982c2`)
 - **Live Kaggle Catch — `LayerNorm(2048)` Step-0 Collapse → Fixed with `BatchNorm1d` + `BatchNormRefreshCallback` (`47982c2`):**
