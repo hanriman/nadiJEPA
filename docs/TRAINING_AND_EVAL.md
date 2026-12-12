@@ -78,7 +78,7 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 ### Default NadiJEPA Loss Weights & Calibration
 | Term | Hydra Key | Default | Notes |
 | :--- | :--- | :---: | :--- |
-| Projector hidden norm | `level{l}.*.projector.norm` | `layernorm` | `LayerNorm(2048)` on all Arm 1b & Arm 6 encoders/predictors (`BatchNorm1d` kept on Arm 1a) |
+| Projector hidden norm | `level{l}.*.projector.norm` | `batchnorm` | `BatchNorm1d(2048)` on all arms + DDP-synced `refresh_batchnorm_stats()` before `validate()` / router calibration / checkpoint save (`layernorm` / `none` still configurable) |
 | Router architecture | `nadijepa.router_type` | `momentum_surprise` | Action-free $\hat{y}_t = \text{pred}(h_{t-1})$, angular score $\sin(\theta/2)$, causal `min_chunk_dt=2` at L2 (`1` at L3) |
 | Latent prediction $\mathcal{L}_{\text{pred}}^{(\ell)}$ | `level{l}.loss.embed.pred.weight` | `1.0` | Masked teacher-forced MSE over valid transitions |
 | Masked `SIGReg` $\lambda_{\text{sig}}$ | `level{l}.loss.embed.sigreg.weight` | `0.09` (`0.18` FourRoom) | `float32`, per-timestep masked DDP matching baseline `(T, B, D)` scale, `n_min=16` |

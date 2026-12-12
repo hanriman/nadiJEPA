@@ -713,6 +713,74 @@ def test_layernorm_projector_has_zero_train_eval_drift():
     assert torch.allclose(y_train, y_eval, atol=1e-6)
 
 
+def test_refresh_batchnorm_stats_fixes_eval_drift_without_side_effects():
+    """Verify refresh_batchnorm_stats eliminates BN eval drift without touching router tau or action queue."""
+    from types import SimpleNamespace
+    from utils import BatchNormRefreshCallback, refresh_batchnorm_stats
+
+    torch.manual_seed(21)
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg.level1.encoder.projector.norm = "batchnorm"
+    cfg.level1.predictor.projector.norm = "batchnorm"
+    cfg.level2.predictor.projector.norm = "batchnorm"
+    cfg.nadijepa.router_type = "momentum_surprise"
+    cfg.nadijepa.min_chunk_dt = 2
+    cfg.level2.dc.min_chunk_dt = 2
+
+    model, _ = create_world_model(cfg)
+    bn_layers = [m for m in model.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
+    assert len(bn_layers) >= 2
+
+    ds = _SyntheticClipDataset(n_clips=8, T=10, img_size=32, seed=11)
+    batch = {
+        "pixels_level1": torch.stack([ds[i]["pixels_level1"] for i in range(4)], dim=0),
+        "action_level1": torch.stack([ds[i]["action_level1"] for i in range(4)], dim=0),
+        "valid_mask_level1": torch.stack([ds[i]["valid_mask_level1"] for i in range(4)], dim=0),
+    }
+
+    # Simulate severe Ep 0-5 stale BN running stats
+    for bn in bn_layers:
+        bn.running_mean.fill_(15.0)
+        bn.running_var.fill_(0.01)
+
+    stage2 = model.get_dc_stage(2)
+    tau_before = stage2.router.tau.clone()
+    q_before = model.get_level(2).latent_action_queue.clone()
+    orig_momenta = [bn.momentum for bn in bn_layers]
+
+    model.eval()
+    with torch.no_grad():
+        z_stale = model.forward_dynamic_chunking(batch)["embed_1"]
+
+    n_run = refresh_batchnorm_stats(model, [batch], max_batches=2)
+    assert n_run == 1
+
+    # Zero side effects on router tau, action queue, training flags, and BN momentum
+    assert torch.equal(stage2.router.tau, tau_before)
+    assert torch.equal(model.get_level(2).latent_action_queue, q_before)
+    assert [bn.momentum for bn in bn_layers] == orig_momenta
+    assert all(not m.training for m in model.modules())
+
+    # After refresh, eval() matches batch-normalized forward cleanly and restores full rank
+    with torch.no_grad():
+        z_fresh = model.forward_dynamic_chunking(batch)["embed_1"]
+    from loss import compute_effective_rank
+
+    er_stale = float(compute_effective_rank(z_stale, mask=batch["valid_mask_level1"], center=False).item())
+    er_fresh = float(compute_effective_rank(z_fresh, mask=batch["valid_mask_level1"], center=False).item())
+    assert er_stale < 2.0
+    assert er_fresh > 10.0
+    assert float(z_fresh.std().item()) > 10.0 * float(z_stale.std().item())
+
+    # Callback skips sanity_checking and runs on real validation start
+    cb = BatchNormRefreshCallback(train_dataset=ds, batch_size=4, max_batches=2, seed=42)
+    pl_mod = SimpleNamespace(model=model)
+    cb.on_validation_start(SimpleNamespace(sanity_checking=True, current_epoch=0, precision="32-true", is_global_zero=True), pl_mod)
+    assert cb.refresh_count == 0
+    cb.on_validation_start(SimpleNamespace(sanity_checking=False, current_epoch=0, precision="32-true", is_global_zero=True), pl_mod)
+    assert cb.refresh_count == 1
+
+
 def test_momentum_surprise_router_parallel_online_parity_and_min_dt():
     """Verify MomentumSurpriseRouter parallel/step parity, min_dt=2 zero-dt1 invariant, and EMA tau."""
     from models.dynamic_chunking import MomentumSurpriseRouter, apply_causal_min_dt

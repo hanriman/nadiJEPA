@@ -706,6 +706,13 @@ class RouterThresholdCalibrationCallback(Callback):
         amp_dtype = torch.bfloat16 if precision == "bf16-mixed" else torch.float16
 
         with torch.amp.autocast(device_type=dev.type if dev.type in ("cuda", "cpu") else "cpu", dtype=amp_dtype, enabled=use_amp):
+            refresh_batchnorm_stats(
+                model,
+                loader,
+                max_batches=16,
+                normalize_batch=self.normalize_batch,
+                device=dev,
+            )
             taus = calibrate_router_thresholds(
                 model,
                 loader,
@@ -769,3 +776,226 @@ class RouterThresholdCalibrationCallback(Callback):
         self._initial_done = bool(state_dict.get("initial_done", False))
         self._recal_done = bool(state_dict.get("recal_done", False))
         self.calibration_count = int(state_dict.get("calibration_count", 0))
+
+
+def _move_batch_to_device(obj, device: torch.device):
+    if torch.is_tensor(obj):
+        return obj.to(device=device, non_blocking=True)
+    if isinstance(obj, dict):
+        return {k: _move_batch_to_device(v, device) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        moved = [_move_batch_to_device(v, device) for v in obj]
+        return tuple(moved) if isinstance(obj, tuple) else moved
+    return obj
+
+
+@torch.no_grad()
+def refresh_batchnorm_stats(
+    model: torch.nn.Module,
+    dataloader_or_batches,
+    *,
+    max_batches: int = 16,
+    normalize_batch=None,
+    device: torch.device | str | None = None,
+) -> int:
+    """Recompute exact cumulative BatchNorm running_mean/running_var without side effects.
+
+    Keeps the outer model in `eval()` mode (so Dropout, action queues, and MomentumSurpriseRouter
+    EMA `tau` updates remain strictly disabled) while putting ONLY `_BatchNorm` submodules into
+    cumulative-average training mode (`momentum=None`). Synchronizes exact pooled mean/variance
+    across DDP ranks unconditionally after the pass (zero deadlock risk even if `K_l == 1`).
+
+    Returns the number of batches processed.
+    """
+    bn_modules = [
+        m for m in model.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)
+    ]
+    if not bn_modules:
+        return 0
+
+    dev = (
+        torch.device(device)
+        if device is not None
+        else next(model.parameters()).device
+    )
+    saved_modes = [(m, m.training) for m in model.modules()]
+    saved_bn = [
+        (
+            bn,
+            bn.momentum,
+            bn.running_mean.clone() if bn.running_mean is not None else None,
+            bn.running_var.clone() if bn.running_var is not None else None,
+            bn.num_batches_tracked.clone() if bn.num_batches_tracked is not None else None,
+        )
+        for bn in bn_modules
+    ]
+
+    batches_run = 0
+    try:
+        model.eval()
+        for bn in bn_modules:
+            bn.reset_running_stats()
+            bn.momentum = None
+            bn.train()
+
+        for batch_idx, raw_batch in enumerate(dataloader_or_batches):
+            if max_batches is not None and batch_idx >= int(max_batches):
+                break
+            batch = _move_batch_to_device(raw_batch, dev)
+            if normalize_batch is not None:
+                normalize_batch(batch)
+            if getattr(model, "dynamic_chunking", False):
+                model.forward_dynamic_chunking(batch)
+            else:
+                from models.module import build_causal_padding_mask
+
+                out = model.encode_hierarchical(batch)
+                for level in range(1, int(getattr(model, "num_levels", 1)) + 1):
+                    jepa = model.get_level(level)
+                    emb = out.get(f"embed_{level}")
+                    act = out.get(f"action_{level}")
+                    if emb is None or act is None or emb.size(1) < 2:
+                        continue
+                    vm = out.get(f"valid_mask_{level}", None)
+                    if vm is not None:
+                        vm_b = vm.to(device=emb.device, dtype=torch.bool)
+                        trans_mask = vm_b[:, :-1] & vm_b[:, 1:]
+                        if bool(trans_mask.any().item()):
+                            attn_mask = build_causal_padding_mask(vm_b[:, :-1])
+                            jepa.predict(
+                                emb[:, :-1],
+                                act[:, :-1],
+                                attn_mask=attn_mask,
+                                valid_mask=trans_mask,
+                            )
+                    else:
+                        inner_pred = getattr(jepa.predictor, "predictor", jepa.predictor)
+                        hist = min(
+                            emb.size(1) - 1,
+                            int(getattr(inner_pred, "num_frames", emb.size(1) - 1)),
+                        )
+                        if hist >= 1:
+                            jepa.predict(emb[:, :hist], act[:, :hist])
+            batches_run += 1
+
+        # Restore any BN layer that received 0 valid updates (e.g. degenerate K_l == 1)
+        for bn, _, prev_mean, prev_var, prev_n in saved_bn:
+            tracked = (
+                int(bn.num_batches_tracked.item())
+                if bn.num_batches_tracked is not None
+                else batches_run
+            )
+            if tracked <= 0:
+                if bn.running_mean is not None and prev_mean is not None:
+                    bn.running_mean.copy_(prev_mean)
+                if bn.running_var is not None and prev_var is not None:
+                    bn.running_var.copy_(prev_var)
+                if bn.num_batches_tracked is not None and prev_n is not None:
+                    bn.num_batches_tracked.copy_(prev_n)
+
+        # Unconditional DDP sync of exact pooled mean and variance across all ranks
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            for bn in bn_modules:
+                if bn.running_mean is not None and bn.running_var is not None:
+                    mean_local = bn.running_mean.float().clone()
+                    mean_global = mean_local.clone()
+                    torch.distributed.all_reduce(mean_global, op=torch.distributed.ReduceOp.AVG)
+                    var_with_shift = bn.running_var.float() + (mean_local - mean_global).square()
+                    torch.distributed.all_reduce(var_with_shift, op=torch.distributed.ReduceOp.AVG)
+                    bn.running_mean.copy_(mean_global.to(dtype=bn.running_mean.dtype))
+                    bn.running_var.copy_(var_with_shift.to(dtype=bn.running_var.dtype))
+    finally:
+        for bn, old_m, _, _, _ in saved_bn:
+            bn.momentum = old_m
+        for m, was_training in saved_modes:
+            m.train(was_training)
+
+    return batches_run
+
+
+class BatchNormRefreshCallback(Callback):
+    """Refresh BatchNorm running stats before each validation epoch (eliminates train/eval BN lag).
+
+    Runs on `on_validation_start` (skipping pre-training sanity checks), so validation, end-of-epoch
+    router recalibration, and epoch/final `*_object.ckpt` dumps all see fresh, DDP-synced BN stats.
+    """
+
+    def __init__(
+        self,
+        *,
+        train_dataset,
+        batch_size: int = 32,
+        max_batches: int = 16,
+        seed: int = 42,
+        normalize_batch=None,
+    ):
+        super().__init__()
+        self.train_dataset = train_dataset
+        self.batch_size = max(2, int(batch_size))
+        self.max_batches = max(1, int(max_batches))
+        self.seed = int(seed)
+        self.normalize_batch = normalize_batch
+        self.refresh_count = 0
+
+    def _build_loader(self, epoch: int):
+        from torch.utils.data import DataLoader, Subset
+
+        n_total = len(self.train_dataset)
+        if n_total < 2:
+            return []
+        world_size = (
+            torch.distributed.get_world_size()
+            if torch.distributed.is_available() and torch.distributed.is_initialized()
+            else 1
+        )
+        rank = (
+            torch.distributed.get_rank()
+            if torch.distributed.is_available() and torch.distributed.is_initialized()
+            else 0
+        )
+        n_select = min(self.max_batches * self.batch_size * world_size, n_total)
+        gen = torch.Generator().manual_seed(self.seed + int(epoch) * 997)
+        perm = torch.randperm(n_total, generator=gen)[:n_select].tolist()
+        shard_indices = perm[rank::world_size]
+        if len(shard_indices) < 2:
+            return []
+        subset = Subset(self.train_dataset, shard_indices)
+        return DataLoader(
+            subset,
+            batch_size=min(self.batch_size, len(subset)),
+            shuffle=False,
+            drop_last=len(subset) > self.batch_size and (len(subset) % self.batch_size == 1),
+            num_workers=0,
+            pin_memory=False,
+        )
+
+    def on_validation_start(self, trainer, pl_module):
+        if getattr(trainer, "sanity_checking", False):
+            return
+        model = getattr(pl_module, "model", pl_module)
+        epoch = int(getattr(trainer, "current_epoch", 0))
+        loader = self._build_loader(epoch)
+        if not loader:
+            return
+        dev = next(model.parameters()).device
+        precision = str(getattr(trainer, "precision", "32-true"))
+        use_amp = dev.type == "cuda" and precision in ("16-mixed", "bf16-mixed")
+        amp_dtype = torch.bfloat16 if precision == "bf16-mixed" else torch.float16
+        with torch.amp.autocast(
+            device_type=dev.type if dev.type in ("cuda", "cpu") else "cpu",
+            dtype=amp_dtype,
+            enabled=use_amp,
+        ):
+            n_batches = refresh_batchnorm_stats(
+                model,
+                loader,
+                max_batches=self.max_batches,
+                normalize_batch=self.normalize_batch,
+                device=dev,
+            )
+        if n_batches > 0:
+            self.refresh_count += 1
+            if getattr(trainer, "is_global_zero", True):
+                logging.info(
+                    f"[bn_refresh] epoch={epoch} refreshed BatchNorm running stats over {n_batches} batches."
+                )

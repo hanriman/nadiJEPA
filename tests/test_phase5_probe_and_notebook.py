@@ -666,11 +666,11 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
             assert cfg.level1.predictor.use_rope is True
             assert cfg.level2.predictor.use_rope is True
             assert float(cfg.level2.lr) == pytest.approx(1.5e-5)
-            assert cfg.level1.encoder.projector.norm == "layernorm"
-            assert cfg.level1.predictor.projector.norm == "layernorm"
-            assert cfg.level2.predictor.projector.norm == "layernorm"
+            assert cfg.level1.encoder.projector.norm == "batchnorm"
+            assert cfg.level1.predictor.projector.norm == "batchnorm"
+            assert cfg.level2.predictor.projector.norm == "batchnorm"
             if int(cfg.num_levels) >= 3:
-                assert cfg.level3.predictor.projector.norm == "layernorm"
+                assert cfg.level3.predictor.projector.norm == "batchnorm"
             assert int(cfg.data.dataset.max_level1_frames) == 16
             assert int(cfg.data.dataset.clip_start_stride) == 3
             if "nadijepa" in name:

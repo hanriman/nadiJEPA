@@ -204,19 +204,22 @@ class FusionEncoder(nn.Module):
                     embed = fused.new_zeros((fused.size(0), sample.size(-1))) + sample.sum() * 0.0
                 else:
                     valid_fused = fused[vm_flat]
-                    if n_valid == 1 and self.training:
+                    if n_valid == 1:
                         bn_states = [
                             (m, m.training)
                             for m in self.projector.modules()
-                            if isinstance(m, nn.modules.batchnorm._BatchNorm)
+                            if isinstance(m, nn.modules.batchnorm._BatchNorm) and m.training
                         ]
-                        try:
-                            for m, _ in bn_states:
-                                m.eval()
+                        if bn_states:
+                            try:
+                                for m, _ in bn_states:
+                                    m.eval()
+                                proj_valid = self.projector(valid_fused)
+                            finally:
+                                for m, was_tr in bn_states:
+                                    m.train(was_tr)
+                        else:
                             proj_valid = self.projector(valid_fused)
-                        finally:
-                            for m, was_tr in bn_states:
-                                m.train(was_tr)
                     else:
                         proj_valid = self.projector(valid_fused)
                     embed = proj_valid.new_zeros((fused.size(0), proj_valid.size(-1)))
@@ -261,19 +264,22 @@ class ProjectedPredictor(nn.Module):
                     dummy = dummy + p.sum() * 0.0
             return preds.new_zeros((B, T, out_dim)) + dummy
 
-        if n_valid == 1 and self.training:
+        if n_valid == 1:
             bn_states = [
                 (m, m.training)
                 for m in self.projector.modules()
-                if isinstance(m, nn.modules.batchnorm._BatchNorm)
+                if isinstance(m, nn.modules.batchnorm._BatchNorm) and m.training
             ]
-            try:
-                for m, _ in bn_states:
-                    m.eval()
+            if bn_states:
+                try:
+                    for m, _ in bn_states:
+                        m.eval()
+                    proj_valid = self.projector(valid_preds)
+                finally:
+                    for m, was_tr in bn_states:
+                        m.train(was_tr)
+            else:
                 proj_valid = self.projector(valid_preds)
-            finally:
-                for m, was_tr in bn_states:
-                    m.train(was_tr)
         else:
             proj_valid = self.projector(valid_preds)
 

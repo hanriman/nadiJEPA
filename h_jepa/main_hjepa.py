@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader
 from hjepa_utils import create_world_model, hjepa_forward, resolve_nadi_cfg
 from models.mamba2_wrapper import resolve_mamba_backend
 from utils import (
+    BatchNormRefreshCallback,
     GracefulSessionStop,
     ModelObjectCallBack,
     DebugArtifactCleanupCallback,
@@ -557,6 +558,24 @@ def run(cfg):
         if resume_enabled
         else []
     )
+    # Refresh BatchNorm running stats before each validation epoch (eliminates Ep 0-5 BN eval drift)
+    has_batchnorm = any(
+        isinstance(m, torch.nn.modules.batchnorm._BatchNorm)
+        for m in world_model.model.modules()
+    )
+    bn_refresh_callbacks = (
+        [
+            BatchNormRefreshCallback(
+                train_dataset=train_dataset,
+                batch_size=min(32, int(cfg.loader.batch_size)),
+                max_batches=16,
+                seed=int(cfg.seed),
+                normalize_batch=_normalize_uint8_images_on_device,
+            )
+        ]
+        if has_batchnorm
+        else []
+    )
     # Upgrade 1: Clamped sequential router threshold calibration (Step 0 + optional recalibrate_epoch / recalibrate_step)
     calibration_callbacks = []
     if bool(getattr(world_model.model, "dynamic_chunking", False)) and bool(
@@ -600,6 +619,7 @@ def run(cfg):
     trainer = pl.Trainer(
         **trainer_kwargs,
         callbacks=[
+            *bn_refresh_callbacks,
             *calibration_callbacks,
             debug_cleanup_callback,
             object_dump_callback,
