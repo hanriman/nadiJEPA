@@ -244,7 +244,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
 
     # 2 Kaggle end-to-end test notebooks (Train -> Eval -> X-Ray -> Zip)
     expected_kaggle_test = {
-        "fourroom_mini_e2e.ipynb": ('ENV = "fourroom"', 'DATASET_MODE = "fourroom_mini"', "TOTAL_TRANSITIONS = 250000"),
+        "fourroom_mini_e2e.ipynb": ('ENV = "fourroom"', 'DATASET_MODE = "fourroom_mini"', "TOTAL_TRANSITIONS = None"),
         "pusht10k_e2e.ipynb": ('ENV = "pusht"', 'DATASET_MODE = "pusht10k"', "TOTAL_TRANSITIONS = None"),
     }
     actual_kaggle_test = {p.name for p in (ROOT / "notebooks" / "kaggle" / "test").glob("*.ipynb")}
