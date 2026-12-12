@@ -191,7 +191,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert "runner.summarize_train_session(" in code_cells[7].source
         assert "runner.run_eval()" not in full_source
         assert 'RESUME_MODE = "fresh"' in code_cells[0].source
-        assert "MAX_SESSION_MINUTES = 660" in code_cells[0].source
+        assert "MAX_SESSION_MINUTES = None" in code_cells[0].source
         assert "RESUME_EVERY_N_MINUTES = 15" in code_cells[0].source
         assert "SESSION_XRAY_EPISODES = 16" in code_cells[0].source
         assert "SESSION_EVAL_TASKS = 2" in code_cells[0].source
@@ -270,6 +270,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
         assert exp_env in code_cells[0].source
         assert exp_ds in code_cells[0].source
         assert exp_trans in code_cells[0].source
+        assert "MAX_SESSION_MINUTES = None" in code_cells[0].source
         assert "runner.setup_env()" in code_cells[1].source
         assert 'REPO_DIR = Path("/tmp/nadiJEPA") if IS_KAGGLE' in code_cells[1].source
         assert "runner.validate_resume_state()" in code_cells[2].source

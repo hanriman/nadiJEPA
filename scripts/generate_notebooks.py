@@ -454,7 +454,7 @@ def _kaggle_train_config_source(spec: ArmSpec) -> str:
         "# Multi-Session Kaggle 'Save & Run All (Commit)' Controls (validated in Cell 3 BEFORE pytest & download)",
         'RESUME_MODE = "fresh"          # "fresh" (Session 1) | "require" (Session 2+; auto-discovers attached Kaggle input)',
         "RESUME_EVERY_N_MINUTES = 15    # Periodic full-state resume checkpoint interval in minutes",
-        "MAX_SESSION_MINUTES = 660      # 11h clean pause margin before Kaggle's 12h hard timeout",
+        "MAX_SESSION_MINUTES = None     # Disabled by default (control per-session length via MAX_EPOCHS / MAX_SESSION_EPOCHS)",
         "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (keeps MAX_EPOCHS LR curve intact)",
         "",
         "# Post-Session Diagnostics (~2-3 min inside Kaggle's 60-min safety margin)",
@@ -541,7 +541,7 @@ def build_kaggle_train_notebook(spec: ArmSpec) -> nbf.NotebookNode:
 {spec.description}
 
 > **Kaggle Commit Workflow ("Save & Run All"):** Select **Accelerator: GPU T4 x2** and **Internet: On** (zero tokens or secrets required).
-> - **Session 1:** Keep `RESUME_MODE = "fresh"` with no prior run attached under **Add Input**, then click **Save & Run All**. If training does not finish within `MAX_SESSION_MINUTES = 660` (11h), it pauses cleanly before Kaggle's 12h timeout and commits `lightning_resume/last.ckpt` + `resume_fingerprint.json`.
+> - **Session 1:** Keep `RESUME_MODE = "fresh"` with no prior run attached under **Add Input**, then click **Save & Run All**. Control per-session duration with `MAX_EPOCHS` or `MAX_SESSION_EPOCHS` (`MAX_SESSION_MINUTES = None` by default); pausing cleanly commits `lightning_resume/last.ckpt` + `resume_fingerprint.json`.
 > - **Session 2+:** Attach the previous version's output under **Add Input**, set `RESUME_MODE = "require"`, and click **Save & Run All** (input path is auto-discovered). **Cell 3** validates resume state & hardware lock *before* pytest and dataset download.
 > - **Diagnostics Included:** Cell 7 runs fast Tier B (2-task eval) + Tier A (16-ep Latent X-Ray) + `OK`/`WARNING` health flags right before commit.
 > - **When Complete:** Attach this notebook's output to `notebooks/kaggle/fourroom/eval/{spec.notebook_filename}` to run full 50-task 2-GPU Planning Eval, 40-ep Latent X-Ray, and `.zip` packaging.
@@ -823,7 +823,7 @@ def _kaggle_test_config_source(cfg: dict[str, object]) -> str:
         "SKIP_TRAINING = False          # True = skip training & evaluate restored checkpoint",
         'RESUME_MODE = "fresh"          # "fresh" | "require" (auto-discovers attached Kaggle input)',
         "RESUME_EVERY_N_MINUTES = 15    # Periodic full-state resume checkpoint interval in minutes",
-        "MAX_SESSION_MINUTES = 540      # 9h training cap so Eval + X-Ray + Zip finish under Kaggle's 12h limit",
+        "MAX_SESSION_MINUTES = None     # Disabled by default (control per-session length via MAX_EPOCHS / MAX_SESSION_EPOCHS)",
         "MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap (keeps MAX_EPOCHS LR curve intact)",
         "SESSION_XRAY_EPISODES = 16     # Interim Tier A X-Ray if paused before completion (0 = off)",
         "SESSION_EVAL_TASKS = 2         # Interim Tier B eval if paused before completion (0 = off)",
@@ -907,7 +907,7 @@ def build_kaggle_test_notebook(cfg: dict[str, object]) -> nbf.NotebookNode:
 
 > **All-in-One Kaggle Workflow ("Save & Run All"):** Select **Accelerator: GPU T4 x2** and **Internet: On** (zero tokens or secrets required).
 > - **One Downloadable Output:** Cell 10 writes a single lean `*_artifacts.zip` directly into `/kaggle/working/` containing checkpoints, TensorBoard/CSV logs, `eval/` results, and `xray/` reports (excluding heavy `*_epoch_*_object.ckpt` and `lightning_resume/*` files).
-> - **9h+3h Margin:** Training uses `MAX_SESSION_MINUTES = 540` (9h) so Planning Eval, Latent X-Ray, and `.zip` packaging fit cleanly under Kaggle's 12h commit timeout. If training pauses early, attach the commit output under **Add Input** and re-run with `RESUME_MODE = "require"`.
+> - **Epoch-Controlled Sessions:** `MAX_SESSION_MINUTES = None` by default — control run duration cleanly via `MAX_EPOCHS` (or `MAX_SESSION_EPOCHS` to pause across commits). If training pauses early, attach the commit output under **Add Input** and re-run with `RESUME_MODE = "require"`.
 
 ### Notebook Flow
 1. **Cell 1 *(Edit Here)*:** Environment, arm, small dataset (`DATASET_MODE` / `TOTAL_TRANSITIONS`), epochs/stride, and eval/X-Ray counts.
