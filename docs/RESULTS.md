@@ -18,7 +18,7 @@
 | `12` | **Arm 1a: Official Flat LeWM (L=1)** | Official pretrained ckpt (FP32) | 42–44 | — | *TBD* | *TBD* | *TBD* | N/A | *TBD* |
 | `03` | **Arm 1b: VarClip Control (L=2)** | Fixed `s=2` + varclip + RoPE | 42–44 | — | *TBD* | *TBD* | *TBD* | — | *TBD* |
 | `01` | **Arm 6: NadiJEPA (L=2) — v1 *(pre-fix)*** | `T1=32, s=5`, 9 ep *(router sat. bug)* | **42** | 27,864 | **`10.0`** (5/50) | `84.40` | `605.3` *(L1: 14.0, L2: 591.3)* | `89.6%` (806/900) | `216.1m` (`L4`) |
-| `01` | **Arm 6: NadiJEPA (L=2) — v3 *(ready)*** | `LayerNorm` + angular `MomentumSurprise` + `min_dt=2` + 4-DOF pooler | 42–44 | — | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| `01` | **Arm 6: NadiJEPA (L=2) — v3 *(ready)*** | `BN+refresh` + angular `MomentumSurprise` + `min_dt=2` + 4-DOF pooler | 42–44 | — | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | `02` | **Arm 5: Every-Step Replan (L=2)** | Eval-only on `01` v3 ckpt | 42–44 | 0 | *TBD* | *TBD* | *TBD* | `100%` | *TBD* |
 | `05` | **Arm 6: NadiJEPA (L=3) — v3** | 3-level recursive DC | 42–44 | — | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | `06` | **Arm 1b: VarClip Control (L=3)** | Fixed `s2=s3=2` + varclip + RoPE | 42–44 | — | *TBD* | *TBD* | *TBD* | — | *TBD* |
@@ -89,11 +89,11 @@
 | `eval/04` | **Arm 1a: Official H-JEPA (L=2)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
 | `eval/07` | **Arm 1a: Official H-JEPA (L=3)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
 | `eval/12` | **Arm 1a: Official Flat LeWM (L=1)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | N/A | — |
-| `03` | **Arm 1b: VarClip Control (L=2)** | Pending (v3 `LayerNorm`, Kaggle `T4 x2`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
-| `01` | **Arm 6: NadiJEPA (L=2) — v2 *(FourRoom-Mini 250k)*** | `T1=16, s=2`, 7 ep (`6,503` steps, `CosineRouter` + `BN`) | **42** | **`24.0`** (12/50) | `399.5` *(L1: 45.6, L2: 354.0; `98.1%` L2 wake)* | `0.588 / 1.63` *(`80.1% dt=1`, `tau=0.25`)* | `0.601 vs 0.586` *(immune)* |
-| `01` | **Arm 6: NadiJEPA (L=2) — v3 *(ready)*** | `LayerNorm` + angular `MomentumSurprise` + `min_dt=2` + 4-DOF pooler + `sched_slack=1` | 42–44 | *TBD* | *TBD* | *TBD* | *TBD* |
+| `03` | **Arm 1b: VarClip Control (L=2)** | Pending (v3 `BN+refresh`, Kaggle `T4 x2`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
+| `01` | **Arm 6: NadiJEPA (L=2) — v2 *(FourRoom-Mini 250k)*** | `T1=16, s=2`, 7 ep (`6,503` steps, `CosineRouter` + `BN`) | **42** | **`24.0`** (12/50) | `399.5` *(L1: `42.0×1.084=45.6`, L2: `40.2×8.800=354.0`; `95.8%` L2 wake)* | `0.588 / 1.63` *(`80.1% dt=1`, `tau=0.25`)* | `0.601 vs 0.586` *(immune)* |
+| `01` | **Arm 6: NadiJEPA (L=2) — v3 *(running)*** | `BN+refresh` + angular `MomentumSurprise` + `min_dt=2` + 4-DOF pooler + `sched_slack=1` | 42–44 | *TBD* | *TBD* | *TBD* | *TBD* |
 | `eval/02` | **Arm 5: Every-Step Replan (L=2)** | Eval-only on `01` v3 ckpt | 42–44 | *TBD* | *TBD* | *TBD* | — |
-| `06` | **Arm 1b: VarClip Control (L=3)** | Pending (v3 `LayerNorm`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
+| `06` | **Arm 1b: VarClip Control (L=3)** | Pending (v3 `BN+refresh`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
 | `05` | **Arm 6: NadiJEPA (L=3) — v3** | Pending (v3) | 42–44 | *TBD* | *TBD* | *TBD* | *TBD* |
 
 ### 4.1 FourRoom-Mini v2 Latent X-Ray (`fourroommini_6_nadijepa_l2`, Seed 42, 40 Val Ep)
@@ -127,3 +127,4 @@
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Colab `1× L4` (24 GB)** | NadiJEPA L=2 (`T1=32, s=5`) | `bf16-mixed` | `~2.7 s/step` | `6.5 / 23.0 GiB` | `2.45–2.92h` (3,096 steps) | `~24.1h` | `216.1m` *(v1 pre-fix)* |
 | **Colab `1× T4` (15 GB)** | NadiJEPA L=2 (`T1=32, s=5`) | `16-mixed` | `~5.2 s/step` | `6.2 / 15.3 GiB` | `~4.5–5.0h` (3,096 steps) | `~45–62h` | `36.1m` *(Official H-JEPA FP32)* |
+| **Kaggle `2× T4` (15 GB × 2)** | NadiJEPA L=2 FourRoom-Mini (`T1=16, s=2`) | `16-mixed` | `~2.5–3.0 s/step` | `5.2–5.4 / 15.3 GiB` | `~45 min` (929 steps) | `~5.4h` (7 ep) | `218.6m` *(v2)* / `~70–95m` *(v3 proj.)* |

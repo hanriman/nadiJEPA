@@ -84,7 +84,7 @@ In `h_jepa/nadi_solver.py`:
 
 ---
 
-## 6. Automated Verification Suite (`tests/`, 100 Tests)
+## 6. Automated Verification Suite (`tests/`, 101 Tests)
 
 Every implementation phase, routing/ratio-loss upgrade, resumable training guard, and v2/v3 fix has automated exit-criteria tests under `tests/`. Run the full suite before launching GPU runs:
 
@@ -106,4 +106,4 @@ uv run pytest tests/ -v
 | **Upgrades** | `tests/test_routing_and_ratio_upgrades.py` | Sequential router threshold calibration, clamp & checkpoint round-trip; `BatchNormRefreshCallback` / `refresh_batchnorm_stats()` zero-drift & zero-side-effect audit + `LayerNorm` option; `MomentumSurpriseRouter` bit-for-bit parallel vs. online `step()` parity, `min_chunk_dt=2` zero-`dt1` invariant, EMA `tau`, end-to-end `HJEPA` + `NadiHierarchicalSolver` `sched_floor`/`sched_slack` & `wake_reason` telemetry; `piecewise_linear` `p_ratio` non-saturation & legacy v1 `"sigmoid"` fallback; `recalibrate_epoch=1` single-fire guard; 2-rank `gloo` DDP global $\mathcal{L}_{\text{ratio}}$ parity; inference slider monotonicity & online step parity. |
 | **Resume & Diag** | `tests/test_resumable_training.py` | Strict `RESUME_MODE = "fresh" \| "require"` validation (`auto` rejected), hardware/schedule fingerprint lock, `GracefulSessionStop`, completion-only `ModelObjectCallBack`, `/kaggle/input` auto-discovery & `/tmp` isolation, epoch-based & step-based calibration resume safety, live `spt/runs/**/metrics.csv` parsing/formatting, and Tier A+B `run_session_diagnostics()` health flags. |
 
-- All **99 core tests** pass on CPU (`gloo` DDP + pure-PyTorch Mamba-2). `test_mamba2_cuda_vs_pytorch_parity_if_available` automatically runs on Ampere+ CUDA GPUs with `mamba-ssm` installed and skips cleanly on CPU / Turing T4 (`99 passed, 1 skipped`).
+- All **100 core tests** pass on CPU (`gloo` DDP + pure-PyTorch Mamba-2). `test_mamba2_cuda_vs_pytorch_parity_if_available` automatically runs on Ampere+ CUDA GPUs with `mamba-ssm` installed and skips cleanly on CPU / Turing T4 (`100 passed, 1 skipped`).
