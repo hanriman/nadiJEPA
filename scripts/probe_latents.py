@@ -499,9 +499,10 @@ def _gd_landscape_audit(
                 if step == 0 and a_opt.grad is not None:
                     init_gn = float(a_opt.grad.norm().item())
                 opt.step()
-                final_c = float(c.item())
 
             with torch.no_grad():
+                if gd_steps > 0:
+                    final_c = float(_rollout_cost(z0, goal, a_opt).item())
                 cos = float(
                     F.cosine_similarity(
                         a_opt.detach().reshape(1, -1), a_gt.reshape(1, -1), eps=1e-8

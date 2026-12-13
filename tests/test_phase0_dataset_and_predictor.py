@@ -11,7 +11,7 @@ from torch.utils.data import DataLoader
 
 from models.encoders.hf_vit import create_hf_vit
 from models.module import build_causal_padding_mask
-from models.predictors.predictors import ARPredictor
+from models.predictors.predictors import ARPredictor, CausalTransformerPredictor
 from stable_worldmodel.data.dataset import HDF5Dataset
 
 
@@ -126,3 +126,37 @@ def test_hf_vit_no_unused_mask_token():
     out.sum().backward()
     unused = [n for n, p in vit.named_parameters() if p.requires_grad and p.grad is None]
     assert unused == [], f"Unused ViT parameters found: {unused}"
+
+
+def test_causal_transformer_predictor_attn_mask_and_padding_isolation():
+    torch.manual_seed(0)
+    D, A, T = 32, 4, 8
+    pred = CausalTransformerPredictor(
+        input_dim=D,
+        action_dim=A,
+        depth=2,
+        heads=4,
+        dim_head=8,
+        mlp_ratio=2.0,
+        max_seq_len=16,
+        dropout=0.0,
+        emb_dropout=0.0,
+    ).eval()
+
+    x = torch.randn(2, T, D)
+    c = torch.randn(2, T, A)
+    mask_full = build_causal_padding_mask(torch.ones(2, T, dtype=torch.bool))
+    y_nomask = pred(x, c)
+    y_masked = pred(x, c, attn_mask=mask_full)
+    assert torch.allclose(y_nomask, y_masked, atol=1e-6)
+
+    valid = torch.tensor([[True] * 5 + [False] * 3, [True] * 3 + [False] * 5])
+    mask_pad = build_causal_padding_mask(valid)
+    x_alt = x.clone()
+    x_alt[0, 5:] += 100.0
+    x_alt[1, 3:] -= 50.0
+    y_pad1 = pred(x, c, attn_mask=mask_pad)
+    y_pad2 = pred(x_alt, c, attn_mask=mask_pad)
+    assert torch.isfinite(y_pad1).all()
+    assert torch.allclose(y_pad1[0, :5], y_pad2[0, :5], atol=1e-6)
+    assert torch.allclose(y_pad1[1, :3], y_pad2[1, :3], atol=1e-6)

@@ -87,13 +87,16 @@ class _CTAttention(nn.Module):
         self.to_qkv = nn.Linear(dim, dim_head * heads * 3, bias=False)
         self.to_out = nn.Sequential(nn.Linear(dim_head * heads, dim), nn.Dropout(dropout))
 
-    def forward(self, x):
+    def forward(self, x, attn_mask=None):
         q, k, v = (
             t.view(t.shape[0], t.shape[1], self.heads, -1).transpose(1, 2)
             for t in self.to_qkv(x).chunk(3, dim=-1)
         )  # each [B, heads, T, dim_head]
         drop = self.dropout if self.training else 0.0
-        out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop, is_causal=True)
+        if attn_mask is not None:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop, is_causal=False)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop, is_causal=True)
         out = out.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1)  # [B, T, heads * dim_head]
         return self.to_out(out)
 
@@ -109,11 +112,11 @@ class _CTConditionalBlock(nn.Module):
         nn.init.normal_(self.adaLN_modulation[-1].weight, std=adaln_init_scale)
         nn.init.constant_(self.adaLN_modulation[-1].bias, 0)
 
-    def forward(self, x, c):
+    def forward(self, x, c, attn_mask=None):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.adaLN_modulation(c).chunk(6, dim=-1)
         )
-        x = x + gate_msa * self.attn(self.norm1(x) * (1 + scale_msa) + shift_msa)
+        x = x + gate_msa * self.attn(self.norm1(x) * (1 + scale_msa) + shift_msa, attn_mask=attn_mask)
         x = x + gate_mlp * self.mlp(self.norm2(x) * (1 + scale_mlp) + shift_mlp)
         return x
 
@@ -134,11 +137,11 @@ class _CTTransformer(nn.Module):
             ]
         )
 
-    def forward(self, x, c):
+    def forward(self, x, c, attn_mask=None):
         x = self.input_proj(x)
         c = self.cond_proj(c)
         for block in self.layers:
-            x = block(x, c)
+            x = block(x, c, attn_mask=attn_mask)
         return self.output_proj(self.norm(x))
 
 
@@ -175,6 +178,6 @@ class CausalTransformerPredictor(nn.Module):
             adaln_init_scale=adaln_init_scale,
         )
 
-    def forward(self, x, c):
+    def forward(self, x, c, attn_mask=None):
         x = self.emb_dropout(x + self.pos_embedding[:, : x.size(1)])
-        return self.transformer(x, self.action_embedder(c))
+        return self.transformer(x, self.action_embedder(c), attn_mask=attn_mask)

@@ -1468,3 +1468,47 @@ def test_arm1b_stride3_varclip_t16_geometry_solver_and_runner_isolation(tmp_path
     assert r_s3.spec.eval_cfg == "fourroom_varclip_s3_l2"
     assert "hierarchical_plan_config.level2.horizon=24" in r_s2.eval_overrides
     assert r_s2._eval_tag() == "h24_"
+
+
+def test_gd_landscape_audit_measures_final_c_after_last_opt_step():
+    from scripts.probe_latents import _gd_landscape_audit
+
+    torch.manual_seed(0)
+    D, A_RAW, H = 8, 2, 3
+
+    class _DummyJepa1(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.action_proj = torch.nn.Linear(A_RAW, D, bias=False)
+            self.predictor = torch.nn.Identity()
+            self.predictor.num_frames = 4
+
+        def action_embed(self, a: torch.Tensor) -> torch.Tensor:
+            return self.action_proj(a)
+
+        def predict(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            return x[:, -1:] + c[:, -1:]
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.levels = torch.nn.ModuleList([_DummyJepa1()])
+
+        def get_level(self, level: int) -> torch.nn.Module:
+            return self.levels[level - 1]
+
+    model = _DummyModel().eval()
+    z_seq = torch.randn(H + 2, D)
+    a_gt = torch.randn(H + 1, A_RAW)
+    # Zero-action initial cost before the single GD step:
+    with torch.no_grad():
+        cur = z_seq[0].unsqueeze(0).unsqueeze(0)
+        c_zero = torch.nn.functional.mse_loss(cur[0, -1], z_seq[H]).item()
+
+    audit = _gd_landscape_audit(
+        model, [z_seq], [a_gt], horizon=H, gd_steps=1, lr=0.2, max_samples=1
+    )
+    assert audit["n_audited"] == 1
+    assert audit["gd_final_mean"] < c_zero - 1e-3, (
+        f"Expected gd_final_mean ({audit['gd_final_mean']}) to reflect post-step cost (< c_zero={c_zero})"
+    )

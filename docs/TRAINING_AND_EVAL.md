@@ -103,7 +103,7 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 
 ### Clip Budget (`max_level1_frames: 16` at $L=2$, `24` at $L=3$, `clip_start_stride: 3`)
 - At $T_1 = 16$ (`80` raw frames — covering the full `75`-step Push-T/FourRoom horizon, ~8 Level-2 chunks, and ~4 Level-3 chunks with `min_level1_frames = 4` = 0% episode rejection), `clip_start_stride = 3` rotates the phase `ep % 3` across episodes, providing `1.67×` more optimizer updates than `T1=32, stride=5` (`~46.4k` Push-T steps / `~18.2k` FourRoom steps) while running `~10–15%` faster.
-- Official Arm 1a keeps unmodified `T1 = 7` ($L=2$) / `T1 = 13` ($L=3$) with `CLIP_START_STRIDE = 1`. Override `CLIP_START_STRIDE = 2` or `1` in notebook Cell 1/2 if you want denser optimizer steps at proportionally higher compute.
+- Official Arm 1a keeps unmodified `T1 = 7` ($L=2$) / `T1 = 13` ($L=3$) with `CLIP_START_STRIDE = 1`. Override `CLIP_START_STRIDE = 2` or `1` in notebook Cell 1/2 if you want denser optimizer steps at proportionally higher compute (note: the FourRoom-Mini E2E notebook `fourroom_mini_e2e.ipynb` overrides `clip_start_stride=2`, whereas the YAML configs default to `3`).
 
 ---
 
@@ -145,8 +145,8 @@ for R in 0.75 1.20; do
     output.dir="eval_r${R}"
 done
 
-# Zero-training FourRoom horizon-confound eval overrides (pass BOTH h_cap & level2.horizon when capping NadiJEPA!)
-# 1) Capped NadiJEPA v3 (mean_dt=3.98 ckpt -> 120 env steps; use 8 for post-fix mean_dt=3.0 ckpts):
+# Zero-training FourRoom horizon-confound eval overrides — PENDING (not yet run as of 2026-12-13; pass BOTH h_cap & level2.horizon when capping NadiJEPA!)
+# 1) Capped NadiJEPA v3 (mean_dt=3.98 pre-fix ckpt -> 120 env steps; use 8 for post-fix mean_dt=3.0 ckpts):
 uv run python eval.py --config-name fourroom_nadijepa_l2 seed=42 \
   policy="$NADI_CKPT" eval.num_eval=50 \
   nadi_plan.h_cap=6 hierarchical_plan_config.level2.horizon=6 \
@@ -195,4 +195,4 @@ uv run python scripts/probe_latents.py \
 2. **`open_loop_rollout`:** Level-1 rollout `mse` / `nmse` for `h = 1..20` plus `mean_nmse` (including `2 -> 1` AdaLN conditioning when enabled).
 3. **`goal_monotonicity`:** Per-level Pearson $r$ and Spearman $\rho$ across $\Delta t \in \{5, 15, 30, 50, 75\}$ raw steps.
 4. **`gd_landscape_audit`:** `cost_gt_mean`, `gd_final_mean`, `init_grad_norm_mean`, `gt_planned_cosine_mean` (`SDPBackend.MATH`), `hit_max_iters_fraction`, and `total_tflops`.
-5. **`nadijepa_boundaries`:** Boundary rate $F_\ell$, calibrated/EMA threshold $\tau_\ell$, chunk duration $\Delta t_k^{(\ell)}$ histogram + `dt1_fraction`/`dt_2_to_5_fraction`/`dt_ge_10_fraction`, scale-invariant **`motion_alignment`** (`F(moving/pause/straight/turn/stop_start)`, `turn_over_straight_ratio`, `moving_chunks` vs. `pause_chunks`, `speed_score_spearman`), Push-T `contact_alignment`, and FourRoom `distractor_teleport_immunity`. (`notebook_runner.py` flags `WARNING` on `dt1 > 65%` or anti-aligned `sel < 1.0×` via `router_motion_l2`.)
+5. **`nadijepa_boundaries`:** Boundary rate $F_\ell$, calibrated/EMA threshold $\tau_\ell$, chunk duration $\Delta t_k^{(\ell)}$ histogram + `dt1_fraction`/`dt_2_to_5_fraction`/`dt_ge_10_fraction` *(note: `dt1_fraction = 0%` is mechanically enforced by `min_chunk_dt=2`, not an emergent router property)*, scale-invariant **`motion_alignment`** (`F(moving/pause/straight/turn/stop_start)`, `turn_over_straight_ratio`, `moving_chunks` vs. `pause_chunks`, `speed_score_spearman`), Push-T `contact_alignment`, and FourRoom `distractor_teleport_immunity` *(key name retained in JSON; reports teleport vs. background boundary rate, i.e., sensitivity rather than literal immunity)*. (`notebook_runner.py` flags `WARNING` on `dt1 > 65%` or anti-aligned `sel < 1.0×` via `router_motion_l2`.)

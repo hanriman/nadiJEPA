@@ -2,7 +2,7 @@
 
 Welcome to the **NadiJEPA** (*Pure-U-Net Temporal H-Net Hierarchical JEPA*) documentation hub.
 
-NadiJEPA extends [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) by replacing fixed temporal strides with end-to-end **Mamba-2 Dynamic Chunking**, **Causal Segment-Masked Transformer** action pooling, **top-down residual Mamba-2 dechunking** into predictor AdaLN gates, and **cascading asynchronous event-triggered planning**—while keeping unmodified baseline H-JEPA and fixed-stride variable-clip controls 100% runnable behind Hydra flags.
+NadiJEPA extends [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) by replacing fixed temporal strides with jointly trained **Mamba-2 Dynamic Chunking** (detached Momentum-Surprise scoring + EMA quantile calibration in v3; legacy `CosineRouter` retains `L_ratio` gradients), **Causal Segment-Masked Transformer** action pooling, **top-down residual Mamba-2 dechunking** into predictor AdaLN gates, and **cascading asynchronous event-triggered planning**—while keeping unmodified baseline H-JEPA and fixed-stride variable-clip controls 100% runnable behind Hydra flags.
 
 ---
 
