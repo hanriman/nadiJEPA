@@ -226,9 +226,11 @@ class GradientSolver(torch.nn.Module):
         print(f"level {self.level} planning horizon: {planning_horizon }")
 
         prior_stats = self._get_action_prior_stats()
-        if self.model.level > 1:
-            assert prior_stats is not None, (
-                'Higher-level GD requires latent action priors from the model.'
+        if self.model.level > 1 and prior_stats is None:
+            raise RuntimeError(
+                f"Level {self.model.level} GD requires non-empty latent_action_queue priors from the "
+                "trained model (e.g., if a misconfigured/uncalibrated router failed to produce K_l >= 2 "
+                "chunks during training)."
             )
 
         if prior_stats is None:

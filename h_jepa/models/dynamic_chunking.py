@@ -171,6 +171,182 @@ def apply_causal_min_dt(
     return out
 
 
+@torch.no_grad()
+def measure_post_debounce_rate(
+    s_score: torch.Tensor,
+    valid_mask: torch.Tensor,
+    tau: float | torch.Tensor,
+    min_chunk_dt: int = 1,
+) -> float:
+    """Measure empirical post-debounce boundary rate over `t >= min_chunk_dt` (fallback `t >= 1`).
+
+    On finite-T clips (e.g. T=16), `b[:, 0]` is forced True and deterministically blocks
+    `t = 1..min_chunk_dt-1` under causal debouncing. Excluding those deterministic cooldown slots
+    yields an unbiased estimate of the active post-debounce firing rate.
+    """
+    if s_score.ndim != 2 or s_score.size(0) == 0 or s_score.size(1) <= 1:
+        return 0.0
+    s_f = s_score.detach().float()
+    vm_b = valid_mask.detach().to(device=s_f.device, dtype=torch.bool)
+    min_dt = max(1, int(min_chunk_dt))
+    tau_f = float(tau.item()) if torch.is_tensor(tau) else float(tau)
+    b = apply_causal_min_dt((s_f >= tau_f) & vm_b, vm_b, min_dt=min_dt)
+
+    T = s_f.size(1)
+    start_t = min_dt if T > min_dt else 1
+    win_vm = vm_b[:, start_t:]
+    denom = float(win_vm.sum().item())
+    if denom <= 0.0 and start_t > 1:
+        start_t = 1
+        win_vm = vm_b[:, 1:]
+        denom = float(win_vm.sum().item())
+    if denom <= 0.0:
+        return 0.0
+    return float((b[:, start_t:] & win_vm).sum().item()) / denom
+
+
+@torch.no_grad()
+def solve_post_debounce_tau(
+    s_score: torch.Tensor,
+    valid_mask: torch.Tensor,
+    target_rate: float,
+    min_chunk_dt: int = 1,
+    clamp_range: tuple[float, float] = (0.01, 0.90),
+    num_iters: int = 16,
+    fallback_tau: float | None = None,
+) -> float:
+    """Solve for threshold `tau` achieving post-debounce empirical firing rate `target_rate`.
+
+    Short-circuits to exact `torch.quantile(1 - target_rate)` when `min_chunk_dt <= 1`.
+    For `min_chunk_dt > 1`, runs `num_iters` steps of monotonic bisection over `clamp_range`
+    using `measure_post_debounce_rate` (`t >= min_chunk_dt`).
+    """
+    lo, hi = float(clamp_range[0]), float(clamp_range[1])
+    if lo > hi:
+        raise ValueError(f"Invalid clamp_range={clamp_range}: low must be <= high")
+    fb_raw = 0.5 * (lo + hi) if fallback_tau is None else float(fallback_tau)
+    fb = float(min(hi, max(lo, fb_raw)))
+
+    if s_score.ndim != 2 or s_score.size(0) == 0 or s_score.size(1) <= 1:
+        return fb
+
+    s_f = s_score.detach().float()
+    vm_b = valid_mask.detach().to(device=s_f.device, dtype=torch.bool)
+    min_dt = max(1, int(min_chunk_dt))
+
+    if min_dt <= 1:
+        valid_s = s_f[:, 1:][vm_b[:, 1:]]
+        if valid_s.numel() == 0:
+            return fb
+        rate_c = float(min(1.0 - 1e-6, max(1e-6, float(target_rate))))
+        tau_raw = float(torch.quantile(valid_s, 1.0 - rate_c).item())
+        return float(min(hi, max(lo, tau_raw)))
+
+    T = s_f.size(1)
+    start_t = min_dt if T > min_dt else 1
+    win_vm = vm_b[:, start_t:]
+    denom_t = win_vm.sum()
+    if int(denom_t.item()) <= 0 and start_t > 1:
+        start_t = 1
+        win_vm = vm_b[:, 1:]
+        denom_t = win_vm.sum()
+    if int(denom_t.item()) <= 0:
+        return fb
+
+    max_rate = max(1e-4, (1.0 / float(min_dt)) - 1e-3)
+    target_f = float(min(max_rate, max(1e-4, float(target_rate))))
+    denom_f = denom_t.float()
+    target_t = s_f.new_tensor(target_f)
+    lo_t = s_f.new_tensor(lo)
+    hi_t = s_f.new_tensor(hi)
+    for _ in range(int(num_iters)):
+        mid_t = 0.5 * (lo_t + hi_t)
+        b_mid = apply_causal_min_dt((s_f >= mid_t) & vm_b, vm_b, min_dt=min_dt)
+        rate_t = (b_mid[:, start_t:] & win_vm).sum().float() / denom_f
+        too_high = rate_t > target_t
+        lo_t = torch.where(too_high, mid_t, lo_t)
+        hi_t = torch.where(too_high, hi_t, mid_t)
+    tau_out = float((0.5 * (lo_t + hi_t)).item())
+    return float(min(hi, max(lo, tau_out)))
+
+
+@torch.no_grad()
+def _pad_and_gather_2d_scores(
+    s_score: torch.Tensor,
+    valid_mask: torch.Tensor,
+    device: torch.device,
+    *,
+    rank0_only: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad variable-shape 2D `(B, T)` scores + masks and all_gather across DDP ranks safely."""
+    s_dev = s_score.detach().to(device=device, dtype=torch.float32)
+    vm_dev = valid_mask.detach().to(device=device, dtype=torch.bool)
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return s_dev, vm_dev
+
+    world_size = torch.distributed.get_world_size()
+    rank = torch.distributed.get_rank()
+    b_local = int(s_dev.size(0)) if s_dev.ndim == 2 else 0
+    t_local = int(s_dev.size(1)) if s_dev.ndim == 2 else 0
+    shape_t = torch.tensor([b_local, t_local], device=device, dtype=torch.long)
+    torch.distributed.all_reduce(shape_t, op=torch.distributed.ReduceOp.MAX)
+    b_max, t_max = int(shape_t[0].item()), int(shape_t[1].item())
+    if b_max == 0 or t_max == 0:
+        return (
+            torch.empty((0, 0), device=device, dtype=torch.float32),
+            torch.empty((0, 0), device=device, dtype=torch.bool),
+        )
+
+    s_pad = torch.zeros((b_max, t_max), device=device, dtype=torch.float32)
+    vm_pad = torch.zeros((b_max, t_max), device=device, dtype=torch.bool)
+    if b_local > 0 and t_local > 0:
+        s_pad[:b_local, :t_local] = s_dev
+        vm_pad[:b_local, :t_local] = vm_dev
+
+    s_list = [torch.empty_like(s_pad) for _ in range(world_size)]
+    vm_list = [torch.empty_like(vm_pad) for _ in range(world_size)]
+    torch.distributed.all_gather(s_list, s_pad)
+    torch.distributed.all_gather(vm_list, vm_pad)
+    if rank0_only and rank != 0:
+        return (
+            torch.empty((0, 0), device=device, dtype=torch.float32),
+            torch.empty((0, 0), device=device, dtype=torch.bool),
+        )
+    return torch.cat(s_list, dim=0), torch.cat(vm_list, dim=0)
+
+
+@torch.no_grad()
+def _stack_cached_2d_scores(
+    cached_batches: list[dict[str, torch.Tensor | None]],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stack variable-length `(B, T)` cached Pass-1 `s_cos` and `vm_prev` into a padded 2D tensor."""
+    pairs = [
+        (cb["s_cos"], cb["vm_prev"])
+        for cb in cached_batches
+        if cb.get("s_cos") is not None
+        and cb.get("vm_prev") is not None
+        and cb["s_cos"].size(0) > 0
+        and cb["s_cos"].size(1) > 0
+    ]
+    if not pairs:
+        return (
+            torch.empty((0, 0), device=device, dtype=torch.float32),
+            torch.empty((0, 0), device=device, dtype=torch.bool),
+        )
+    t_max = max(int(s.size(1)) for s, _ in pairs)
+    b_total = sum(int(s.size(0)) for s, _ in pairs)
+    s_out = torch.zeros((b_total, t_max), device=device, dtype=torch.float32)
+    vm_out = torch.zeros((b_total, t_max), device=device, dtype=torch.bool)
+    row = 0
+    for s_b, vm_b in pairs:
+        b_sz, t_sz = int(s_b.size(0)), int(s_b.size(1))
+        s_out[row : row + b_sz, :t_sz] = s_b.to(device=device, dtype=torch.float32)
+        vm_out[row : row + b_sz, :t_sz] = vm_b.to(device=device, dtype=torch.bool)
+        row += b_sz
+    return s_out, vm_out
+
+
 def router_forward_detailed(
     router: nn.Module,
     h: torch.Tensor,
@@ -248,8 +424,9 @@ class CosineRouter(nn.Module):
         nn.init.eye_(self.W_k.weight)
         # Non-trainable registered threshold buffer (serialized in checkpoints, updated by calibration)
         self.register_buffer("tau", torch.tensor(0.5, dtype=torch.float32))
-        # Non-persistent runtime inference threshold override (Upgrade 3 slider)
+        # Non-persistent runtime inference threshold & duration-scale overrides (Upgrade 3 slider)
         self.eval_tau: torch.Tensor | None = None
+        self.eval_duration_scale: float | None = None
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         tau_key = prefix + "tau"
@@ -269,6 +446,16 @@ class CosineRouter(nn.Module):
             self.eval_tau = value.detach().to(device=dev, dtype=torch.float32).reshape(())
         else:
             self.eval_tau = torch.tensor(float(value), device=dev, dtype=torch.float32)
+
+    def set_eval_duration_scale(self, scale: float | None) -> None:
+        """Set or clear runtime inference mean-duration multiplier derived from eval slider r."""
+        if scale is None:
+            self.eval_duration_scale = None
+            return
+        val = float(scale)
+        if val <= 0.0:
+            raise ValueError(f"eval_duration_scale must be > 0, got {scale}")
+        self.eval_duration_scale = val
 
     @property
     def active_tau(self) -> torch.Tensor:
@@ -476,12 +663,16 @@ class MomentumSurpriseRouter(nn.Module):
         target_ratio: float = 3.0,
         tau_ema_momentum: float = 0.02,
         tau_clamp: tuple[float, float] = (0.002, 0.90),
+        calibrate_thresholds: bool = True,
+        fixed_tau: float | None = None,
     ):
         super().__init__()
         self.d_model = int(d_model)
         self.hidden_dim = int(hidden_dim or d_model)
         self.eps = float(eps)
         self.use_split_temp_sigmoid = bool(use_split_temp_sigmoid)
+        self.calibrate_thresholds = bool(calibrate_thresholds)
+        self.fixed_tau = None if fixed_tau is None else float(fixed_tau)
         self.t_ratio = float(t_ratio)
         self.t_smooth = float(t_smooth)
         if self.t_ratio <= 0.0 or self.t_smooth <= 0.0:
@@ -504,8 +695,17 @@ class MomentumSurpriseRouter(nn.Module):
             nn.GELU(),
             nn.Linear(self.hidden_dim, self.d_model),
         )
-        self.register_buffer("tau", torch.tensor(0.20, dtype=torch.float32))
+        tau_init = (
+            self.fixed_tau
+            if self.fixed_tau is not None
+            else (0.20 if self.use_split_temp_sigmoid else 0.5)
+        )
+        self.register_buffer(
+            "tau",
+            torch.tensor(tau_init, dtype=torch.float32),
+        )
         self.eval_tau: torch.Tensor | None = None
+        self.eval_duration_scale: float | None = None
 
     def set_eval_tau(self, value: float | torch.Tensor | None) -> None:
         if value is None:
@@ -517,12 +717,26 @@ class MomentumSurpriseRouter(nn.Module):
         else:
             self.eval_tau = torch.tensor(float(value), device=dev, dtype=torch.float32)
 
+    def set_eval_duration_scale(self, scale: float | None) -> None:
+        """Set or clear runtime inference mean-duration multiplier derived from eval slider r."""
+        if scale is None:
+            self.eval_duration_scale = None
+            return
+        val = float(scale)
+        if val <= 0.0:
+            raise ValueError(f"eval_duration_scale must be > 0, got {scale}")
+        self.eval_duration_scale = val
+
     @property
     def active_tau(self) -> torch.Tensor:
         dev = self.tau.device
         eval_tau = getattr(self, "eval_tau", None)
         if eval_tau is not None:
             return eval_tau.to(device=dev, dtype=torch.float32).reshape(())
+        if getattr(self, "fixed_tau", None) is not None:
+            return self.tau.to(device=dev, dtype=torch.float32).reshape(())
+        if not bool(getattr(self, "use_split_temp_sigmoid", True)):
+            return torch.tensor(0.5, device=dev, dtype=torch.float32)
         return self.tau.to(device=dev, dtype=torch.float32).reshape(())
 
     def _resolve_tau(
@@ -551,28 +765,30 @@ class MomentumSurpriseRouter(nn.Module):
         return torch.sigmoid((s_score - tau) / t_eff)
 
     @torch.no_grad()
-    def _update_tau_ema(self, s_rest: torch.Tensor, pair_vm: torch.Tensor) -> None:
+    def _update_tau_ema(self, s_score: torch.Tensor, valid_mask: torch.Tensor) -> None:
         m = float(getattr(self, "tau_ema_momentum", 0.0))
-        if not self.training or m <= 0.0 or self.target_ratio <= 1.0:
+        if (
+            not self.training
+            or getattr(self, "fixed_tau", None) is not None
+            or not bool(getattr(self, "use_split_temp_sigmoid", True))
+            or not bool(getattr(self, "calibrate_thresholds", True))
+            or m <= 0.0
+            or self.target_ratio <= 1.0
+        ):
             return
-        valid_s = s_rest[pair_vm]
-        has_valid = valid_s.numel() > 0
-        q_prob = 1.0 - 1.0 / float(self.target_ratio)
         lo, hi = self.tau_clamp
-        if has_valid:
-            q_local = torch.quantile(valid_s.float(), q_prob).clamp(lo, hi)
-        else:
-            q_local = self.tau.float().clone()
-
-        is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
-        if is_dist:
-            q_sync = q_local.to(device=self.tau.device, dtype=torch.float32)
-            torch.distributed.all_reduce(q_sync, op=torch.distributed.ReduceOp.AVG)
-            q_val = q_sync.clamp(lo, hi)
-        else:
-            q_val = q_local.to(device=self.tau.device, dtype=torch.float32)
-
-        self.tau.mul_(1.0 - m).add_(m * q_val).clamp_(lo, hi)
+        s_all, vm_all = _pad_and_gather_2d_scores(
+            s_score, valid_mask, self.tau.device, rank0_only=False
+        )
+        tau_batch = solve_post_debounce_tau(
+            s_all,
+            vm_all,
+            target_rate=1.0 / float(self.target_ratio),
+            min_chunk_dt=int(self.min_chunk_dt),
+            clamp_range=(lo, hi),
+            fallback_tau=float(self.tau.item()),
+        )
+        self.tau.mul_(1.0 - m).add_(m * tau_batch).clamp_(lo, hi)
 
     def forward_detailed(
         self,
@@ -619,23 +835,28 @@ class MomentumSurpriseRouter(nn.Module):
                 s_rest = torch.sqrt((0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0) + 1e-12).clamp(0.0, 1.0)
                 s_score = torch.cat([ones0, s_rest], dim=1)
 
-                p_ratio_rest = self._compute_ratio_prob(s_rest, tau_val, self.t_ratio)
-                p_smooth_rest = self._smooth_prob(s_rest, tau_val)
-                p_ratio = torch.cat([ones0, p_ratio_rest], dim=1)
-                p_smooth = torch.cat([ones0, p_smooth_rest], dim=1)
+                use_split = bool(getattr(self, "use_split_temp_sigmoid", True))
+                if use_split:
+                    p_ratio_rest = self._compute_ratio_prob(s_rest, tau_val, self.t_ratio)
+                    p_smooth_rest = self._smooth_prob(s_rest, tau_val)
+                    p_ratio = torch.cat([ones0, p_ratio_rest], dim=1)
+                    p_smooth = torch.cat([ones0, p_smooth_rest], dim=1)
+                else:
+                    p_ratio = s_score
+                    p_smooth = s_score
 
                 b_raw = (s_score >= tau_val) & vm
                 b = apply_causal_min_dt(b_raw, vm, self.min_chunk_dt)
-
-                # Update tau AFTER computing boundaries so forward never leaks current-batch future stats
-                if tau_override is None:
-                    self._update_tau_ema(s_rest, pair_vm)
             else:
                 aux_loss = self.pred(h_f).sum() * 0.0
                 s_score = ones0
                 p_ratio = ones0
                 p_smooth = ones0
                 b = vm.clone()
+
+            # Update tau AFTER computing boundaries (unconditionally across ranks so DDP never desyncs on T==1)
+            if tau_override is None:
+                self._update_tau_ema(s_score, vm)
 
             vm_f = vm.float()
             s_masked = s_score * vm_f
@@ -703,8 +924,12 @@ class MomentumSurpriseRouter(nn.Module):
                 since_last_next = since_last.to(device=device, dtype=torch.long) + 1
                 b_t = (s_t >= tau_eval) & (since_last_next >= int(self.min_chunk_dt))
                 since_last_out = torch.where(b_t, torch.zeros_like(since_last_next), since_last_next)
-                p_ratio_t = self._compute_ratio_prob(s_t, tau_eval, self.t_ratio)
-                p_smooth_t = self._smooth_prob(s_t, tau_eval)
+                if bool(getattr(self, "use_split_temp_sigmoid", True)):
+                    p_ratio_t = self._compute_ratio_prob(s_t, tau_eval, self.t_ratio)
+                    p_smooth_t = self._smooth_prob(s_t, tau_eval)
+                else:
+                    p_ratio_t = s_t
+                    p_smooth_t = s_t
             next_state = (h_f.detach(), since_last_out)
 
         if return_details:
@@ -1270,6 +1495,8 @@ class DynamicChunkStage(nn.Module):
         surprise_hidden_dim: int | None = None,
         tau_ema_momentum: float = 0.02,
         tau_clamp: tuple[float, float] = (0.002, 0.90),
+        calibrate_thresholds: bool = True,
+        fixed_tau: float | None = None,
     ):
         super().__init__()
         self.level = int(level)
@@ -1302,6 +1529,8 @@ class DynamicChunkStage(nn.Module):
                 target_ratio=target_ratio,
                 tau_ema_momentum=tau_ema_momentum,
                 tau_clamp=tau_clamp,
+                calibrate_thresholds=calibrate_thresholds,
+                fixed_tau=fixed_tau,
             )
         elif self.router_type == "cosine":
             self.router = CosineRouter(
@@ -1651,20 +1880,27 @@ def calibrate_router_thresholds(
 
         for level in range(2, int(model.num_levels) + 1):
             stage = model.get_dc_stage(level)
-            local_scores, cached_batches = _run_stage_pass1_for_calibration(
+            _, cached_batches = _run_stage_pass1_for_calibration(
                 model, level, streams, dev
             )
-            all_scores = _gather_1d_scores_to_rank0(local_scores, dev)
+            s_local_2d, vm_local_2d = _stack_cached_2d_scores(cached_batches, dev)
+            s_all_2d, vm_all_2d = _pad_and_gather_2d_scores(
+                s_local_2d, vm_local_2d, dev, rank0_only=True
+            )
 
             if rank == 0:
                 if not bool(getattr(stage.router, "use_split_temp_sigmoid", True)):
                     tau_val = 0.5
-                elif all_scores.numel() > 0:
-                    q = 1.0 - 1.0 / float(stage.target_ratio)
-                    tau_raw = float(torch.quantile(all_scores.float(), q).item())
-                    tau_val = float(min(hi, max(lo, tau_raw)))
                 else:
-                    tau_val = float(min(hi, max(lo, float(stage.tau.item()))))
+                    min_dt = int(getattr(stage.router, "min_chunk_dt", 1))
+                    tau_val = solve_post_debounce_tau(
+                        s_all_2d,
+                        vm_all_2d,
+                        target_rate=1.0 / float(stage.target_ratio),
+                        min_chunk_dt=min_dt,
+                        clamp_range=(lo, hi),
+                        fallback_tau=float(stage.tau.item()),
+                    )
                 stage.router.tau.fill_(tau_val)
 
             if is_dist:
@@ -1699,7 +1935,7 @@ def calibrate_eval_thresholds(
     Args:
         model: Frozen NadiJEPA HJEPA checkpoint.
         dataloader_or_batches: Validation clips (may be None when multiplier == 1.0).
-        multiplier: Nominal wakeup-rate multiplier r (recommended [0.8, 1.25]; warns outside [0.7, 1.4]).
+        multiplier: Nominal wakeup-rate multiplier r (recommended [0.75, 1.20]; warns outside [0.7, 1.4]).
         num_clips: Optional cap on validation clips processed.
         normalize_batch: Optional uint8 image normalizer matching training.
         device: Target compute device (defaults to model parameter device).
@@ -1728,6 +1964,8 @@ def calibrate_eval_thresholds(
             eval_taus[level] = tau_val
             if apply_to_model:
                 stage.router.set_eval_tau(None)
+                if hasattr(stage.router, "set_eval_duration_scale"):
+                    stage.router.set_eval_duration_scale(None)
         return eval_taus
 
     if dataloader_or_batches is None:
@@ -1755,19 +1993,34 @@ def calibrate_eval_thresholds(
         for level in range(2, int(model.num_levels) + 1):
             stage = model.get_dc_stage(level)
             tau_train = float(stage.tau.item())
-            local_scores, cached_batches = _run_stage_pass1_for_calibration(
+            min_dt = int(getattr(stage.router, "min_chunk_dt", 1))
+            _, cached_batches = _run_stage_pass1_for_calibration(
                 model, level, streams, dev
             )
-            if local_scores.numel() > 0:
-                f_val = float((local_scores >= tau_train).float().mean().item())
-                q_eval = float(min(0.95, max(0.05, r * f_val)))
-                tau_eval = float(torch.quantile(local_scores.float(), 1.0 - q_eval).item())
+            s_2d, vm_2d = _stack_cached_2d_scores(cached_batches, dev)
+            if s_2d.size(0) > 0 and s_2d.size(1) > 1 and bool(vm_2d[:, 1:].any().item()):
+                f_base = measure_post_debounce_rate(s_2d, vm_2d, tau_train, min_chunk_dt=min_dt)
+                max_f = (1.0 / float(min_dt) - 1e-3) if min_dt > 1 else 0.95
+                target_f = float(min(max_f, max(0.05, r * f_base)))
+                tau_eval = solve_post_debounce_tau(
+                    s_2d,
+                    vm_2d,
+                    target_rate=target_f,
+                    min_chunk_dt=min_dt,
+                    clamp_range=(0.0, 1.0),
+                    fallback_tau=tau_train,
+                )
+                f_eval = measure_post_debounce_rate(s_2d, vm_2d, tau_eval, min_chunk_dt=min_dt)
+                dur_scale = float(f_base / max(f_eval, 1e-4)) if f_base > 0.0 else (1.0 / r)
             else:
                 tau_eval = tau_train
+                dur_scale = 1.0 / r
 
             eval_taus[level] = tau_eval
             if apply_to_model:
                 stage.router.set_eval_tau(tau_eval)
+                if hasattr(stage.router, "set_eval_duration_scale"):
+                    stage.router.set_eval_duration_scale(dur_scale)
 
             if level < int(model.num_levels):
                 streams = _chunk_stage_streams_with_tau(

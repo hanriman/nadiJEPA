@@ -172,6 +172,22 @@ def _nadijepa_forward(self, batch, stage, cfg):
     for level in range(1, int(cfg.num_levels) + 1):
         level_suffix = f"_level{level}"
         level_cfg = cfg[f"level{level}"]
+        if int(level_cfg.wm.get("rollout_n", 1)) > 1:
+            raise NotImplementedError(
+                f"level{level}.wm.rollout_n={level_cfg.wm.get('rollout_n')} > 1 is not supported with dynamic_chunking=True."
+            )
+        if level_cfg.wm.get("nsteps", None) is not None:
+            raise NotImplementedError(
+                f"level{level}.wm.nsteps={level_cfg.wm.get('nsteps')} is not supported with dynamic_chunking=True."
+            )
+        if float(level_cfg.get("action_sigreg_coeff", 0.0)) > 0.0:
+            raise NotImplementedError(
+                f"level{level}.action_sigreg_coeff > 0 is not supported with dynamic_chunking=True."
+            )
+        if float(level_cfg.get("idm_coeff", 0.0)) > 0.0:
+            raise NotImplementedError(
+                f"level{level}.idm_coeff > 0 is not supported with dynamic_chunking=True."
+            )
         jepa = self.model.get_level(level)
         emb = output[f"embed_{level}"]
         pred_emb = output[f"pred_{level}"]
@@ -243,11 +259,18 @@ def _nadijepa_forward(self, batch, stage, cfg):
             dechunk_loss = output[f"dechunk_loss{level_suffix}"]
             surp_loss = output.get(f"surp_loss{level_suffix}", None)
 
-            aux_loss = alpha_ratio * ratio_loss + alpha_dur * dur_loss
+            aux_loss = alpha_dur * dur_loss
+            if alpha_ratio > 0.0:
+                aux_loss = aux_loss + alpha_ratio * ratio_loss
+            elif getattr(dc_stage.router, "router_type", "cosine") == "cosine":
+                touch = _zero_touch_module(dc_stage.router, emb)
+                ddp_zero_touch = touch if ddp_zero_touch is None else ddp_zero_touch + touch
             if surp_loss is not None and alpha_surp > 0.0:
                 aux_loss = aux_loss + alpha_surp * surp_loss
             elif surp_loss is not None:
-                touch = _zero_touch_module(dc_stage.router, emb)
+                touch = _zero_touch_module(dc_stage.router, emb) + _zero_touch_module(
+                    dc_stage.outer_encoder, emb
+                )
                 ddp_zero_touch = touch if ddp_zero_touch is None else ddp_zero_touch + touch
             if alpha_dec > 0.0:
                 aux_loss = aux_loss + alpha_dec * dechunk_loss
@@ -388,6 +411,19 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
         valid_mask = output.get(f"valid_mask_{level}", None)
 
         if valid_mask is not None:
+            nsteps = level_cfg.wm.get("nsteps", None)
+            if nsteps is not None:
+                raise NotImplementedError(
+                    f"level{level}.wm.nsteps={nsteps} is not supported in variable-length (valid_mask) forward."
+                )
+            if rollout_n > 1:
+                raise NotImplementedError(
+                    f"level{level}.wm.rollout_n={rollout_n} > 1 is not supported in variable-length (valid_mask) forward."
+                )
+            if float(level_cfg.get("idm_coeff", 0.0)) > 0.0:
+                raise NotImplementedError(
+                    f"level{level}.idm_coeff > 0 is not supported in variable-length (valid_mask) forward."
+                )
             # Variable-length masked teacher-forced prediction over full padded sequence
             vm = valid_mask.to(device=emb.device, dtype=torch.bool)
             if emb.size(1) >= 2:
@@ -462,6 +498,25 @@ def hjepa_forward(self, batch, stage, cfg, *, normalize_batch):
                 level_loss = component_loss if level_loss is None else level_loss + component_loss
 
             erank_targets.append((level_suffix, emb, vm))
+
+            action_sigreg_coeff = float(level_cfg.get("action_sigreg_coeff", 0.0))
+            if action_sigreg_coeff > 0.0:
+                action_sigreg = getattr(self, _sigreg_module_name("action", level))
+                if emb.size(1) >= 2:
+                    action_sigreg_loss = action_sigreg(
+                        act_emb[:, : emb.size(1) - 1].flatten(2), mask=trans_mask
+                    )
+                else:
+                    dummy_act = emb.new_zeros((emb.size(0), 1, act_emb.size(-1)))
+                    dummy_mask = vm.new_zeros((emb.size(0), 1), dtype=torch.bool)
+                    action_sigreg_loss = action_sigreg(dummy_act, mask=dummy_mask)
+                output[_component_loss_key("sigreg", "action", level_suffix)] = action_sigreg_loss
+                weighted_action_sigreg = action_sigreg_coeff * action_sigreg_loss
+                level_loss = (
+                    weighted_action_sigreg
+                    if level_loss is None
+                    else level_loss + weighted_action_sigreg
+                )
 
             sadl_cfg = level_cfg.get("sadl", None)
             if sadl_cfg and bool(sadl_cfg.get("enabled", False)):
@@ -870,6 +925,18 @@ def create_world_model(cfg):
                             "tau_clamp",
                             nadi_cfg.get("threshold_clamp", (0.002, 0.90)),
                         )
+                    ),
+                    calibrate_thresholds=bool(
+                        stage_cfg.get(
+                            "calibrate_thresholds",
+                            nadi_cfg.get("calibrate_thresholds", True),
+                        )
+                    ),
+                    fixed_tau=(
+                        None
+                        if stage_cfg.get("fixed_tau", nadi_cfg.get("fixed_tau", None))
+                        in (None, "null")
+                        else float(stage_cfg.get("fixed_tau", nadi_cfg.get("fixed_tau", None)))
                     ),
                 )
             )

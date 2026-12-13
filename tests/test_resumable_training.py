@@ -1024,3 +1024,67 @@ def test_live_csv_parsing_health_flags_and_session_diagnostics_routing(tmp_path:
         f"eval:{r_kag_train.model_name}_object.ckpt:2",
         f"xray:{r_kag_train.model_name}_object.ckpt:16",
     ]
+
+
+def test_resumable_distributed_sampler_mid_epoch_exact_no_duplicates():
+    """M1: ResumableDistributedSampler visits exact unseen remaining batches across single-GPU and 2-rank DDP."""
+    from torch.utils.data.distributed import DistributedSampler
+    from utils import ResumableDistributedSampler
+
+    class _IdxDataset(torch.utils.data.Dataset):
+        def __init__(self, n: int):
+            self.n = n
+
+        def __len__(self):
+            return self.n
+
+        def __getitem__(self, idx):
+            return int(idx)
+
+    ds = _IdxDataset(64)
+    batch_size = 8
+
+    for world_size in (1, 2):
+        # Verify Lightning sees ResumableDistributedSampler as a DistributedSampler (won't replace it)
+        probe_sampler = ResumableDistributedSampler(ds, shuffle=True, seed=42, drop_last=True)
+        assert isinstance(probe_sampler, DistributedSampler)
+
+        for rank in range(world_size):
+            base_sampler = ResumableDistributedSampler(
+                ds, num_replicas=world_size, rank=rank, shuffle=True, seed=42, drop_last=True
+            )
+            base_sampler.set_epoch(0)
+            base_batches = list(DataLoader(ds, batch_size=batch_size, sampler=base_sampler, drop_last=True))
+
+            # Pause mid-epoch after k=2 batches
+            k = 2
+            seen_prefix = [b.tolist() for b in base_batches[:k]]
+
+            resumed_sampler = ResumableDistributedSampler(
+                ds,
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=True,
+                seed=42,
+                drop_last=True,
+                resume_epoch=0,
+                resume_sample_offset=k * batch_size,
+            )
+            assert len(resumed_sampler) == len(base_sampler)
+            resumed_sampler.set_epoch(0)
+            resumed_iter = list(
+                DataLoader(ds, batch_size=batch_size, sampler=resumed_sampler, drop_last=True)
+            )
+            remaining = len(base_batches) - k
+            resumed_tail = [b.tolist() for b in resumed_iter[:remaining]]
+
+            assert resumed_tail == [b.tolist() for b in base_batches[k:]]
+            all_seen = [x for b in (seen_prefix + resumed_tail) for x in b]
+            assert len(all_seen) == len(set(all_seen)), "Duplicate samples processed on mid-epoch resume!"
+
+            # Epoch 1 must resume normal unrotated shuffle order
+            base_sampler.set_epoch(1)
+            resumed_sampler.set_epoch(1)
+            ep1_base = [b.tolist() for b in DataLoader(ds, batch_size=batch_size, sampler=base_sampler, drop_last=True)]
+            ep1_resumed = [b.tolist() for b in DataLoader(ds, batch_size=batch_size, sampler=resumed_sampler, drop_last=True)]
+            assert ep1_resumed == ep1_base

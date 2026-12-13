@@ -89,6 +89,24 @@ class ProjectedEncoder(nn.Module):
             chunks.append(h_c)
         return torch.cat(chunks, dim=0)
 
+    def _forward_bn_safe(self, x: torch.Tensor, *, allow_cls_token: bool = True) -> torch.Tensor:
+        if x.size(0) != 1:
+            return self(x, allow_cls_token=allow_cls_token)
+        bn_states = [
+            (m, m.training)
+            for m in self.modules()
+            if isinstance(m, nn.modules.batchnorm._BatchNorm) and m.training
+        ]
+        if not bn_states:
+            return self(x, allow_cls_token=allow_cls_token)
+        try:
+            for m, _ in bn_states:
+                m.eval()
+            return self(x, allow_cls_token=allow_cls_token)
+        finally:
+            for m, was_tr in bn_states:
+                m.train(was_tr)
+
     def encode_info(
         self,
         info,
@@ -109,7 +127,7 @@ class ProjectedEncoder(nn.Module):
                 )
                 return {"embed": self.projector(hidden)}
             x = rearrange(raw.float(), "b t ... -> (b t) ...")
-            return {"embed": self(x, allow_cls_token=allow_cls_token)}
+            return {"embed": self._forward_bn_safe(x, allow_cls_token=allow_cls_token)}
 
         vm = valid_mask.to(device=raw.device, dtype=torch.bool)
         if bool(vm.all().item()):
@@ -120,14 +138,16 @@ class ProjectedEncoder(nn.Module):
                 )
                 return {"embed": self.projector(hidden)}
             x = rearrange(raw.float(), "b t ... -> (b t) ...")
-            return {"embed": self(x, allow_cls_token=allow_cls_token)}
+            return {"embed": self._forward_bn_safe(x, allow_cls_token=allow_cls_token)}
 
         B, T = vm.shape
         valid_indices = vm.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
         n_valid = int(valid_indices.numel())
         if n_valid == 0:
             # Degenerate all-padded sequence: run a single dummy frame with 0 weight to get dim
-            sample = self(raw[:1, :1].reshape(1, *raw.shape[2:]).float(), allow_cls_token=allow_cls_token)
+            sample = self._forward_bn_safe(
+                raw[:1, :1].reshape(1, *raw.shape[2:]).float(), allow_cls_token=allow_cls_token
+            )
             out = sample.new_zeros((B, T, *sample.shape[1:])) + sample.sum() * 0.0
             return {"embed": out.reshape(B * T, *sample.shape[1:])}
 
@@ -142,7 +162,7 @@ class ProjectedEncoder(nn.Module):
             emb_valid = self.projector(hidden_valid)
         else:
             x_valid = raw[vm].float()
-            emb_valid = self(x_valid, allow_cls_token=allow_cls_token)
+            emb_valid = self._forward_bn_safe(x_valid, allow_cls_token=allow_cls_token)
         full = emb_valid.new_zeros((B, T, *emb_valid.shape[1:]))
         full[vm] = emb_valid
         return {"embed": full.reshape(B * T, *emb_valid.shape[1:])}

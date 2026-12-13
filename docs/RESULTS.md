@@ -73,9 +73,9 @@
 | `09` | **Arm 2: No Top-Down AdaLN** | Pending (post-fix) | 42 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | `10` | **Arm 3: No `L_dechunk` Loss (`dechunk_weight=0`)** | Pending (post-fix) | 42 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 | `11` | **Arm 4: Pointwise-Only Upper Input (`no H_chk`)** | Pending (post-fix) | 42 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| `01` | **Slider Sweep `r = 0.8`** (`THRESHOLD_MULTIPLIER=0.8`) | Pending (v2 ckpt) | 42 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| `01` | **Slider Sweep `r = 1.0`** (`THRESHOLD_MULTIPLIER=1.0`) | Pending (v2 ckpt) | 42 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| `01` | **Slider Sweep `r = 1.25`** (`THRESHOLD_MULTIPLIER=1.25`) | Pending (v2 ckpt) | 42 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| `01` | **Slider Sweep `r = 0.75`** (`THRESHOLD_MULTIPLIER=0.75`, `mean_dt ≈ 4.0`) | Pending (v3 post-fix) | 42 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| `01` | **Slider Sweep `r = 1.0`** (`THRESHOLD_MULTIPLIER=1.0`, `mean_dt ≈ 3.0`) | Pending (v3 post-fix) | 42 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| `01` | **Slider Sweep `r = 1.20`** (`THRESHOLD_MULTIPLIER=1.20`, `mean_dt ≈ 2.5`) | Pending (v3 post-fix) | 42 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
 
 ---
 

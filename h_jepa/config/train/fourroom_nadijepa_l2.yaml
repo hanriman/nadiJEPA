@@ -21,7 +21,7 @@ nadijepa:
   ngroups: 1
   chunk_size: 64
   dechunk_weight: 0.5
-  ratio_weight: 0.15
+  ratio_weight: 0.0  # decoupled MomentumSurpriseRouter tracks ratio via EMA quantile tau
   dur_weight: 0.05
   surprise_weight: 0.5
   hnet_lr: 1.0e-04
@@ -29,7 +29,7 @@ nadijepa:
   calibration_clips: 1024
   threshold_clamp: [0.01, 0.90]
   recalibrate_step: null
-  recalibrate_epoch: 1
+  recalibrate_epoch: null  # Step-0 init + continuous tau_ema_momentum=0.02 supersede Ep-1 recal
   ratio_prob_mode: piecewise_linear
   use_split_temp_sigmoid: true
   t_ratio: 0.10

@@ -60,8 +60,8 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 notebook_filename="01_nadijepa_l2.ipynb",
                 title=f"Run 01/12 — {env_label} — Arm 6: Full NadiJEPA (L=2)",
                 description=(
-                    f"Full 2-level NadiJEPA on {env_label}: Epoch-1 calibrated piecewise-linear Mamba-2 Dynamic Chunking, "
-                    "Causal Segment-Masked action pooler, residual dechunker AdaLN feedback, and DDP ratio-loss sync."
+                    f"Full 2-level NadiJEPA on {env_label}: EMA-calibrated MomentumSurprise Mamba-2 Dynamic Chunking, "
+                    "Causal Segment-Masked 4-DOF action pooler, and residual dechunker AdaLN feedback."
                 ),
                 train_cfg=f"{env}_nadijepa_l2",
                 eval_cfg=f"{env}_nadijepa_l2",
@@ -100,6 +100,24 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 ),
                 train_cfg=f"{env}_hjepa_varclip_l2",
                 eval_cfg=f"{env}_varclip_l2",
+                arm_kind="trainable",
+                is_nadi=False,
+                is_varclip_or_nadi=True,
+                default_epochs=default_epochs,
+            ),
+            "1b_varclip_s3_l2": ArmSpec(
+                arm="1b_varclip_s3_l2",
+                env=env,
+                run_order=3,
+                notebook_filename="",
+                title=f"Targeted Control — {env_label} — Arm 1b (stride=3): Compression-Matched Fixed-Stride Control (L=2)",
+                description=(
+                    f"Targeted compression/reach-matched fixed-stride control on {env_label}: fixed stride s2=3 "
+                    "(6 L2 states / 5 complete 3-tick transitions on T1=16; 180-step FourRoom reach at L2_h=12) "
+                    "+ variable-length loader + RoPE + 1% warmup + BN refresh."
+                ),
+                train_cfg=f"{env}_hjepa_varclip_s3_l2",
+                eval_cfg=f"{env}_varclip_s3_l2",
                 arm_kind="trainable",
                 is_nadi=False,
                 is_varclip_or_nadi=True,
@@ -146,7 +164,7 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 notebook_filename="06_varclip_l3.ipynb",
                 title=f"Run 06/12 — {env_label} — Arm 1b: Fixed-Stride Variable-Clip Control (L=3)",
                 description=(
-                    f"Mandatory 3-level control on {env_label}: fixed stride s2=s3=2 + variable-length T1=16 loader "
+                    f"Mandatory 3-level control on {env_label}: fixed stride s2=s3=2 + variable-length T1=24 loader "
                     "(0% episode rejection) + RoPE + 1% warmup."
                 ),
                 train_cfg=f"{env}_hjepa_varclip_l3",
@@ -178,16 +196,15 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 env=env,
                 run_order=8,
                 notebook_filename="08_ablation_uncalibrated_l2.ipynb",
-                title=f"Run 08/12 — {env_label} — Arm 4b Ablation: Uncalibrated Fixed tau=0.5 (L=2)",
+                title=f"Run 08/12 — {env_label} — Arm 4b Ablation: Uncalibrated Fixed tau=0.20 (L=2)",
                 description=(
-                    f"Ablation on {env_label}: disables sequential threshold calibration and split-temperature sigmoids "
-                    "(`nadijepa.calibrate_thresholds=false`, `nadijepa.use_split_temp_sigmoid=false`)."
+                    f"Ablation on {env_label}: disables EMA threshold calibration "
+                    "(`nadijepa.calibrate_thresholds=false`) while keeping split-temp angular routing at fixed tau=0.20."
                 ),
                 train_cfg=f"{env}_nadijepa_l2",
                 eval_cfg=f"{env}_nadijepa_l2",
                 train_overrides=(
                     "nadijepa.calibrate_thresholds=false",
-                    "nadijepa.use_split_temp_sigmoid=false",
                 ),
                 arm_kind="trainable",
                 is_nadi=True,
@@ -219,8 +236,8 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
                 notebook_filename="10_ablation_no_dechunk_loss_l2.ipynb",
                 title=f"Run 10/12 — {env_label} — Arm 3 Ablation: No L_dechunk Loss (L=2)",
                 description=(
-                    f"Ablation on {env_label}: sets `nadijepa.dechunk_weight=0.0` to test whether "
-                    "the bottleneck dechunker loss prevents lazy router collapse."
+                    f"Ablation on {env_label}: sets `nadijepa.dechunk_weight=0.0` to test whether direct "
+                    "L_dechunk supervision is needed for ResidualDechunker's top-down AdaLN context (vs. L_pred^(1) alone)."
                 ),
                 train_cfg=f"{env}_nadijepa_l2",
                 eval_cfg=f"{env}_nadijepa_l2",
@@ -759,6 +776,8 @@ class ExperimentRunner:
         use_wandb: bool = False,
         work_root: Path | None = None,
         project_out_dir: Path | None = None,
+        extra_eval_overrides: tuple[str, ...] | list[str] = (),
+        eval_tag_suffix: str = "",
     ) -> None:
         if platform not in ("colab", "kaggle"):
             raise ValueError(f"Unsupported platform={platform!r}; expected 'colab' or 'kaggle'.")
@@ -972,6 +991,9 @@ class ExperimentRunner:
                     f"nadi_plan.eval_calibration_dataset={self.data_dir / self.val_h5_name}",
                 ]
             )
+        if extra_eval_overrides:
+            self.eval_overrides.extend(str(o) for o in extra_eval_overrides if str(o).strip())
+        self.eval_tag_suffix = str(eval_tag_suffix or "").strip().strip("_")
 
         print(f"=== {self.spec.title} ===")
         print(
@@ -1755,6 +1777,8 @@ class ExperimentRunner:
         eval_tag = "everystep_" if self.spec.arm_kind == "eval_only_arm5" else ""
         if self.threshold_multiplier != 1.0 and self.spec.is_nadi:
             eval_tag += f"r{str(self.threshold_multiplier).replace('.', 'p')}_"
+        if getattr(self, "eval_tag_suffix", ""):
+            eval_tag += f"{self.eval_tag_suffix}_"
         return eval_tag
 
     def _run_planning_eval_for_ckpt(

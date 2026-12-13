@@ -213,14 +213,23 @@ def build_normalizer_artifact(cfg, train_dataset) -> dict:
             "count": count,
         }
 
+    metadata: dict[str, object] = {
+        "dataset_name": str(dataset_cfg.get("name", "")),
+        "columns": list(stats.keys()),
+        "std_ddof": 1,
+    }
+    raw_merge = dataset_cfg.get("keys_to_merge", None)
+    if raw_merge is not None:
+        metadata["keys_to_merge"] = (
+            OmegaConf.to_container(raw_merge, resolve=True)
+            if OmegaConf.is_config(raw_merge)
+            else dict(raw_merge)
+        )
+
     return {
         "format": "lejepa_training_normalizer_v1",
         "stats": stats,
-        "metadata": {
-            "dataset_name": str(dataset_cfg.get("name", "")),
-            "columns": list(stats.keys()),
-            "std_ddof": 1,
-        },
+        "metadata": metadata,
     }
 
 

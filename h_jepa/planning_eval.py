@@ -306,14 +306,34 @@ def _resolve_eval_calibration_dataset_path(cfg: DictConfig, ds_spec: str) -> tup
     return str(ds_spec), cache_dir
 
 
+def _resolve_keys_to_merge(cfg: DictConfig, artifact: dict | None, requested_cols: list[str]) -> dict:
+    """Resolve active `keys_to_merge` specs (e.g., AntMaze `proprio` from `qpos[2:] + qvel`)."""
+    ds_cfg = cfg.get("dataset", None)
+    raw_merge = ds_cfg.get("keys_to_merge", None) if ds_cfg is not None else None
+    if raw_merge is None and artifact is not None:
+        raw_merge = artifact.get("metadata", {}).get("keys_to_merge", None)
+    if raw_merge is None:
+        return {}
+    if OmegaConf.is_config(raw_merge):
+        raw_merge = OmegaConf.to_container(raw_merge, resolve=True)
+    if not isinstance(raw_merge, dict):
+        return {}
+    req_set = set(requested_cols)
+    return {k: v for k, v in raw_merge.items() if k in req_set}
+
+
 def _configure_eval_threshold_slider(
     cfg: DictConfig,
     model,
-) -> tuple[float, dict[int, float], dict[int, torch.Tensor | None]]:
+) -> tuple[
+    float,
+    dict[int, float],
+    dict[int, tuple[torch.Tensor | None, float | None]],
+]:
     """Apply Upgrade 3 inference threshold slider (r) to a NadiJEPA model before planning eval.
 
     Returns:
-        (multiplier, eval_taus, prev_eval_taus_for_restore)
+        (multiplier, eval_taus, prev_eval_state_for_restore)
     """
     if model is None or not getattr(model, "dynamic_chunking", False):
         return 1.0, {}, {}
@@ -323,8 +343,11 @@ def _configure_eval_threshold_slider(
 
     nadi_eval_cfg = _resolve_nadi_eval_cfg(cfg)
     multiplier = float(nadi_eval_cfg.get("threshold_multiplier", 1.0))
-    prev_eval_taus: dict[int, torch.Tensor | None] = {
-        lvl: getattr(model.get_dc_stage(lvl).router, "eval_tau", None)
+    prev_eval_state: dict[int, tuple[torch.Tensor | None, float | None]] = {
+        lvl: (
+            getattr(model.get_dc_stage(lvl).router, "eval_tau", None),
+            getattr(model.get_dc_stage(lvl).router, "eval_duration_scale", None),
+        )
         for lvl in range(2, int(model.num_levels) + 1)
     }
 
@@ -332,7 +355,7 @@ def _configure_eval_threshold_slider(
         eval_taus = calibrate_eval_thresholds(
             model, None, multiplier=1.0, apply_to_model=True
         )
-        return multiplier, eval_taus, prev_eval_taus
+        return multiplier, eval_taus, prev_eval_state
 
     ds_spec = nadi_eval_cfg.get("eval_calibration_dataset", None)
     if ds_spec in (None, "", "null"):
@@ -349,13 +372,18 @@ def _configure_eval_threshold_slider(
     uses_proprio = bool(
         hasattr(model, "_level_uses_proprio") and model._level_uses_proprio(1)
     )
-    keys_to_load = ["pixels", "action"] + (["proprio"] if uses_proprio else [])
+    requested_cols = ["pixels", "action"] + (["proprio"] if uses_proprio else [])
+    active_merges = _resolve_keys_to_merge(cfg, artifact, requested_cols)
+    keys_to_load = [c for c in requested_cols if c not in active_merges]
+    keys_to_cache = [c for c in keys_to_load if c != "pixels"]
+
     action_block = int(cfg.hierarchical_plan_config.level1.get("action_block", 5))
     max_frames = int(nadi_eval_cfg.get("eval_calibration_max_frames", 32))
     val_ds = swm.data.HDF5Dataset(
         name=ds_name,
         keys_to_load=keys_to_load,
-        keys_to_cache=[k for k in keys_to_load if k != "pixels"],
+        keys_to_cache=keys_to_cache,
+        keys_to_merge=active_merges or None,
         cache_dir=ds_dir,
         level1={"frameskip": action_block, "num_steps": 4},
         variable_length=True,
@@ -365,7 +393,7 @@ def _configure_eval_threshold_slider(
     if artifact is not None:
         extra_transforms = [
             get_column_normalizer_from_artifact(artifact, col, col)
-            for col in keys_to_load
+            for col in requested_cols
             if col != "pixels" and col in artifact.get("stats", {})
         ]
         if extra_transforms:
@@ -392,14 +420,26 @@ def _configure_eval_threshold_slider(
         apply_to_model=True,
     )
     print(f"Calibrated eval router thresholds (r={multiplier}): {eval_taus}")
-    return multiplier, eval_taus, prev_eval_taus
+    return multiplier, eval_taus, prev_eval_state
 
 
-def _restore_eval_taus(model, prev_eval_taus: dict[int, torch.Tensor | None]) -> None:
+def _restore_eval_taus(
+    model,
+    prev_eval_taus: dict[int, torch.Tensor | None | tuple[torch.Tensor | None, float | None]],
+) -> None:
     if model is None or not prev_eval_taus or not getattr(model, "dynamic_chunking", False):
         return
     for lvl, prev_val in prev_eval_taus.items():
-        model.get_dc_stage(lvl).router.set_eval_tau(prev_val)
+        router = model.get_dc_stage(lvl).router
+        if isinstance(prev_val, tuple):
+            prev_tau, prev_scale = prev_val
+            router.set_eval_tau(prev_tau)
+            if hasattr(router, "set_eval_duration_scale"):
+                router.set_eval_duration_scale(prev_scale)
+        else:
+            router.set_eval_tau(prev_val)
+            if hasattr(router, "set_eval_duration_scale"):
+                router.set_eval_duration_scale(None)
 
 
 def _build_policy(
@@ -774,11 +814,6 @@ def run_planning_eval(
         metrics_to_save["eval_taus"] = {
             f"level{lvl}": float(val) for lvl, val in slider_eval_taus.items()
         }
-    elif chunks and "eval_taus" in chunks[0]:
-        metrics_to_save["threshold_multiplier"] = float(
-            chunks[0].get("threshold_multiplier", 1.0)
-        )
-        metrics_to_save["eval_taus"] = dict(chunks[0]["eval_taus"])
 
     metrics_path = resolved_results_dir / "metrics.yaml"
     metrics_path.write_text(OmegaConf.to_yaml(metrics_to_save))

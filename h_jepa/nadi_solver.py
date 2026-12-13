@@ -44,12 +44,33 @@ def _encode_upper_state(
     lead_shape = z_lower.shape[:-1]
     flat = z_lower.reshape(-1, z_lower.size(-1))
     if hasattr(enc, "pixel_encoder") and hasattr(enc, "proprio_encoder"):
+        prev_enc = hjepa.get_level(target_level - 1).encoder
+        prev_proj = getattr(prev_enc, "projector", None)
+        if prev_proj is not None and not isinstance(prev_proj, nn.Identity):
+            raise ValueError(
+                f"Upper-level FusionEncoder at level {target_level} requires level "
+                f"{target_level - 1}'s FusionEncoder projector to be nn.Identity so "
+                "predicted embeddings retain separable [pixel | proprio] streams; "
+                f"got {type(prev_proj).__name__}."
+            )
         pixel_dims = getattr(hjepa, "pixel_embed_dims", None) or {}
+        proprio_dims = getattr(hjepa, "proprio_embed_dims", None) or {}
         if (target_level - 1) in pixel_dims:
             pixel_dim = int(pixel_dims[target_level - 1])
         else:
             # Fallback: infer from pixel_encoder's base encoder input_dim
             pixel_dim = int(getattr(enc.pixel_encoder.encoder, "input_dim", flat.size(-1) // 2))
+        proprio_dim = (
+            int(proprio_dims[target_level - 1])
+            if (target_level - 1) in proprio_dims
+            else int(getattr(enc.proprio_encoder.encoder, "input_dim", flat.size(-1) - pixel_dim))
+        )
+        if flat.size(-1) != pixel_dim + proprio_dim:
+            raise ValueError(
+                f"Upper-level FusionEncoder at level {target_level} expects concatenated "
+                f"[pixel ({pixel_dim}) | proprio ({proprio_dim})] dim={pixel_dim + proprio_dim}, "
+                f"but got z_lower dim={flat.size(-1)}."
+            )
         pix_in = flat[:, :pixel_dim].unsqueeze(1)
         pro_in = flat[:, pixel_dim:].unsqueeze(1)
         out = enc.encode_info(
@@ -528,12 +549,25 @@ class NadiHierarchicalSolver:
     def _level_plan_config(self, level: int) -> Any:
         return getattr(self._config, f"level{level}")
 
+    def _duration_scale(self, level: int) -> float:
+        stage = self.hjepa.get_dc_stage(level)
+        router_scale = getattr(stage.router, "eval_duration_scale", None)
+        if router_scale is not None and float(router_scale) > 0.0:
+            return float(router_scale)
+        if self.threshold_multiplier > 0.0 and self.threshold_multiplier != 1.0:
+            return 1.0 / float(self.threshold_multiplier)
+        return 1.0
+
     def _empirical_mean_duration(self, level: int) -> float:
         jepa = self.hjepa.get_level(level)
+        stage = self.hjepa.get_dc_stage(level)
+        min_dt = float(max(1, int(getattr(stage.router, "min_chunk_dt", 1))))
         dur_q = jepa.get_duration_queue()
         if dur_q is not None and dur_q.numel() > 0:
-            return max(1.0, float(dur_q.float().mean().item()))
-        return max(1.0, float(self.hjepa.get_dc_stage(level).target_ratio))
+            base_dur = max(1.0, float(dur_q.float().mean().item()))
+        else:
+            base_dur = max(1.0, float(stage.target_ratio))
+        return max(min_dt, base_dur * self._duration_scale(level))
 
     def _empirical_real_step_duration(self, level: int) -> float:
         base_block = int(self._level_plan_config(1).action_block)
@@ -756,6 +790,12 @@ class NadiHierarchicalSolver:
                 cache.plan_elapsed = 0
                 cache.a_exec_buf = []
                 cache.plan_a_exec_buf = []
+                if (
+                    getattr(stage.router, "router_type", "cosine") == "momentum_surprise"
+                    and isinstance(cache.k_prev, tuple)
+                    and len(cache.k_prev) == 2
+                ):
+                    cache.k_prev = (cache.k_prev[0], torch.zeros_like(cache.k_prev[1]))
 
                 z_lower = y_l
                 a_exec_lower = a_done_emb
@@ -799,14 +839,16 @@ class NadiHierarchicalSolver:
         t_rem_env = max(1, int(eval_budget) - int(steps_taken))
 
         # Near episode end, wake any sleeping upper level whose dynamic horizon has shrunk to 1
-        # so it executes the level-skip rule instead of leaving lower levels chasing a stale subgoal.
+        # and that still holds a stale active subgoal, so it executes the level-skip rule once
+        # without forcing lower levels to replan every tick after the upper level is already skipped.
         for lvl in range(self.hjepa.num_levels, 1, -1):
             lvl_cfg = self._level_plan_config(lvl)
             bar_real = self._empirical_real_step_duration(lvl)
             h_max = max(int(lvl_cfg.horizon), self.h_cap)
             h_dyn = min(h_max, max(1, math.ceil(t_rem_env / bar_real)))
             if h_dyn == 1:
-                highest_replan_level = max(highest_replan_level, lvl)
+                if lvl in self.caches and self.caches[lvl].subgoal is not None:
+                    highest_replan_level = max(highest_replan_level, lvl)
             else:
                 break
 
@@ -942,6 +984,16 @@ class NadiHierarchicalSolver:
                         z_win_lifted = cost_model._lift_pointwise_to_level(
                             pred_z_here[:, 1:].unsqueeze(1), level + 1
                         )  # (B, 1, H, d_upper)
+                        beta_win = float(level_info.get("action_cost_weight", 0.0))
+                        pred_macro_win = None
+                        target_macro_win = upper_cache.target_macro_action
+                        if beta_win > 0.0 and target_macro_win is not None:
+                            a_win = res["actions"].to(obs_embeds[level].device)
+                            a_win_emb = self.hjepa.get_level(level).action_embed(a_win)
+                            upper_jepa = self.hjepa.get_level(level + 1)
+                            pred_macro_win = upper_jepa.action_encoder.forward_prefix(
+                                a_win_emb
+                            ).unsqueeze(1)
                         _, win_weights = compute_soft_arrival_cost(
                             z_win_lifted,
                             upper_cache.subgoal,
@@ -949,7 +1001,9 @@ class NadiHierarchicalSolver:
                             elapsed=0,
                             sigma_dur=self.sigma_dur,
                             tau_temp=self.tau_temp,
-                            beta=0.0,
+                            beta=beta_win,
+                            pred_macro_actions=pred_macro_win,
+                            target_macro_action=target_macro_win,
                         )
                         best_tau = int(win_weights.mean(dim=(0, 1)).argmax().item()) + 1
                         upper_cache.tau_plan = max(self._sched_floor(level + 1), best_tau)
@@ -972,7 +1026,11 @@ class NadiHierarchicalSolver:
                 cache.target_macro_action = a_opt[:, 0].detach()
                 with torch.no_grad():
                     dur_pred = stage.duration_head(obs_embeds[level], cache.target_macro_action)
-                    cache.expected_dur = float(dur_pred.mean().item())
+                    raw_dur = float(dur_pred.mean().item())
+                    cache.expected_dur = max(
+                        float(self._sched_floor(level)),
+                        raw_dur * self._duration_scale(level),
+                    )
                 if level in chunk_opened_levels:
                     cache.tau_plan = max(self._sched_floor(level), int(round(cache.expected_dur)))
                 # Reset planning-relative prefix tracking for the fresh subgoal handoff

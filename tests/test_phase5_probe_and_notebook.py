@@ -456,7 +456,7 @@ def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
     assert "+trainer.strategy=ddp" in cmd_2gpu
     assert env_2gpu["NCCL_P2P_DISABLE"] == "1"
     assert "nadijepa.calibrate_thresholds=false" in cmd_2gpu
-    assert "nadijepa.use_split_temp_sigmoid=false" in cmd_2gpu
+    assert "nadijepa.use_split_temp_sigmoid=false" not in cmd_2gpu
 
     r_arm5 = ExperimentRunner(
         platform="kaggle",
@@ -569,11 +569,13 @@ def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
     [
         ("pusht_hjepa_l2", "pusht"),
         ("pusht_hjepa_varclip_l2", "pusht"),
+        ("pusht_hjepa_varclip_s3_l2", "pusht"),
         ("pusht_hjepa_varclip_l3", "pusht"),
         ("pusht_nadijepa_l2", "pusht"),
         ("pusht_nadijepa_l3", "pusht"),
         ("fourroom_hjepa_l2", "fourroom"),
         ("fourroom_hjepa_varclip_l2", "fourroom"),
+        ("fourroom_hjepa_varclip_s3_l2", "fourroom"),
         ("fourroom_hjepa_varclip_l3", "fourroom"),
         ("fourroom_nadijepa_l2", "fourroom"),
         ("fourroom_nadijepa_l3", "fourroom"),
@@ -596,11 +598,13 @@ def test_hydra_train_configs_compose_cleanly(config_name: str, expected_env: str
     [
         ("pusht_l2", "swm/PushT-v1"),
         ("pusht_varclip_l2", "swm/PushT-v1"),
+        ("pusht_varclip_s3_l2", "swm/PushT-v1"),
         ("pusht_varclip_l3", "swm/PushT-v1"),
         ("pusht_nadijepa_l2", "swm/PushT-v1"),
         ("pusht_nadijepa_l3", "swm/PushT-v1"),
         ("fourroom_l2", "swm/FourRoomDistractors-v0"),
         ("fourroom_varclip_l2", "swm/FourRoomDistractors-v0"),
+        ("fourroom_varclip_s3_l2", "swm/FourRoomDistractors-v0"),
         ("fourroom_varclip_l3", "swm/FourRoomDistractors-v0"),
         ("fourroom_nadijepa_l2", "swm/FourRoomDistractors-v0"),
         ("fourroom_nadijepa_l3", "swm/FourRoomDistractors-v0"),
@@ -671,13 +675,14 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
             assert cfg.level2.predictor.projector.norm == "batchnorm"
             if int(cfg.num_levels) >= 3:
                 assert cfg.level3.predictor.projector.norm == "batchnorm"
-            assert int(cfg.data.dataset.max_level1_frames) == 16
+            expected_t1 = 24 if int(cfg.num_levels) >= 3 else 16
+            assert int(cfg.data.dataset.max_level1_frames) == expected_t1
             assert int(cfg.data.dataset.clip_start_stride) == 3
             if "nadijepa" in name:
                 assert cfg.nadijepa.router_type == "momentum_surprise"
                 assert int(cfg.nadijepa.min_chunk_dt) == 2
                 assert float(cfg.nadijepa.surprise_weight) == pytest.approx(0.5)
-                assert float(cfg.nadijepa.ratio_weight) == pytest.approx(0.15)
+                assert float(cfg.nadijepa.ratio_weight) == pytest.approx(0.0)
                 assert float(cfg.nadijepa.dechunk_weight) == pytest.approx(0.5)
                 assert cfg.nadijepa.ratio_prob_mode == "piecewise_linear"
                 assert list(cfg.nadijepa.threshold_clamp) == [0.01, 0.90]
@@ -685,7 +690,7 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
                 assert float(cfg.level2.dc.target_ratio) == pytest.approx(3.0)
                 assert int(cfg.level2.dc.min_chunk_dt) == 2
                 assert cfg.nadijepa.recalibrate_step is None
-                assert int(cfg.nadijepa.recalibrate_epoch) == 1
+                assert cfg.nadijepa.recalibrate_epoch is None
                 assert cfg.nadijepa.calibrate_thresholds is True
                 assert cfg.nadijepa.use_split_temp_sigmoid is True
 
@@ -1133,3 +1138,333 @@ def test_motion_alignment_diagnostics_and_health_flags():
     assert "dt1=80%" in flags["router_level2"][1]
     assert flags["router_motion_l2"][0] == "WARNING"
     assert "mov_dt1=100%" in flags["router_motion_l2"][1]
+
+
+def test_val_dataloader_deterministic_seeded_permutation():
+    """#6: Validation loader must deterministically permute clips across episodes (DDP-safe)."""
+    from omegaconf import OmegaConf
+    from torch.utils.data import TensorDataset
+    from main_hjepa import _build_val_dataloader
+
+    ds = TensorDataset(torch.arange(64))
+    cfg = OmegaConf.create(
+        {
+            "seed": 42,
+            "loader": {
+                "batch_size": 16,
+                "num_workers": 0,
+                "drop_last": True,
+                "persistent_workers": True,
+                "prefetch_factor": 4,
+                "pin_memory": False,
+                "shuffle": True,
+            },
+        }
+    )
+    dl1 = _build_val_dataloader(ds, cfg)
+    dl2 = _build_val_dataloader(ds, cfg)
+    seq1 = torch.cat([b[0] for b in dl1]).tolist()
+    seq2 = torch.cat([b[0] for b in dl2]).tolist()
+    assert seq1 == seq2, "Seeded val permutation must be deterministic"
+    assert sorted(seq1) == list(range(64)), "All validation clips must be covered once"
+    assert seq1 != list(range(64)), "Validation loader must not iterate sequentially by episode"
+
+
+def test_l3_rollout_xray_uses_level3_topdown_adaln():
+    """#7: _compute_rollout_metrics on L=3 NadiJEPA must cascade into Level 3 top-down AdaLN."""
+    from scripts.probe_latents import _compute_rollout_metrics
+
+    torch.manual_seed(5)
+    cfg = _make_nadijepa_cfg(num_levels=3, embed_dim=64)
+    model, _ = create_world_model(cfg)
+    for lvl in (1, 2, 3):
+        for block in model.get_level(lvl).predictor.predictor.transformer.layers:
+            torch.nn.init.normal_(block.adaLN_modulation[-1].weight, std=0.2)
+    # Force frequent L2 boundaries so L2 predictor + L3 top-down AdaLN actually fire during rollout
+    for lvl in (2, 3):
+        st = model.get_dc_stage(lvl)
+        st.router.tau.fill_(0.0)
+        torch.nn.init.normal_(st.dechunker.zero_proj_pred.weight, std=0.5)
+        torch.nn.init.normal_(st.dechunker.zero_proj_dec.weight, std=0.2)
+        torch.nn.init.normal_(st.zero_proj_adaln.weight, std=0.5)
+    model.eval()
+
+    ep_z1 = [torch.randn(12, 64)]
+    ep_a1 = [torch.randn(12, 64)]
+    res_with_l3 = _compute_rollout_metrics(model, ep_z1, ep_a1, max_horizon=10)
+
+    # Zero out Level 3's AdaLN projection -> rollout MSE must change once L2 fires & queries L3 c_cur
+    with torch.no_grad():
+        model.get_dc_stage(3).zero_proj_adaln.weight.zero_()
+        model.get_dc_stage(3).zero_proj_adaln.bias.zero_()
+    res_no_l3 = _compute_rollout_metrics(model, ep_z1, ep_a1, max_horizon=10)
+
+    assert np.isfinite(res_with_l3["mean_nmse"]) and np.isfinite(res_no_l3["mean_nmse"])
+    assert not np.isclose(res_with_l3["mean_nmse"], res_no_l3["mean_nmse"], rtol=1e-6, atol=1e-7), (
+        "L=3 open-loop rollout X-Ray ignored Level-3 top-down AdaLN!"
+    )
+
+
+def test_upper_fusion_encoder_probing_and_solver_guards():
+    """#8: Upper-level FusionEncoder works in probe_latents & final_probing_decoding_eval, and fails loud on non-identity projector in nadi_solver."""
+    from final_probing_decoding_eval import _dense_encode_no_stride
+    from models.hjepa import HJEPA
+    from models.jepa import FusionEncoder, JEPA, ProjectedEncoder
+    from nadi_solver import _encode_upper_state
+    from scripts.probe_latents import _encode_episode_features
+
+    class _MockPixEnc(torch.nn.Module):
+        def __init__(self, out_dim: int):
+            super().__init__()
+            self.net = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(3 * 8 * 8, out_dim))
+
+        def forward(self, x: torch.Tensor, interpolate_pos_encoding: bool = True) -> torch.Tensor:
+            return self.net(x)
+
+    def _make_fusion_jepa(level: int, pix_in: int, pro_in: int, pix_out: int, pro_out: int, non_id_proj: bool = False):
+        if level == 1:
+            pix_enc = ProjectedEncoder(_MockPixEnc(pix_out), torch.nn.Identity())
+        else:
+            pix_enc = ProjectedEncoder(torch.nn.Linear(pix_in, pix_out), torch.nn.Identity())
+        pro_enc = ProjectedEncoder(torch.nn.Linear(pro_in, pro_out), torch.nn.Identity())
+        proj = torch.nn.Linear(pix_out + pro_out, pix_out + pro_out) if non_id_proj else torch.nn.Identity()
+        enc = FusionEncoder(
+            pixel_encoder=pix_enc,
+            proprio_encoder=pro_enc,
+            projector=proj,
+            proprio_key="proprio" if level == 1 else "proprio_input",
+        )
+        return JEPA(
+            encoder=enc,
+            predictor=torch.nn.Identity(),
+            action_embed=torch.nn.Identity(),
+            level=level,
+        )
+
+    j1 = _make_fusion_jepa(1, 0, 6, 12, 4, non_id_proj=False)
+    j2 = _make_fusion_jepa(2, 12, 4, 10, 6, non_id_proj=False)
+    model = HJEPA([j1, j2])
+    model.pixel_embed_dims = {1: 12, 2: 10}
+    model.proprio_embed_dims = {1: 4, 2: 6}
+    model.eval()
+
+    pix = torch.randn(4, 3, 8, 8)
+    pro = torch.randn(4, 6)
+    feats = _encode_episode_features(model, pix, proprio_t=pro)
+    assert feats[1]["post_proj"].shape == (4, 16)
+    assert feats[2]["post_proj"].shape == (4, 16)
+
+    dense_out = _dense_encode_no_stride(
+        model, {"pixels_level1": pix.unsqueeze(0), "proprio_level1": pro.unsqueeze(0)}
+    )
+    assert dense_out["embed_2"].shape == (1, 4, 16)
+    assert torch.allclose(dense_out["embed_2"][0], feats[2]["post_proj"], atol=1e-5)
+
+    # _encode_upper_state matches when level 1 has Identity projector
+    y2_solver = _encode_upper_state(model, 2, feats[1]["post_proj"])
+    assert torch.allclose(y2_solver, feats[2]["post_proj"], atol=1e-5)
+
+    # Non-identity projector at level 1 must fail loud instead of silently slicing mixed features
+    j1_nonid = _make_fusion_jepa(1, 0, 6, 12, 4, non_id_proj=True)
+    model_bad = HJEPA([j1_nonid, j2])
+    model_bad.pixel_embed_dims = {1: 12, 2: 10}
+    model_bad.proprio_embed_dims = {1: 4, 2: 6}
+    with pytest.raises(ValueError, match="nn.Identity"):
+        _encode_upper_state(model_bad, 2, torch.randn(2, 16))
+
+
+def test_projected_encoder_bn_single_valid_and_zero_surp_ddp_touch():
+    """#9a/#9b: ProjectedEncoder BN handles n_valid <= 1 cleanly; surprise_weight=0 + no H_chk touches outer_encoder."""
+    from hjepa_utils import _nadijepa_forward
+    from models.jepa import ProjectedEncoder
+    from models.module import build_projector
+
+    # 9b: ProjectedEncoder with BatchNorm1d in train mode handles n_valid == 1 and n_valid == 0
+    pe = ProjectedEncoder(
+        torch.nn.Linear(8, 16),
+        build_projector({"type": "mlp", "hidden_dim": 16, "norm": "batchnorm"}, input_dim=16, output_dim=8),
+    )
+    pe.train()
+    x = torch.randn(2, 3, 8)
+    vm_one = torch.tensor([[True, False, False], [False, False, False]])
+    out_one = pe.encode_info({"s": x}, key="s", valid_mask=vm_one)["embed"]
+    assert out_one.shape == (6, 8) and torch.isfinite(out_one).all()
+    vm_zero = torch.zeros(2, 3, dtype=torch.bool)
+    out_zero = pe.encode_info({"s": x}, key="s", valid_mask=vm_zero)["embed"]
+    assert out_zero.shape == (6, 8) and torch.isfinite(out_zero).all()
+    assert pe.projector.training is True
+
+    # 9a: MomentumSurpriseRouter with surprise_weight=0 and use_chunk_context_residual=False must still grad-touch outer_encoder
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg.nadijepa.router_type = "momentum_surprise"
+    cfg.nadijepa.surprise_weight = 0.0
+    cfg.nadijepa.use_chunk_context_residual = False
+    model, losses = create_world_model(cfg)
+
+    class _Wrap(torch.nn.Module):
+        def __init__(self, m, ls):
+            super().__init__()
+            self.model = m
+            for k, v in ls.items():
+                setattr(self, k, v)
+            self.trainer = None
+
+        def log_dict(self, *args, **kwargs):
+            pass
+
+    wrap = _Wrap(model, losses)
+    batch = {
+        "pixels_level1": torch.randn(2, 6, 3, 32, 32),
+        "action_level1": torch.randn(2, 6, 10),
+        "valid_mask_level1": torch.ones(2, 6, dtype=torch.bool),
+    }
+    out = _nadijepa_forward(wrap, batch, "fit", cfg)
+    out["loss"].backward()
+    unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not unused, f"Unused parameters under surprise_weight=0 & no H_chk: {unused}"
+
+
+def test_run_planning_eval_unchunked_non_nadi_no_unbound_chunks(tmp_path: Path, monkeypatch):
+    """#5 fix: unchunked run_planning_eval (eval.chunk_size=None) on non-NadiJEPA must not raise UnboundLocalError."""
+    import planning_eval
+    from omegaconf import OmegaConf
+
+    traj_path = tmp_path / "dummy_trajs.pt"
+    torch.save({"episodes": []}, traj_path)
+
+    class _FakeWorld:
+        def __init__(self, *args, **kwargs):
+            self.policy = None
+
+        def set_policy(self, policy):
+            self.policy = policy
+
+        def evaluate_from_dataset(self, *args, **kwargs):
+            return {"success_rate": 50.0, "episode_successes": [True, False]}
+
+        def close(self):
+            pass
+
+    fake_model = type("DummyFlatModel", (), {"dynamic_chunking": False})()
+    monkeypatch.setattr(planning_eval.swm, "World", _FakeWorld)
+    monkeypatch.setattr(planning_eval, "_build_policy", lambda *a, **kw: type("P", (), {"solver": None})())
+    monkeypatch.setattr(planning_eval, "_build_eval_process_from_policy_normalizer", lambda *a, **kw: {})
+    monkeypatch.setattr(planning_eval, "load_model", lambda *a, **kw: fake_model)
+
+    cfg = OmegaConf.create(
+        {
+            "seed": 42,
+            "cache_dir": None,
+            "policy": "plan",
+            "load_eval_trajs_path": str(traj_path),
+            "dump_eval_trajs_path": None,
+            "world": {"max_episode_steps": 10},
+            "eval": {
+                "img_size": 32,
+                "eval_budget": 10,
+                "goal_offset_steps": 5,
+                "chunk_size": None,
+                "callables": {},
+                "dataset_name": "dummy",
+            },
+        }
+    )
+    out = planning_eval.run_planning_eval(cfg, results_dir=tmp_path)
+    assert out["success_rate"] == pytest.approx(50.0)
+    assert (tmp_path / "metrics.yaml").is_file()
+
+
+def test_arm1b_stride3_varclip_t16_geometry_solver_and_runner_isolation(tmp_path: Path):
+    """#2/#3: Fixed stride=3 Arm 1b on T1=16 produces 6 L2 states / 5 transitions, aligns HierarchicalSolver, and isolates runner dirs."""
+    import gymnasium as gym
+    from omegaconf import OmegaConf
+    from hierarchical_solver import HierarchicalSolver, LevelCostModel
+    from hjepa_utils import hjepa_forward
+    from scripts.notebook_runner import ARM_ORDER, ARM_SPECS, ExperimentRunner
+    from stable_worldmodel.policy import HierarchicalPlanConfig, PlanConfig
+    from stable_worldmodel.solver.gd import GradientSolver
+    from tests.test_phase0_baseline_smoke import _make_pusht_l2_smoke_cfg
+
+    # 1. Config geometry & forward/backward on T1=16 with level2.stride=3 -> 6 L2 states / 5 transitions
+    cfg = _make_pusht_l2_smoke_cfg()
+    cfg.level2.stride = 3
+    cfg.level2.action_encoder.max_chunk = 4
+    cfg.data.dataset.variable_length = True
+    cfg.data.dataset.max_level1_frames = 16
+    cfg.data.dataset.min_level1_frames = 4
+    cfg.level1.predictor.use_rope = True
+    cfg.level1.predictor.max_seq_len = 32
+    cfg.level2.predictor.use_rope = True
+    cfg.level2.predictor.max_seq_len = 32
+
+    model, losses = create_world_model(cfg)
+    assert model.get_level(2).temporal_stride == 3
+    model.train()
+    batch = {
+        "pixels_level1": torch.randn(2, 16, 3, 32, 32),
+        "action_level1": torch.randn(2, 16, 10),
+        "valid_mask_level1": torch.ones(2, 16, dtype=torch.bool),
+    }
+    enc_out = model.encode_hierarchical(batch)
+    assert enc_out["embed_2"].shape[1] == 6, f"Expected 6 L2 states on T1=16 s=3, got {enc_out['embed_2'].shape}"
+    assert enc_out["action_2"].shape[1] == 6
+    assert enc_out["valid_mask_2"].all()
+
+    class _Wrap(torch.nn.Module):
+        def __init__(self, m, ls):
+            super().__init__()
+            self.model = m
+            for k, v in ls.items():
+                setattr(self, k, v)
+            self.trainer = None
+
+        def log_dict(self, *args, **kwargs):
+            pass
+
+    wrap = _Wrap(model, losses)
+    out = hjepa_forward(wrap, batch, "fit", cfg, normalize_batch=lambda b: None)
+    assert out["mse_loss_level2"].isfinite()
+    out["loss"].backward()
+    unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not unused, f"Unused params in stride=3 Arm 1b: {unused}"
+
+    # 2. HierarchicalSolver with level1.horizon=3 and upper temporal_stride=3 aligns cleanly (1 subgoal)
+    model.eval()
+    j1, j2 = model.get_level(1), model.get_level(2)
+    solvers = {
+        1: GradientSolver(model=LevelCostModel(model=j1, upper_models=[j2]), n_steps=1, min_its=1, batch_size=1, num_samples=2, device="cpu"),
+        2: GradientSolver(model=LevelCostModel(model=j2, upper_models=[]), n_steps=1, min_its=1, batch_size=1, num_samples=2, device="cpu"),
+    }
+    h_solver = HierarchicalSolver(level_models=[j1, j2], level_solvers=solvers)
+    plan_cfg = HierarchicalPlanConfig(
+        receding_horizon=1,
+        levels=(
+            PlanConfig(receding_horizon=1, horizon=3, pre_decay_horizon=3, action_block=5, cost_last_n=2, action_cost_weight=0.0),
+            PlanConfig(receding_horizon=1, horizon=12, action_block=1, action_dim=4, num_subgoals=1, cost_last_n=1, action_cost_weight=0.0, horizon_one_goal_cost_space="upper"),
+        ),
+    )
+    h_solver.configure(action_space=gym.spaces.Box(low=-1.0, high=1.0, shape=(1, 2), dtype=np.float32), n_envs=1, config=plan_cfg)
+    obs = torch.randn(1, 1, 1, 3, 32, 32)
+    goal = torch.randn(1, 1, 1, 3, 32, 32)
+    res = h_solver.solve({"pixels": obs, "goal": goal}, steps_taken=0, eval_budget=210)
+    assert "actions" in res
+
+    # 3. Runner registration: in ARM_SPECS (not ARM_ORDER), isolated from 1b_varclip_l2, extra_eval_overrides wired
+    assert "1b_varclip_s3_l2" not in ARM_ORDER
+    assert "1b_varclip_s3_l2" in ARM_SPECS["fourroom"] and "1b_varclip_s3_l2" in ARM_SPECS["pusht"]
+    r_s2 = ExperimentRunner(
+        platform="kaggle", mode="full", env="fourroom", arm="1b_varclip_l2",
+        repo_dir=ROOT, dataset_mode="fourroom_mini", work_root=tmp_path / "w", project_out_dir=tmp_path / "p",
+        extra_eval_overrides=("hierarchical_plan_config.level2.horizon=24",),
+        eval_tag_suffix="h24",
+    )
+    r_s3 = ExperimentRunner(
+        platform="kaggle", mode="full", env="fourroom", arm="1b_varclip_s3_l2",
+        repo_dir=ROOT, dataset_mode="fourroom_mini", work_root=tmp_path / "w", project_out_dir=tmp_path / "p",
+    )
+    assert r_s3.run_dir != r_s2.run_dir
+    assert r_s3.model_name == "fourroommini_1b_varclip_s3_l2"
+    assert r_s3.spec.train_cfg == "fourroom_hjepa_varclip_s3_l2"
+    assert r_s3.spec.eval_cfg == "fourroom_varclip_s3_l2"
+    assert "hierarchical_plan_config.level2.horizon=24" in r_s2.eval_overrides
+    assert r_s2._eval_tag() == "h24_"

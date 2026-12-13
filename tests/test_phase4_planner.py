@@ -499,6 +499,25 @@ def test_end_of_episode_level_skip_and_upper_goal_space_persistence():
     solver.solve(info, steps_taken=85, eval_budget=90, forced_router_pulse={2: True, 3: False})
     assert solver._skipped_goal_level == 3
 
+    # #9d: When L3 is already skipped (h_dyn(L3)==1, subgoal=None) while h_dyn(L2)>=2 and L2 did NOT pulse,
+    # L2 must stay asleep (no wasted per-tick L2 replans near episode end).
+    solver2 = _build_l3_test_solver(every_step_replan=False)
+    solver2.configure(action_space=action_space, n_envs=1, config=upper_plan_cfg)
+    solver2.solve(info, steps_taken=0, eval_budget=90)
+    solver2.caches[2].tau_plan = 10
+    solver2.caches[3].tau_plan = 10
+    # t_rem_env = 25 <= bar_real(L3)=31.25 (h_dyn(3)=1) while > bar_real(L2)=12.5 (h_dyn(2)=2)
+    solver2.solve(info, steps_taken=65, eval_budget=90, forced_router_pulse={2: False, 3: False})
+    assert solver2.caches[3].subgoal is None
+    assert solver2.caches[2].subgoal is not None
+    assert solver2._skipped_goal_level == 3
+    l2_replan_before = solver2.replan_counts[2]
+    # Next tick (t_rem_env=20, still h_dyn(3)=1 & h_dyn(2)=2, L2 asleep): L2 must NOT replan!
+    out_sleep = solver2.solve(info, steps_taken=70, eval_budget=90, forced_router_pulse={2: False, 3: False})
+    assert out_sleep["highest_replan_level"] == 1
+    assert solver2.replan_counts[2] == l2_replan_before
+    assert solver2._skipped_goal_level == 3
+
 
 def test_baseline_hierarchical_solver_logs_compute_telemetry():
     """HierarchicalSolver (Arms 1a/1b) must log identical FLOPs & hit_max_iters fields for Pareto comparison."""

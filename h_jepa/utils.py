@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -9,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from lightning.pytorch.callbacks import Callback
 from omegaconf import OmegaConf
+from torch.utils.data.distributed import DistributedSampler
 
 RESUME_FINGERPRINT_FILENAME = "resume_fingerprint.json"
 TRAIN_STATUS_FILENAME = "train_status.json"
@@ -39,6 +41,70 @@ class GracefulSessionStop(Exception):
             f"GracefulSessionStop(reason={self.reason}, boundary={self.boundary}, "
             f"epoch={self.epoch}, global_step={self.global_step})"
         )
+
+
+class ResumableDistributedSampler(DistributedSampler):
+    """DistributedSampler that rotates the resumed epoch's per-rank shard by processed
+    samples so mid-epoch resumes never replay batches `0..K-1` under single-GPU or DDP.
+    """
+
+    def __init__(
+        self,
+        dataset,
+        num_replicas: int | None = None,
+        rank: int | None = None,
+        *,
+        shuffle: bool = True,
+        seed: int = 0,
+        drop_last: bool = False,
+        resume_epoch: int | None = None,
+        resume_sample_offset: int = 0,
+    ) -> None:
+        self._explicit_num_replicas = num_replicas is not None
+        self._explicit_rank = rank is not None
+        super().__init__(
+            dataset,
+            num_replicas=1 if num_replicas is None else int(num_replicas),
+            rank=0 if rank is None else int(rank),
+            shuffle=shuffle,
+            seed=int(seed),
+            drop_last=drop_last,
+        )
+        self.resume_epoch = None if resume_epoch is None else int(resume_epoch)
+        self.resume_sample_offset = max(0, int(resume_sample_offset))
+        self._sync_distributed_state()
+
+    def _sync_distributed_state(self) -> None:
+        is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+        if not self._explicit_num_replicas:
+            self.num_replicas = torch.distributed.get_world_size() if is_dist else 1
+        if not self._explicit_rank:
+            self.rank = torch.distributed.get_rank() if is_dist else 0
+        n_data = len(self.dataset)
+        if self.drop_last and n_data % self.num_replicas != 0:
+            self.num_samples = math.ceil((n_data - self.num_replicas) / self.num_replicas)
+        else:
+            self.num_samples = math.ceil(n_data / self.num_replicas)
+        self.total_size = self.num_samples * self.num_replicas
+
+    def __len__(self) -> int:
+        self._sync_distributed_state()
+        return self.num_samples
+
+    def __iter__(self):
+        self._sync_distributed_state()
+        rank_indices = list(super().__iter__())
+        if (
+            self.resume_epoch is not None
+            and self.epoch == self.resume_epoch
+            and self.resume_sample_offset > 0
+            and len(rank_indices) > 0
+        ):
+            offset = int(self.resume_sample_offset) % len(rank_indices)
+            if offset > 0:
+                rank_indices = rank_indices[offset:] + rank_indices[:offset]
+            self.resume_sample_offset = 0
+        return iter(rank_indices)
 
 
 def atomic_write_json(path: Path, payload: dict) -> Path:
@@ -878,7 +944,8 @@ def refresh_batchnorm_stats(
                             jepa.predict(emb[:, :hist], act[:, :hist])
             batches_run += 1
 
-        # Restore any BN layer that received 0 valid updates (e.g. degenerate K_l == 1)
+        # Restore any BN layer that received 0 valid updates (e.g. degenerate K_l == 1);
+        # preserve cumulative num_batches_tracked on refreshed layers.
         for bn, _, prev_mean, prev_var, prev_n in saved_bn:
             tracked = (
                 int(bn.num_batches_tracked.item())
@@ -892,6 +959,8 @@ def refresh_batchnorm_stats(
                     bn.running_var.copy_(prev_var)
                 if bn.num_batches_tracked is not None and prev_n is not None:
                     bn.num_batches_tracked.copy_(prev_n)
+            elif bn.num_batches_tracked is not None and prev_n is not None:
+                bn.num_batches_tracked.copy_(prev_n)
 
         # Unconditional DDP sync of exact pooled mean and variance across all ranks
         if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -941,13 +1010,13 @@ class BatchNormRefreshCallback(Callback):
         from torch.utils.data import DataLoader, Subset
 
         n_total = len(self.train_dataset)
-        if n_total < 2:
-            return []
         world_size = (
             torch.distributed.get_world_size()
             if torch.distributed.is_available() and torch.distributed.is_initialized()
             else 1
         )
+        if n_total < 2 * world_size:
+            return []
         rank = (
             torch.distributed.get_rank()
             if torch.distributed.is_available() and torch.distributed.is_initialized()

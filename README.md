@@ -9,7 +9,7 @@
 - **Angular Momentum-Surprise Mamba-2 Routing ($\ell \ge 2$, v3):** Outer 2-layer causal Mamba-2 encoders feed `MomentumSurpriseRouter`, predicting $\hat{y}_t = \text{pred}(h_{t-1})$ without peeking at $a_{t-1}$ and routing on linear angular surprise $\sin(\theta/2) = \sqrt{0.5(1 - \cos)} \in [0, 1]$ with causal `min_chunk_dt=2` debounce (`dt=1 = 0%`) and DDP-synced EMA quantile threshold tracking ($\tau_\ell \in [0.01, 0.90]$, `target_ratio: 3.0` on L2). Legacy v1/v2 `CosineRouter` checkpoints remain supported.
 - **4-DOF Unbounded Action Pooling & Duration Prediction:** Single-pass 1-layer Causal Segment-Masked Transformer ($A^{(\ell)}$) with sinusoidal intra-chunk positions, pre-output `LayerNorm(d_model)` + unconstrained 4-DOF linear readout (`final_ln: false`, preserving direction + duration/norm for variable-length chunks), and native PyTorch SDPA, paired with a scalar log-duration head $D^{(\ell)}$.
 - **Refreshed `BatchNorm1d` Projectors & Top-Down Slow-to-Fast Feedback:** Variable-clip Arm 1b and NadiJEPA configs keep H-JEPA's `BatchNorm1d(2048)` projectors (preventing Step-0 collinear-background collapse on static-scene ViTs) paired with DDP-synced `refresh_batchnorm_stats()` (`BatchNormRefreshCallback`, zero train/eval drift); strictly causal EMA smoothing and a 1-layer residual Mamba-2 dechunker ($\mathcal{D}_{\text{hnet}}^{(\ell)}$) extrapolate active chunk anchors into lower-level predictor AdaLN gates with exact train–test parity.
-- **DDP-Invariant Compression & Anti-Collapse:** Global count-synced $\mathcal{L}_{\text{ratio}}^{(\ell)}$ ($\alpha_{\text{ratio}} = 0.15$) and per-timestep masked DDP `SIGReg` match single-GPU global-batch gradients across uneven clip lengths and dynamic chunk counts.
+- **DDP-Invariant Calibration & Anti-Collapse:** `MomentumSurpriseRouter` decouples boundary scoring from $\mathcal{L}_{\text{ratio}}$ (`ratio_weight = 0.0`, tracking compression via DDP-synced EMA quantiles; legacy `CosineRouter` keeps global count-synced $\mathcal{L}_{\text{ratio}}^{(\ell)}$) alongside per-timestep masked DDP `SIGReg` matching single-GPU global-batch gradients across uneven clip lengths and dynamic chunk counts.
 - **Cascading Async Planner, Wakeup Telemetry & Compute Pareto Slider:** Persistent multi-level Mamba-2 caches wake upper levels on router pulses, `sched_fired` timeouts (`min_sched_steps=2, sched_slack=1`), or slow-space surprise (`wake_reason` logged in `planning_compute.json`), and sweep Success Rate vs. Planner TFLOPs at test time via `nadi_plan.threshold_multiplier` without retraining.
 - **Motion-Aligned Latent X-Ray & Multi-Runtime Portability:** `scripts/probe_latents.py` measures per-regime `motion_alignment` (`F(move/pause/turn/straight)`, `mov_dt1%`, `speed_score_spearman`), Push-T contact alignment, and FourRoom distractor-teleport immunity. Runs identically across **Kaggle `T4 x2`** (`16-mixed`, pure-PyTorch SSD fallback, chunked ViT grad checkpointing, `fourroom_full` / `fourroom_mini`), **Google Colab `T4`/`L4`/`A100`**, and **Linux/SLURM** clusters with fail-loud `RESUME_MODE = "fresh" | "require"` locks and live `spt/runs/**/metrics.csv` polling.
 
@@ -83,7 +83,7 @@ Run training and evaluation commands from `h_jepa/`:
 ```bash
 cd h_jepa
 
-# Full NadiJEPA (L=2 and L=3; Epoch-1 calibrated piecewise-linear routing, alpha_ratio=0.15)
+# Full NadiJEPA v3 (L=2 and L=3; Step-0 + EMA-calibrated MomentumSurpriseRouter, BN+refresh)
 uv run python main_hjepa.py --config-name pusht_nadijepa_l2 seed=42
 uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 uv run python main_hjepa.py --config-name fourroom_nadijepa_l2 seed=42
@@ -114,8 +114,8 @@ uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
 uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
   policy="$CKPT" eval.num_eval=50 nadi_plan.every_step_replan=true output.dir=eval_everystep
 
-# Inference-time threshold slider sweep (r != 1.0 requires explicit eval_calibration_dataset)
-for R in 0.8 1.25; do
+# Inference-time threshold slider sweep (r != 1.0 requires explicit eval_calibration_dataset; maps to mean_dt in {4.0, 3.0, 2.5})
+for R in 0.75 1.20; do
   uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
     policy="$CKPT" eval.num_eval=50 \
     nadi_plan.threshold_multiplier=$R \
@@ -141,11 +141,12 @@ uv run python scripts/probe_latents.py \
 | Document | Contents |
 | :--- | :--- |
 | [`docs/README.md`](docs/README.md) | Documentation index & 60-second quickstart |
+| [`docs/experiment_design.md`](docs/experiment_design.md) | 12-arm experiment matrix (`1a`, `1b`, `2–6`, `4b`), hypotheses, configs & caveats |
 | [`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md) | Reverse-chronological research & experiment log (latest at top: decisions, bugs, fixes & next steps) |
 | [`docs/RESULTS.md`](docs/RESULTS.md) | Dedicated living benchmark tables (Push-T & FourRoom planning, X-Ray probes, compute & hardware speeds) |
-| [`docs/AUDIT_AND_FIXES.md`](docs/AUDIT_AND_FIXES.md) | Repository & empirical forensic audit log (resolved fixes + v2 forensic fixes) |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Codebase module map, two-pass U-Net dataflow, Mamba-2 parity, planner design & **96-test** `pytest` verification suite |
-| [`docs/TRAINING_AND_EVAL.md`](docs/TRAINING_AND_EVAL.md) | Ablation matrix (Arms 1a–6), v2 schedules (`T1=16`, `stride=3`, `level1.lr=8e-5`), sharded eval, threshold slider & `probe_latents.py` X-Ray |
+| [`docs/AUDIT_AND_FIXES.md`](docs/AUDIT_AND_FIXES.md) | Repository & empirical forensic audit log (resolved fixes + v2/v3/full-repo audit fixes) |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Codebase module map, two-pass U-Net dataflow, Mamba-2 parity, planner design & **116-test** `pytest` verification suite |
+| [`docs/TRAINING_AND_EVAL.md`](docs/TRAINING_AND_EVAL.md) | Ablation matrix (Arms 1a–6), v3 schedules (`T1=16/24`, `stride=3`, `level1.lr=8e-5`), sharded eval, threshold slider & `probe_latents.py` X-Ray |
 | [`docs/KAGGLE_AND_RUNTIMES.md`](docs/KAGGLE_AND_RUNTIMES.md) | Kaggle `T4 x2`, Google Colab, and Linux/SLURM runtime playbooks |
 | [`docs/nadiJEPA.md`](docs/nadiJEPA.md) | Complete unified technical specification (Phases 0–5 + v2 amendments) |
 

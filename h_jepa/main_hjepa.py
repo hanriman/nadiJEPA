@@ -13,7 +13,7 @@ import stable_worldmodel as swm
 import torch
 from loguru import logger as logging
 from omegaconf import OmegaConf
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from hjepa_utils import create_world_model, hjepa_forward, resolve_nadi_cfg
 from models.mamba2_wrapper import resolve_mamba_backend
@@ -25,6 +25,7 @@ from utils import (
     PlanningEvalCallback,
     RESUME_FINGERPRINT_FILENAME,
     ResumeCheckpoint,
+    ResumableDistributedSampler,
     RouterThresholdCalibrationCallback,
     collect_training_fingerprint,
     peek_resume_checkpoint_meta,
@@ -285,6 +286,34 @@ def _hjepa_training_forward(self, batch, stage, cfg):
     )
 
 
+def _build_val_dataloader(val_dataset, cfg) -> DataLoader:
+    """Build a deterministic episode-mixed validation DataLoader (DDP-safe).
+
+    Wrapping `val_dataset` in a seeded permutation `Subset` keeps validation deterministic
+    across epochs and DDP ranks while preventing consecutive within-episode batch correlation
+    that otherwise inflates batch-level `SIGReg` (~20x) and depresses `val/erank` (~4x).
+    """
+    val_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
+    val_cfg["shuffle"] = False
+    val_cfg["drop_last"] = False
+    # Never keep idle val workers pinned in /dev/shm after sanity validation.
+    val_cfg["persistent_workers"] = False
+    if int(val_cfg.get("num_workers", 0)) > 0:
+        if val_cfg.get("prefetch_factor") is not None:
+            val_cfg["prefetch_factor"] = min(2, int(val_cfg["prefetch_factor"]))
+    else:
+        val_cfg["prefetch_factor"] = None
+
+    n_val = len(val_dataset)
+    if n_val > 1:
+        val_gen = torch.Generator().manual_seed(int(cfg.seed) + 17)
+        val_perm = torch.randperm(n_val, generator=val_gen).tolist()
+        val_source = Subset(val_dataset, val_perm)
+    else:
+        val_source = val_dataset
+    return DataLoader(val_source, **val_cfg)
+
+
 def _resolve_trainer_devices(trainer_cfg: dict) -> int:
     accel = str(trainer_cfg.get("accelerator", "auto")).lower()
     if accel == "cpu" or not torch.cuda.is_available():
@@ -401,32 +430,34 @@ def run(cfg):
     train_dataset.transform = transform
     val_dataset.transform = transform
 
+    loader_kwargs = dict(OmegaConf.to_container(cfg.loader, resolve=True))
+    train_shuffle = bool(loader_kwargs.pop("shuffle", True))
+    train_drop_last = bool(loader_kwargs.get("drop_last", False))
+    train_batch_size = int(loader_kwargs.get("batch_size", 1))
     if resume_meta is not None and int(resume_meta.get("current_batch_processed", 0)) > 0:
-        # Mid-epoch resume: draw fresh uniform shuffle instead of repeating batches 0..K
-        dl_seed = (int(cfg.seed) + 1000003 * max(1, int(resume_meta["global_step"]))) & 0x7FFFFFFF
-        rnd_gen = torch.Generator().manual_seed(dl_seed)
+        resume_epoch = int(resume_meta["epoch"])
+        resume_sample_offset = int(resume_meta["current_batch_processed"]) * train_batch_size
         logging.info(
-            f"Mid-epoch resume (batch={resume_meta['current_batch_processed']}): "
-            f"re-seeded DataLoader generator with {dl_seed}"
+            f"Mid-epoch resume (epoch={resume_epoch}, batch={resume_meta['current_batch_processed']}): "
+            f"configured ResumableDistributedSampler offset={resume_sample_offset}"
         )
     else:
-        rnd_gen = torch.Generator().manual_seed(int(cfg.seed))
+        resume_epoch = None
+        resume_sample_offset = 0
+    train_sampler = ResumableDistributedSampler(
+        train_dataset,
+        shuffle=train_shuffle,
+        seed=int(cfg.seed),
+        drop_last=train_drop_last,
+        resume_epoch=resume_epoch,
+        resume_sample_offset=resume_sample_offset,
+    )
     train = DataLoader(
         train_dataset,
-        **cfg.loader,
-        generator=rnd_gen,
+        **loader_kwargs,
+        sampler=train_sampler,
     )
-    val_cfg = OmegaConf.to_container(cfg.loader, resolve=True)
-    val_cfg["shuffle"] = False
-    val_cfg["drop_last"] = False
-    # Never keep idle val workers pinned in /dev/shm after sanity validation.
-    val_cfg["persistent_workers"] = False
-    if int(val_cfg.get("num_workers", 0)) > 0:
-        if val_cfg.get("prefetch_factor") is not None:
-            val_cfg["prefetch_factor"] = min(2, int(val_cfg["prefetch_factor"]))
-    else:
-        val_cfg["prefetch_factor"] = None
-    val = DataLoader(val_dataset, **val_cfg)
+    val = _build_val_dataloader(val_dataset, cfg)
 
     ##############################
     ##       model / optim      ##

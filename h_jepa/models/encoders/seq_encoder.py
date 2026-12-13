@@ -50,12 +50,14 @@ class SequenceEncoder(nn.Module):
         dropout: float = 0.1,
         max_chunk: int = 15,
         norm_first: bool = True,
+        final_ln: bool = True,
     ):
         super().__init__()
 
         self.max_chunk = max_chunk
         self.output_dim = output_dim
         self.input_dim = input_dim
+        self.use_final_ln = bool(final_ln)
 
         self.step_mlp = PerStepMLP(input_dim=input_dim, d_model=d_model)
 
@@ -79,7 +81,11 @@ class SequenceEncoder(nn.Module):
             nn.Linear(d_model, output_dim),
         )
 
-        self.final_ln = nn.LayerNorm(output_dim, elementwise_affine=True, eps=1e-6)
+        self.final_ln = (
+            nn.LayerNorm(output_dim, elementwise_affine=True, eps=1e-6)
+            if self.use_final_ln
+            else nn.Identity()
+        )
 
     def forward(
         self,

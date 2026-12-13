@@ -349,17 +349,18 @@ nadijepa:
   min_chunk_dt: 2                     # causal debounce at L2 (1 at L3)
   tau_ema_momentum: 0.02              # DDP-synced EMA quantile tracker
   target_ratio: 3.0                   # N_2 = 3.0 on L2 (2.0 on L3)
-  calibrate_thresholds: true          # Set false for fixed tau = 0.5 ablation
+  calibrate_thresholds: true          # Set false for fixed tau = 0.20 ablation (or set fixed_tau)
+  fixed_tau: null                     # Optional explicit constant threshold override
   calibration_clips: 1024
   threshold_clamp: [0.01, 0.90]
   recalibrate_step: null
-  recalibrate_epoch: 1
+  recalibrate_epoch: null
   ratio_prob_mode: piecewise_linear   # Non-saturating ramp anchored at tau
   use_split_temp_sigmoid: true        # Set false to revert to raw score routing
   t_ratio: 0.10
   t_smooth: 0.25
   dechunk_weight: 0.5
-  ratio_weight: 0.15
+  ratio_weight: 0.0
   dur_weight: 0.05
   surprise_weight: 0.5
   hnet_lr: 1.0e-04

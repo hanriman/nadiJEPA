@@ -283,9 +283,29 @@ class HJEPA(nn.Module):
 				gathered = sc["gathered"]
 				vm_prev = out[f"valid_mask_{level - 1}"]
 
-				loss_ratio, emp_rate = compression_ratio_loss(
-					sc["p_ratio_dense"], sc["b_dense"], vm_prev, target_ratio=stage.target_ratio
-				)
+				if getattr(stage.router, "router_type", "cosine") == "momentum_surprise":
+					b_dense = sc["b_dense"]
+					min_dt = max(1, int(getattr(stage.router, "min_chunk_dt", 1)))
+					if b_dense.size(1) > 1:
+						start_t = min_dt if b_dense.size(1) > min_dt else 1
+						m_emp = vm_prev[:, start_t:].to(device=b_dense.device, dtype=torch.float32)
+						denom_emp = m_emp.sum()
+						if float(denom_emp.item()) <= 0.0 and start_t > 1:
+							start_t = 1
+							m_emp = vm_prev[:, 1:].to(device=b_dense.device, dtype=torch.float32)
+							denom_emp = m_emp.sum()
+						emp_rate = (
+							(b_dense[:, start_t:].float() * m_emp).sum() / denom_emp
+							if float(denom_emp.item()) > 0.0
+							else b_dense.new_tensor(0.0, dtype=torch.float32)
+						).detach()
+					else:
+						emp_rate = b_dense.new_tensor(0.0, dtype=torch.float32)
+					loss_ratio = sc["p_ratio_dense"].new_tensor(0.0, dtype=torch.float32)
+				else:
+					loss_ratio, emp_rate = compression_ratio_loss(
+						sc["p_ratio_dense"], sc["b_dense"], vm_prev, target_ratio=stage.target_ratio
+					)
 				out[f"ratio_loss_level{level}"] = loss_ratio
 				out[f"boundary_rate_level{level}"] = emp_rate
 

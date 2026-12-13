@@ -10,11 +10,12 @@ NadiJEPA extends [`kevinghst/H-JEPA`](https://github.com/kevinghst/H-JEPA) by re
 
 | Document | Purpose |
 | :--- | :--- |
+| **[experiment_design.md](experiment_design.md)** | Complete guide to all **12 experimental arms** (`1a`, `1b`, `2–6`, `4b`) across Push-T and FourRoom, what each arm isolates, full experiment table, and open design caveats. |
 | **[EXPERIMENT_LOG.md](EXPERIMENT_LOG.md)** | **Start here to resume research:** reverse-chronological log (latest at top) of all implementations, decisions, bugs, fixes, forensic checkpoint audits, and handoff status. |
 | **[RESULTS.md](RESULTS.md)** | Dedicated living benchmark tables across Push-T and FourRoom Distractors (paper references, reproduced official baselines, NadiJEPA arms, per-seed breakdowns, Latent X-Ray probes, AdaLN ablations, and hardware speed benchmarks). |
-| **[AUDIT_AND_FIXES.md](AUDIT_AND_FIXES.md)** | Codebase & empirical forensic audit log documenting all planner, control-parity, DDP, runtime, Push-T v1 (`§9`), and FourRoom-Mini v2 / NadiJEPA v3 (`§10`) root causes and fixes. |
-| **[ARCHITECTURE.md](ARCHITECTURE.md)** | Grounded codebase module map, two-pass recursive U-Net dataflow, dual-backend Mamba-2 state-dict parity, DDP/AMP contracts, event-space planner, and full **101-test** `pytest` verification suite (`100 passed, 1 skipped`). |
-| **[TRAINING_AND_EVAL.md](TRAINING_AND_EVAL.md)** | `uv` setup, Hydra configs, all 6 ablation arms (`1a`, `1b`, `2–6`), v3 schedules (`BatchNorm1d` + `BatchNormRefreshCallback`, `MomentumSurpriseRouter`, `T1=16`, `stride=3`), phased validation roadmap, sharded multi-GPU `eval.py`, threshold slider ($r \in [0.8, 1.25]$), `planning_compute.json` (`wake_reason`), and `probe_latents.py` X-Ray schema (`motion_alignment`). |
+| **[AUDIT_AND_FIXES.md](AUDIT_AND_FIXES.md)** | Codebase & empirical forensic audit log documenting all planner, control-parity, DDP, runtime, Push-T v1 (`§9`), FourRoom-Mini v2 / NadiJEPA v3 (`§10`), and full-repo remediation (`§11`) root causes and fixes. |
+| **[ARCHITECTURE.md](ARCHITECTURE.md)** | Grounded codebase module map, two-pass recursive U-Net dataflow, dual-backend Mamba-2 state-dict parity, DDP/AMP contracts, event-space planner, and full **116-test** `pytest` verification suite (`115 passed, 1 skipped`). |
+| **[TRAINING_AND_EVAL.md](TRAINING_AND_EVAL.md)** | `uv` setup, Hydra configs, all 12 experimental arms (`1a`, `1b`, `2–6`, `4b`) + targeted `1b_varclip_s3_l2`, v3 schedules (`BatchNorm1d` + `BatchNormRefreshCallback`, `MomentumSurpriseRouter`, `T1=16/24`, `stride=3`, `ratio_weight=0.0`), phased validation roadmap, sharded multi-GPU `eval.py`, threshold slider ($r \in \{0.75, 1.0, 1.20\}$), `planning_compute.json` (`wake_reason`), and `probe_latents.py` X-Ray schema (`motion_alignment`). |
 | **[KAGGLE_AND_RUNTIMES.md](KAGGLE_AND_RUNTIMES.md)** | Multi-runtime playbook for **Kaggle `T4 x2` (FourRoom)**, **Google Colab `L4`/`A100` (Push-T / `pusht5k`)**, and **Linux/SLURM** clusters. |
 | **[nadiJEPA.md](nadiJEPA.md)** | Complete unified mathematical & engineering specification (Phases 0–5 + v2/v3 amendments). |
 

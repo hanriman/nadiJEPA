@@ -137,7 +137,7 @@ def _colab_config_source(spec: ArmSpec) -> str:
     )
     if spec.is_nadi:
         lines.append(
-            "THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in [0.8, 1.25] (1.0 uses checkpoint tau directly)"
+            "THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in [0.75, 1.20] (1.0 uses checkpoint tau directly)"
         )
     lines.extend(
         [
@@ -610,7 +610,7 @@ def _kaggle_eval_config_source(spec: ArmSpec) -> str:
     ]
     if spec.is_nadi:
         lines.append(
-            "THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in [0.8, 1.25] (1.0 uses checkpoint tau directly)"
+            "THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in [0.75, 1.20] (1.0 uses checkpoint tau directly)"
         )
     lines.extend(
         [
@@ -807,7 +807,7 @@ def _kaggle_test_config_source(cfg: dict[str, object]) -> str:
         "",
         "# Target Environment, Model Arm & Small Dataset",
         f'ENV = "{cfg["env"]}"                  # "fourroom" | "pusht"',
-        f'ARM = "{cfg["arm"]}"          # "6_nadijepa_l2" | "1b_varclip_l2" | any arm in ARM_SPECS[ENV]',
+        f'ARM = "{cfg["arm"]}"          # "6_nadijepa_l2" | "1b_varclip_l2" | "1b_varclip_s3_l2" | any arm in ARM_SPECS[ENV]',
         "SEED = 42                      # 42 | 43 | 44",
         f'DATASET_MODE = "{cfg["dataset_mode"]}" # {cfg["dataset_options_comment"]}',
         f"TOTAL_TRANSITIONS = {cfg['total_transitions']!r}     # {cfg['transitions_comment']}",
@@ -828,7 +828,7 @@ def _kaggle_test_config_source(cfg: dict[str, object]) -> str:
         "SESSION_XRAY_EPISODES = 16     # Interim Tier A X-Ray if paused before completion (0 = off)",
         "SESSION_EVAL_TASKS = 2         # Interim Tier B eval if paused before completion (0 = off)",
         "EVAL_NUM_TASKS = 50            # 50 (full benchmark) | 20 | 2 (quick test)",
-        "THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in [0.8, 1.25] (only used for NadiJEPA arms)",
+        "THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in [0.75, 1.20] (only used for NadiJEPA arms)",
         "PROBE_MAX_EPISODES = 40        # Validation episodes for Offline Latent X-Ray: 40 (full) | 8 (quick test)",
         "",
         "RUN_PREFLIGHT_TESTS = True     # Run pytest suite before downloading data",

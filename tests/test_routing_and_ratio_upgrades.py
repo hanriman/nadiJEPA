@@ -32,11 +32,14 @@ for _p in (str(ROOT), str(HJEPA_DIR)):
 from hjepa_utils import create_world_model, hjepa_forward, resolve_nadi_cfg  # noqa: E402
 from models.dynamic_chunking import (  # noqa: E402
     CosineRouter,
+    MomentumSurpriseRouter,
     OuterMambaEncoder,
     calibrate_eval_thresholds,
     calibrate_router_thresholds,
     compression_ratio_loss,
+    measure_post_debounce_rate,
     shift_prev_actions,
+    solve_post_debounce_tau,
 )
 from nadi_solver import NadiHierarchicalSolver, NadiLevelCostModel  # noqa: E402
 from planning_eval import _configure_eval_threshold_slider  # noqa: E402
@@ -937,3 +940,639 @@ def test_momentum_surprise_end_to_end_hjepa_and_nadi_solver_sched_floor():
     assert r3["highest_replan_level"] == 2
     assert solver.wake_reason_counts[2]["sched"] == 1
     assert solver.level_solvers[2].solve_records[-1]["wake_reason"] == "sched"
+
+    # #4 fix check: sched boundary must reset MomentumSurpriseRouter since_last counter so next tick cannot fire dt=1!
+    assert int(solver.caches[2].k_prev[1].item()) == 0
+    model.get_dc_stage(2).router.tau.fill_(0.0)
+    r4 = solver.solve({"pixels": obs, "goal": goal}, steps_taken=20, eval_budget=40)
+    assert r4["highest_replan_level"] == 1
+    r5 = solver.solve({"pixels": obs, "goal": goal}, steps_taken=25, eval_budget=40)
+    assert r5["highest_replan_level"] == 2
+    assert solver.level_solvers[2].solve_records[-1]["wake_reason"] == "router"
+
+
+def test_momentum_surprise_uncalibrated_arm4b_and_calibrate_flag():
+    """#1 fix: MomentumSurpriseRouter honors use_split_temp_sigmoid=False (tau=0.5) and calibrate_thresholds=False."""
+    torch.manual_seed(21)
+
+    # 1. Arm 4b: calibrate_thresholds=False & use_split_temp_sigmoid=False -> fixed tau=0.5, raw p=s_cos
+    cfg_4b = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg_4b.nadijepa.router_type = "momentum_surprise"
+    cfg_4b.nadijepa.calibrate_thresholds = False
+    cfg_4b.nadijepa.use_split_temp_sigmoid = False
+    cfg_4b.nadijepa.tau_ema_momentum = 0.25
+    model_4b, _ = create_world_model(cfg_4b)
+    router_4b = model_4b.get_dc_stage(2).router
+    assert isinstance(router_4b, MomentumSurpriseRouter)
+    assert float(router_4b.tau.item()) == pytest.approx(0.5)
+    assert float(router_4b.active_tau.item()) == pytest.approx(0.5)
+
+    B, T, D = 2, 8, 64
+    h = torch.randn(B, T, D)
+    y = torch.randn(B, T, D)
+    vm = torch.ones(B, T, dtype=torch.bool)
+    router_4b.train()
+    out_4b = router_4b.forward_detailed(h, valid_mask=vm, y_target=y)
+    assert float(router_4b.tau.item()) == pytest.approx(0.5)
+    assert float(out_4b.tau.item()) == pytest.approx(0.5)
+    assert torch.allclose(out_4b.p_ratio, out_4b.s_cos, atol=1e-6)
+    assert torch.allclose(out_4b.p_smooth, out_4b.s_cos, atol=1e-6)
+
+    # calibrate_router_thresholds must skip and preserve tau=0.5
+    ds = _SyntheticClipDataset(n_clips=4, T=8, img_size=32, seed=3)
+    batch = {
+        "pixels_level1": torch.stack([ds[i]["pixels_level1"] for i in range(4)], dim=0),
+        "action_level1": torch.stack([ds[i]["action_level1"] for i in range(4)], dim=0),
+        "valid_mask_level1": torch.stack([ds[i]["valid_mask_level1"] for i in range(4)], dim=0),
+    }
+    taus = calibrate_router_thresholds(model_4b, [batch], num_clips=4)
+    assert taus[2] == pytest.approx(0.5)
+
+    # Bit-for-bit parallel vs step() parity under use_split_temp_sigmoid=False
+    router_4b.eval()
+    with torch.no_grad():
+        state = None
+        s_steps, p_r_steps, p_s_steps, b_steps = [], [], [], []
+        for t in range(T):
+            s_t, p_r_t, p_s_t, b_t, state = router_4b.step(
+                h[:, t], state, y_t=y[:, t], return_details=True
+            )
+            s_steps.append(s_t)
+            p_r_steps.append(p_r_t)
+            p_s_steps.append(p_s_t)
+            b_steps.append(b_t)
+    assert torch.allclose(torch.stack(p_r_steps, dim=1), out_4b.p_ratio, atol=1e-6)
+    assert torch.allclose(torch.stack(p_s_steps, dim=1), out_4b.p_smooth, atol=1e-6)
+    assert torch.equal(torch.stack(b_steps, dim=1), out_4b.b)
+
+    # 2. calibrate_thresholds=False with use_split_temp_sigmoid=True keeps initial tau=0.20 frozen
+    cfg_nocal = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg_nocal.nadijepa.router_type = "momentum_surprise"
+    cfg_nocal.nadijepa.calibrate_thresholds = False
+    cfg_nocal.nadijepa.use_split_temp_sigmoid = True
+    cfg_nocal.nadijepa.tau_ema_momentum = 0.25
+    model_nocal, _ = create_world_model(cfg_nocal)
+    router_nocal = model_nocal.get_dc_stage(2).router
+    assert float(router_nocal.tau.item()) == pytest.approx(0.20)
+    router_nocal.train()
+    _ = router_nocal.forward_detailed(h, valid_mask=vm, y_target=y)
+    assert float(router_nocal.tau.item()) == pytest.approx(0.20)
+
+
+def test_option3a_momentum_surprise_zero_ratio_loss_and_cosine_ddp_guard():
+    """#3 Option 3A: momentum_surprise sets ratio_loss=0 while keeping boundary_rate, and cosine ratio_weight=0 stays DDP-safe."""
+    torch.manual_seed(31)
+    ds = _SyntheticClipDataset(n_clips=4, T=8, img_size=32, seed=11)
+    batch = {
+        "pixels_level1": torch.stack([ds[i]["pixels_level1"] for i in range(4)], dim=0),
+        "action_level1": torch.stack([ds[i]["action_level1"] for i in range(4)], dim=0),
+        "valid_mask_level1": torch.stack([ds[i]["valid_mask_level1"] for i in range(4)], dim=0),
+    }
+
+    # 1. MomentumSurpriseRouter with ratio_weight=0.0 skips compression_ratio_loss & logs accurate boundary_rate_level2
+    cfg_ms = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg_ms.nadijepa.router_type = "momentum_surprise"
+    cfg_ms.nadijepa.ratio_weight = 0.0
+    model_ms, losses_ms = create_world_model(cfg_ms)
+    model_ms.train()
+    mod_ms = _DummyTrainerModule(model_ms, losses_ms)
+    out_ms = hjepa_forward(mod_ms, dict(batch), "fit", cfg_ms, normalize_batch=lambda b: None)
+    assert float(out_ms["ratio_loss_level2"].item()) == pytest.approx(0.0)
+    assert not out_ms["ratio_loss_level2"].requires_grad
+    b_dense = out_ms["router_b_2"]
+    vm_l1 = out_ms["valid_mask_1"]
+    expected_rate = float(
+        (b_dense[:, 1:].float() * vm_l1[:, 1:].float()).sum().item()
+        / vm_l1[:, 1:].float().sum().item()
+    )
+    assert float(out_ms["boundary_rate_level2"].item()) == pytest.approx(expected_rate, abs=1e-6)
+    out_ms["loss"].backward()
+    unused_ms = [n for n, p in model_ms.named_parameters() if p.requires_grad and p.grad is None]
+    assert not unused_ms, f"Unused params in momentum_surprise ratio_weight=0.0: {unused_ms}"
+
+    # 2. CosineRouter with ratio_weight=0.0 and dechunk_weight=0.0 stays DDP-safe via router zero-touch
+    cfg_cos = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg_cos.nadijepa.router_type = "cosine"
+    cfg_cos.nadijepa.ratio_weight = 0.0
+    cfg_cos.nadijepa.dechunk_weight = 0.0
+    model_cos, losses_cos = create_world_model(cfg_cos)
+    model_cos.train()
+    mod_cos = _DummyTrainerModule(model_cos, losses_cos)
+    out_cos = hjepa_forward(mod_cos, dict(batch), "fit", cfg_cos, normalize_batch=lambda b: None)
+    out_cos["loss"].backward()
+    unused_cos = [n for n, p in model_cos.named_parameters() if p.requires_grad and p.grad is None]
+    assert not unused_cos, f"Unused params in cosine ratio_weight=0.0 + dechunk_weight=0.0: {unused_cos}"
+
+
+def test_solve_post_debounce_tau_iid_autocorr_finite_t_and_min_dt1():
+    """#2 fix: solve_post_debounce_tau matches raw quantile at min_dt=1 and hits exact target rate at min_dt=2."""
+    torch.manual_seed(42)
+
+    # 1. min_chunk_dt=1 short-circuits to exact torch.quantile(1 - target_rate)
+    B, T = 64, 16
+    s_iid = torch.rand(B, T)
+    s_iid[:, 0] = 1.0
+    vm = torch.ones(B, T, dtype=torch.bool)
+    tau_dt1 = solve_post_debounce_tau(
+        s_iid, vm, target_rate=1.0 / 3.0, min_chunk_dt=1, clamp_range=(0.01, 0.90)
+    )
+    expected_q = float(torch.quantile(s_iid[:, 1:].reshape(-1), 1.0 - 1.0 / 3.0).clamp(0.01, 0.90).item())
+    assert tau_dt1 == pytest.approx(expected_q, abs=1e-6)
+
+    # 2. min_chunk_dt=2 on i.i.d. scores: post-debounce rate over t>=2 matches 1/3 (whereas raw quantile gives ~0.25)
+    tau_iid = solve_post_debounce_tau(
+        s_iid, vm, target_rate=1.0 / 3.0, min_chunk_dt=2, clamp_range=(0.01, 0.90)
+    )
+    rate_iid = measure_post_debounce_rate(s_iid, vm, tau_iid, min_chunk_dt=2)
+    assert abs(rate_iid - 1.0 / 3.0) < 0.015, f"Expected post-debounce rate ~0.333 on i.i.d., got {rate_iid}"
+    assert tau_iid < expected_q - 0.05  # bisected tau must be lower than raw quantile to compensate for cooldown
+
+    # 3. min_chunk_dt=2 on strongly temporally autocorrelated AR(1) scores (rho=0.85)
+    B_ac, T_ac = 128, 16
+    z = torch.zeros(B_ac, T_ac)
+    z[:, 0] = torch.randn(B_ac)
+    for t in range(1, T_ac):
+        z[:, t] = 0.85 * z[:, t - 1] + (1.0 - 0.85**2) ** 0.5 * torch.randn(B_ac)
+    s_ac = torch.sigmoid(z)
+    s_ac[:, 0] = 1.0
+    vm_ac = torch.ones(B_ac, T_ac, dtype=torch.bool)
+    tau_ac = solve_post_debounce_tau(
+        s_ac, vm_ac, target_rate=1.0 / 3.0, min_chunk_dt=2, clamp_range=(0.01, 0.90)
+    )
+    rate_ac = measure_post_debounce_rate(s_ac, vm_ac, tau_ac, min_chunk_dt=2)
+    assert abs(rate_ac - 1.0 / 3.0) < 0.02, f"Expected post-debounce rate ~0.333 on AR(1), got {rate_ac}"
+
+    # 4. Finite-T (T=16) measurement excludes forced cooldown slot t=1:
+    # Even when s[:, 1] = 1.0 everywhere and s[:, 2:] = 1.0 everywhere, b[:, 1] is forced False,
+    # b[:, 2::2] are True (7 out of 14 slots in t=2..15 -> exact 0.50, NOT 7/15=0.4667!).
+    s_ones = torch.ones(4, 16)
+    vm_ones = torch.ones(4, 16, dtype=torch.bool)
+    rate_max = measure_post_debounce_rate(s_ones, vm_ones, tau=0.5, min_chunk_dt=2)
+    assert rate_max == pytest.approx(0.5, abs=1e-6)
+
+
+def _ddp_tau_ema_worker(
+    rank: int,
+    world_size: int,
+    init_file: str,
+    out_file: str,
+    h_full: torch.Tensor,
+    y_full: torch.Tensor,
+    vm_full: torch.Tensor,
+    split_idx: int,
+):
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        torch.manual_seed(909)
+        D = h_full.size(-1)
+        router = MomentumSurpriseRouter(
+            d_model=D,
+            min_chunk_dt=2,
+            target_ratio=3.0,
+            tau_ema_momentum=0.25,
+            tau_clamp=(0.01, 0.90),
+        )
+        router.train()
+        if rank == 0:
+            h_s = h_full[:split_idx]
+            y_s = y_full[:split_idx]
+            vm_s = vm_full[:split_idx]
+        else:
+            # Uneven batch size & truncated sequence length T=10 vs T=16
+            h_s = h_full[split_idx:, :10]
+            y_s = y_full[split_idx:, :10]
+            vm_s = vm_full[split_idx:, :10]
+
+        _ = router.forward_detailed(h_s, valid_mask=vm_s, y_target=y_s)
+        # Second pass with rank 1 degenerate T=1 to guarantee zero DDP deadlock
+        if rank == 0:
+            _ = router.forward_detailed(h_s, valid_mask=vm_s, y_target=y_s)
+        else:
+            _ = router.forward_detailed(h_s[:, :1], valid_mask=vm_s[:, :1], y_target=y_s[:, :1])
+
+        torch.save({"tau": float(router.tau.item())}, f"{out_file}.rank{rank}")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_update_tau_ema_post_debounce_global_parity_and_uneven_shapes(tmp_path: Path):
+    """#2 fix: 2-rank DDP _update_tau_ema matches single-process global post-debounce bisection with uneven (B, T) and T=1."""
+    torch.manual_seed(2027)
+    B, T, D = 8, 16, 32
+    split_idx = 3  # Rank 0 gets 3 clips (T=16), Rank 1 gets 5 clips (T=10)
+    h_full = torch.randn(B, T, D)
+    y_full = torch.randn(B, T, D)
+    vm_full = torch.zeros(B, T, dtype=torch.bool)
+    lens = [16, 12, 16, 10, 8, 10, 6, 9]
+    for i, L in enumerate(lens):
+        vm_full[i, :L] = True
+
+    init_file = str(tmp_path / "ddp_tau_ema_init")
+    out_file = str(tmp_path / "ddp_tau_ema_out")
+    mp.spawn(
+        _ddp_tau_ema_worker,
+        args=(2, init_file, out_file, h_full, y_full, vm_full, split_idx),
+        nprocs=2,
+        join=True,
+    )
+    r0 = torch.load(f"{out_file}.rank0", weights_only=False)
+    r1 = torch.load(f"{out_file}.rank1", weights_only=False)
+    assert r0["tau"] == pytest.approx(r1["tau"], abs=1e-7)
+
+    # Compare against exact single-process reference on the identical global padded batch
+    torch.manual_seed(909)
+    ref_router = MomentumSurpriseRouter(
+        d_model=D,
+        min_chunk_dt=2,
+        target_ratio=3.0,
+        tau_ema_momentum=0.25,
+        tau_clamp=(0.01, 0.90),
+    )
+    ref_router.train()
+    # Pass 1: global batch (all clips with rank 1 clipped at T=10)
+    vm_pass1 = vm_full.clone()
+    vm_pass1[split_idx:, 10:] = False
+    _ = ref_router.forward_detailed(h_full, valid_mask=vm_pass1, y_target=y_full)
+    # Pass 2: rank 0 has clips [:split_idx], rank 1 has T=1 (no t>=1 scores)
+    vm_pass2 = vm_full.clone()
+    vm_pass2[split_idx:, 1:] = False
+    _ = ref_router.forward_detailed(h_full, valid_mask=vm_pass2, y_target=y_full)
+    assert r0["tau"] == pytest.approx(float(ref_router.tau.item()), abs=1e-5)
+
+
+def test_calibrate_eval_thresholds_post_debounce_r1_identity_and_linear_slider():
+    """#2 fix: calibrate_eval_thresholds keeps r=1.0 identity and linearly scales post-debounce rate at r in {0.75, 1.20}."""
+    torch.manual_seed(88)
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg.nadijepa.router_type = "momentum_surprise"
+    cfg.nadijepa.min_chunk_dt = 2
+    cfg.level2.dc.target_ratio = 3.0
+    cfg.level2.dc.min_chunk_dt = 2
+    model, _ = create_world_model(cfg)
+    model.eval()
+
+    ds = _SyntheticClipDataset(n_clips=24, T=16, img_size=32, seed=44)
+    val_batches = list(torch.utils.data.DataLoader(ds, batch_size=8, shuffle=False))
+
+    # Step-0 post-debounce calibration should hit ~1/3 post-debounce rate
+    cal_taus = calibrate_router_thresholds(model, val_batches, num_clips=24, clamp_range=(0.01, 0.90))
+    tau_ckpt = cal_taus[2]
+
+    # Collect 2D validation scores once to inspect post-debounce rates directly
+    def _measure_model_rate(m) -> float:
+        s_list, vm_list = [], []
+        with torch.no_grad():
+            for b in val_batches:
+                out = m.forward_dynamic_chunking(b)
+                s_list.append(out["router_s_cos_2"])
+                vm_list.append(out["valid_mask_1"])
+        s_all = torch.cat(s_list, dim=0)
+        vm_all = torch.cat(vm_list, dim=0)
+        tau_active = float(m.get_dc_stage(2).router.active_tau.item())
+        return measure_post_debounce_rate(s_all, vm_all, tau_active, min_chunk_dt=2)
+
+    # 1. r == 1.0 exact identity (zero discontinuity)
+    taus_r1 = calibrate_eval_thresholds(model, None, multiplier=1.0, apply_to_model=True)
+    assert taus_r1[2] == pytest.approx(tau_ckpt, abs=0.0)
+    assert model.get_dc_stage(2).router.eval_tau is None
+    f_base = _measure_model_rate(model)
+    assert abs(f_base - 1.0 / 3.0) < 0.03
+
+    # 2. r = 0.75 and r = 1.20 linearly scale true post-debounce rate
+    taus_075 = calibrate_eval_thresholds(model, val_batches, multiplier=0.75, apply_to_model=True)
+    f_075 = _measure_model_rate(model)
+    taus_120 = calibrate_eval_thresholds(model, val_batches, multiplier=1.20, apply_to_model=True)
+    f_120 = _measure_model_rate(model)
+
+    assert taus_075[2] > tau_ckpt > taus_120[2]
+    assert f_075 < f_base < f_120
+    assert abs(f_075 - 0.75 * f_base) < 0.03, f"Expected f(0.75)≈{0.75 * f_base:.3f}, got {f_075:.3f}"
+    assert abs(f_120 - 1.20 * f_base) < 0.03, f"Expected f(1.20)≈{1.20 * f_base:.3f}, got {f_120:.3f}"
+
+    # 3. Extreme r clamps safely below 1 / min_chunk_dt (0.5)
+    calibrate_eval_thresholds(model, val_batches, multiplier=2.5, apply_to_model=True)
+    f_hi = _measure_model_rate(model)
+    assert f_hi <= 0.5 + 1e-6
+
+
+def test_slider_scales_solver_duration_horizon_and_tau_plan():
+    """H1: NadiHierarchicalSolver scales _empirical_mean_duration, expected_dur, and tau_plan with slider r."""
+    import gymnasium as gym
+    import numpy as np
+    from planning_eval import _restore_eval_taus
+
+    torch.manual_seed(101)
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg.nadijepa.router_type = "momentum_surprise"
+    cfg.nadijepa.min_chunk_dt = 2
+    cfg.level2.dc.target_ratio = 3.0
+    cfg.level2.dc.min_chunk_dt = 2
+    model, _ = create_world_model(cfg)
+    model.train()
+    # Populate L2 latent_action & duration queues with mean_dur = 3.0
+    model.get_level(2)._update_latent_action_queue(
+        torch.randn(16, 1, 4), durations=torch.full((16, 1), 3.0)
+    )
+    model.eval()
+
+    ds = _SyntheticClipDataset(n_clips=16, T=16, img_size=32, seed=19)
+    val_batches = list(torch.utils.data.DataLoader(ds, batch_size=8, shuffle=False))
+    calibrate_router_thresholds(model, val_batches, num_clips=16, clamp_range=(0.01, 0.90))
+
+    def _make_solver(mult: float) -> NadiHierarchicalSolver:
+        solvers = {
+            lvl: GradientSolver(
+                model=NadiLevelCostModel(hjepa=model, level=lvl),
+                n_steps=2,
+                min_its=1,
+                batch_size=1,
+                num_samples=4,
+                device="cpu",
+            )
+            for lvl in (1, 2)
+        }
+        ns = NadiHierarchicalSolver(
+            hjepa=model,
+            level_solvers=solvers,
+            h_cap=12,
+            min_sched_steps=2,
+            threshold_multiplier=mult,
+        )
+        ns.configure(
+            action_space=gym.spaces.Box(-1.0, 1.0, shape=(1, 2), dtype=np.float32),
+            n_envs=1,
+            config=HierarchicalPlanConfig(
+                receding_horizon=1,
+                levels=(
+                    PlanConfig(horizon=4, receding_horizon=1, action_block=5, cost_last_n=1),
+                    PlanConfig(horizon=12, receding_horizon=1, action_block=1, action_dim=4, cost_last_n=1),
+                ),
+            ),
+        )
+        return ns
+
+    pix0 = torch.randn(1, 1, 1, 3, 32, 32)
+    goal0 = torch.randn(1, 1, 1, 3, 32, 32)
+
+    # 1. Baseline r=1.0
+    calibrate_eval_thresholds(model, None, multiplier=1.0, apply_to_model=True)
+    assert model.get_dc_stage(2).router.eval_duration_scale is None
+    s1 = _make_solver(1.0)
+    dur_1 = s1._empirical_mean_duration(2)
+    assert dur_1 == pytest.approx(3.0, abs=1e-5)
+    s1.solve(info_dict={"pixels": pix0, "goal": goal0}, steps_taken=0, eval_budget=210)
+    exp_1 = s1.caches[2].expected_dur
+
+    # 2. Coarser slider r=0.75 -> eval_duration_scale > 1.0 -> higher bar_real & scaled expected_dur
+    calibrate_eval_thresholds(model, val_batches, multiplier=0.75, apply_to_model=True)
+    scale_075 = model.get_dc_stage(2).router.eval_duration_scale
+    assert scale_075 is not None and scale_075 > 1.0
+    s075 = _make_solver(0.75)
+    dur_075 = s075._empirical_mean_duration(2)
+    assert dur_075 == pytest.approx(max(2.0, 3.0 * scale_075), abs=1e-5)
+    assert dur_075 > dur_1
+    s075.solve(info_dict={"pixels": pix0, "goal": goal0}, steps_taken=0, eval_budget=210)
+    with torch.no_grad():
+        y0_2 = model.encode_pointwise_all_levels(pix0[:, 0, 0])
+        raw_dur_075 = float(
+            model.get_dc_stage(2).duration_head(y0_2[2], s075.caches[2].target_macro_action).mean().item()
+        )
+    assert s075.caches[2].expected_dur == pytest.approx(max(2.0, raw_dur_075 * scale_075), abs=1e-5)
+    assert s075.caches[2].expected_dur > exp_1
+
+    # 3. Restore clears eval_tau and eval_duration_scale
+    _restore_eval_taus(model, {2: (None, None)})
+    assert model.get_dc_stage(2).router.eval_tau is None
+    assert model.get_dc_stage(2).router.eval_duration_scale is None
+
+    # 4. Finer fallback when no router scale is set (direct threshold_multiplier=1.20)
+    s120 = _make_solver(1.20)
+    assert s120._empirical_mean_duration(2) == pytest.approx(3.0 / 1.20, abs=1e-5)
+
+
+def test_arm4b_fixed_tau_and_empty_queue_runtime_error():
+    """H2: Arm 4b (calibrate_thresholds=False) freezes angular tau=0.20, supports fixed_tau, and guards empty queue."""
+    torch.manual_seed(404)
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg.nadijepa.router_type = "momentum_surprise"
+    cfg.nadijepa.calibrate_thresholds = False
+    cfg.nadijepa.use_split_temp_sigmoid = True
+    cfg.nadijepa.min_chunk_dt = 2
+
+    model, losses = create_world_model(cfg)
+    assert float(model.get_dc_stage(2).router.tau.item()) == pytest.approx(0.20)
+    model.train()
+    module = _DummyTrainerModule(model, losses)
+
+    ds = _SyntheticClipDataset(n_clips=4, T=16, img_size=32, seed=7)
+    batch = {
+        "pixels_level1": torch.stack([ds[i]["pixels_level1"] for i in range(4)], dim=0),
+        "action_level1": torch.stack([ds[i]["action_level1"] for i in range(4)], dim=0),
+        "valid_mask_level1": torch.stack([ds[i]["valid_mask_level1"] for i in range(4)], dim=0),
+    }
+
+    # Explicit empty upper queue must raise RuntimeError (not bare AssertionError)
+    import gymnasium as gym
+    import numpy as np
+
+    gd_empty = GradientSolver(
+        model=NadiLevelCostModel(hjepa=model, level=2),
+        n_steps=1,
+        batch_size=1,
+        num_samples=2,
+        device="cpu",
+    )
+    gd_empty.configure(
+        action_space=gym.spaces.Box(-1.0, 1.0, shape=(1, 2), dtype=np.float32),
+        n_envs=1,
+        config=PlanConfig(horizon=2, receding_horizon=1, action_block=1, action_dim=4),
+        level=2,
+    )
+    with pytest.raises(RuntimeError, match="latent_action_queue priors"):
+        gd_empty.init_action(planning_horizon=2)
+
+    out = hjepa_forward(module, batch, "fit", cfg, normalize_batch=lambda b: None)
+    assert float(model.get_dc_stage(2).router.tau.item()) == pytest.approx(0.20)
+    assert out["embed_2"].size(1) >= 2
+    assert model.get_level(2).get_latent_action_queue() is not None
+
+    # Optional explicit fixed_tau overrides default tau even if split_temp=False
+    cfg_ft = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg_ft.nadijepa.router_type = "momentum_surprise"
+    cfg_ft.nadijepa.calibrate_thresholds = False
+    cfg_ft.nadijepa.use_split_temp_sigmoid = False
+    cfg_ft.nadijepa.fixed_tau = 0.18
+    m_ft, _ = create_world_model(cfg_ft)
+    r_ft = m_ft.get_dc_stage(2).router
+    assert float(r_ft.tau.item()) == pytest.approx(0.18)
+    assert float(r_ft.active_tau.item()) == pytest.approx(0.18)
+
+
+def test_eval_slider_calibration_with_keys_to_merge_antmaze(tmp_path: Path):
+    """H3: _configure_eval_threshold_slider handles AntMaze keys_to_merge without crashing on missing raw proprio."""
+    import h5py
+    import numpy as np
+    from data import build_normalizer_artifact
+    from stable_worldmodel.data.dataset import HDF5Dataset
+
+    torch.manual_seed(55)
+    h5_dir = tmp_path / "h5"
+    h5_dir.mkdir(parents=True, exist_ok=True)
+    ds_name = "ant_synth_val"
+    ep_lengths = [20, 20, 20, 20]
+    total = sum(ep_lengths)
+    offsets = np.cumsum([0] + ep_lengths[:-1]).astype(np.int64)
+    rng = np.random.default_rng(12)
+    with h5py.File(h5_dir / f"{ds_name}.h5", "w") as f:
+        f.create_dataset("ep_len", data=np.asarray(ep_lengths, dtype=np.int64))
+        f.create_dataset("ep_offset", data=offsets)
+        f.create_dataset("pixels", data=rng.integers(0, 255, size=(total, 32, 32, 3), dtype=np.uint8))
+        f.create_dataset("action", data=rng.normal(size=(total, 2)).astype(np.float32))
+        f.create_dataset("qpos", data=rng.normal(size=(total, 6)).astype(np.float32))
+        f.create_dataset("qvel", data=rng.normal(size=(total, 2)).astype(np.float32))
+
+    # Build L=2 FusionEncoder NadiJEPA model (proprio = qpos[2:] (4) + qvel (2) = 6)
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg.level1.wm.use_proprio = True
+    cfg.level1.wm.proprio_dim = 6
+    cfg.level1.wm.proprio_emb_dim = 16
+    cfg.level1.encoder = OmegaConf.create(
+        {
+            "projector": {"type": "identity"},
+            "pixel_encoder": {
+                "encoder": {
+                    "type": "vit",
+                    "scale": "tiny",
+                    "use_mask_token": False,
+                    "grad_checkpointing": False,
+                },
+                "projector": {"type": "mlp", "output_dim": 48},
+            },
+            "proprio_encoder": {
+                "encoder": {"type": "mlp", "hidden_dim": 32, "output_dim": 16},
+                "projector": {"type": "identity"},
+            },
+        }
+    )
+    cfg.data = OmegaConf.create(
+        {
+            "dataset": {
+                "name": ds_name,
+                "keys_to_load": ["pixels", "action", "qpos", "qvel", "proprio"],
+                "keys_to_cache": ["action", "qpos", "qvel"],
+                "keys_to_merge": {"proprio": [{"key": "qpos", "start": 2}, "qvel"]},
+                "level1": {"frameskip": 1, "num_steps": 4},
+                "variable_length": True,
+                "max_level1_frames": 16,
+                "min_level1_frames": 4,
+            }
+        }
+    )
+    train_ds = HDF5Dataset(
+        name=ds_name,
+        keys_to_load=["pixels", "action", "qpos", "qvel"],
+        keys_to_cache=["action", "qpos", "qvel"],
+        keys_to_merge={"proprio": [{"key": "qpos", "start": 2}, "qvel"]},
+        cache_dir=h5_dir,
+        level1={"frameskip": 1, "num_steps": 4},
+        variable_length=True,
+        max_level1_frames=16,
+        min_level1_frames=4,
+    )
+    model, _ = create_world_model(cfg)
+    model.normalizer_artifact = build_normalizer_artifact(cfg, train_ds)
+    assert "keys_to_merge" in model.normalizer_artifact["metadata"]
+
+    eval_cfg = OmegaConf.create(
+        {
+            "cache_dir": str(h5_dir),
+            "seed": 42,
+            "policy": "random",
+            "dataset": {
+                "keys_to_merge": {"proprio": [{"key": "qpos", "start": 2}, "qvel"]},
+            },
+            "hierarchical_plan_config": {"level1": {"action_block": 1}},
+            "nadi_plan": {
+                "threshold_multiplier": 0.75,
+                "eval_calibration_dataset": str(h5_dir / f"{ds_name}.h5"),
+                "eval_calibration_clips": 4,
+                "eval_calibration_max_frames": 16,
+            },
+        }
+    )
+    mult, eval_taus, prev_state = _configure_eval_threshold_slider(eval_cfg, model)
+    assert mult == pytest.approx(0.75)
+    assert 2 in eval_taus
+    assert model.get_dc_stage(2).router.eval_tau is not None
+    assert model.get_dc_stage(2).router.eval_duration_scale is not None
+    assert 2 in prev_state
+
+
+def test_boundary_rate_logged_window_matches_post_debounce_rate():
+    """L1a: Logged boundary_rate_level2 matches measure_post_debounce_rate over t >= min_chunk_dt."""
+    torch.manual_seed(91)
+    cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cfg.nadijepa.router_type = "momentum_surprise"
+    cfg.nadijepa.min_chunk_dt = 2
+    cfg.level2.dc.min_chunk_dt = 2
+    model, _ = create_world_model(cfg)
+    model.eval()
+
+    ds = _SyntheticClipDataset(n_clips=6, T=16, img_size=32, seed=5)
+    batch = {
+        "pixels_level1": torch.stack([ds[i]["pixels_level1"] for i in range(6)], dim=0),
+        "action_level1": torch.stack([ds[i]["action_level1"] for i in range(6)], dim=0),
+        "valid_mask_level1": torch.stack([ds[i]["valid_mask_level1"] for i in range(6)], dim=0),
+    }
+    with torch.no_grad():
+        out = model.forward_dynamic_chunking(batch)
+    logged = float(out["boundary_rate_level2"].item())
+    ref = measure_post_debounce_rate(
+        out["router_s_cos_2"],
+        out["valid_mask_1"],
+        model.get_dc_stage(2).router.active_tau,
+        min_chunk_dt=2,
+    )
+    assert logged == pytest.approx(ref, abs=1e-6)
+
+
+def test_solve_post_debounce_tau_on_device_exact_parity():
+    """L1b: Vectorized on-device solve_post_debounce_tau matches scalar measure_post_debounce_rate bisection."""
+    torch.manual_seed(77)
+    for min_dt in (1, 2, 3):
+        s = torch.rand(12, 18) * 0.5
+        s[:, 0] = 1.0
+        vm = torch.ones(12, 18, dtype=torch.bool)
+        vm[:3, 7:] = False  # variable-length tail padding
+        lo, hi = 0.01, 0.90
+        target_rate = 1.0 / 3.0
+
+        tau_fast = solve_post_debounce_tau(
+            s, vm, target_rate=target_rate, min_chunk_dt=min_dt, clamp_range=(lo, hi), num_iters=16
+        )
+
+        if min_dt <= 1:
+            valid_s = s[:, 1:][vm[:, 1:]]
+            tau_ref = float(min(hi, max(lo, float(torch.quantile(valid_s, 1.0 - target_rate).item()))))
+        else:
+            lo_b, hi_b = lo, hi
+            max_rate = max(1e-4, (1.0 / float(min_dt)) - 1e-3)
+            target_f = min(max_rate, max(1e-4, target_rate))
+            for _ in range(16):
+                mid = 0.5 * (lo_b + hi_b)
+                r = measure_post_debounce_rate(s, vm, mid, min_chunk_dt=min_dt)
+                if r > target_f:
+                    lo_b = mid
+                else:
+                    hi_b = mid
+            tau_ref = float(min(hi, max(lo, 0.5 * (lo_b + hi_b))))
+
+        assert tau_fast == pytest.approx(tau_ref, abs=1e-6)

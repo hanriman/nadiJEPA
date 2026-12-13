@@ -180,11 +180,28 @@ def _dense_encode_no_stride(model, batch: dict[str, torch.Tensor]) -> dict[str, 
     info = {"pixels": batch["pixels_level1"]}
     if "proprio_level1" in batch:
         info["proprio"] = batch["proprio_level1"]
-    output = {"embed_1": model.get_level(1).encode(info, key="pixels")["embed_0"]}
+    l1_out = model.get_level(1).encode(info, key="pixels")
+    output = {"embed_1": l1_out["embed_0"]}
+    prev_pixel = l1_out.get("pixel_embed_0")
+    prev_proprio = l1_out.get("proprio_embed_0")
 
     for level in range(2, int(model.num_levels) + 1):
-        input_key = f"embed_{level - 1}"
-        level_out = model.get_level(level).encode({input_key: output[input_key]}, key=input_key)
+        jepa_l = model.get_level(level)
+        enc_l = jepa_l.encoder
+        if hasattr(enc_l, "pixel_encoder") and hasattr(enc_l, "proprio_encoder"):
+            if prev_pixel is None or prev_proprio is None:
+                raise ValueError(
+                    f"FusionEncoder at level {level} requires pixel/proprio streams from level {level - 1}."
+                )
+            l_in = {"pixel_in": prev_pixel, enc_l.proprio_key: prev_proprio}
+            level_out = jepa_l.encode(l_in, key="pixel_in", chunk_temporal_inputs=False)
+            prev_pixel = level_out.get("pixel_embed_0")
+            prev_proprio = level_out.get("proprio_embed_0")
+        else:
+            input_key = f"embed_{level - 1}"
+            level_out = jepa_l.encode({input_key: output[input_key]}, key=input_key)
+            prev_pixel = None
+            prev_proprio = None
         output[f"embed_{level}"] = level_out["embed_0"]
     return output
 

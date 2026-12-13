@@ -94,7 +94,7 @@ def _encode_episode_features(
     T = pixels_t.size(0)
     jepa1 = _get_level(model, 1)
     enc1 = jepa1.encoder
-    pre1_list, post1_list = [], []
+    pre1_list, post1_list, pix1_list, pro1_list = [], [], [], []
     is_fusion1 = hasattr(enc1, "pixel_encoder") and hasattr(enc1, "proprio_encoder")
     for s in range(0, T, batch_size):
         chunk = pixels_t[s : s + batch_size]
@@ -106,6 +106,8 @@ def _encode_episode_features(
             pro_emb = enc1.proprio_encoder(p_chunk, allow_cls_token=True)
             hid = torch.cat([pix_emb, pro_emb], dim=-1)
             proj = enc1.projector(hid)
+            pix1_list.append(pix_emb.detach())
+            pro1_list.append(pro_emb.detach())
         elif hasattr(enc1, "encoder") and hasattr(enc1, "projector"):
             raw = enc1.encoder(chunk, interpolate_pos_encoding=True)
             hid = raw.last_hidden_state[:, 0] if hasattr(raw, "last_hidden_state") else raw
@@ -122,17 +124,36 @@ def _encode_episode_features(
             "post_proj": torch.cat(post1_list, dim=0),
         }
     }
+    prev_pixel = torch.cat(pix1_list, dim=0) if is_fusion1 else None
+    prev_proprio = torch.cat(pro1_list, dim=0) if is_fusion1 else None
     num_levels = _get_num_levels(model)
     for lvl in range(2, num_levels + 1):
         jepa_l = _get_level(model, lvl)
         enc_l = jepa_l.encoder
-        z_in = feats[lvl - 1]["post_proj"]
-        if hasattr(enc_l, "encoder") and hasattr(enc_l, "projector"):
+        is_fusion_l = hasattr(enc_l, "pixel_encoder") and hasattr(enc_l, "proprio_encoder")
+        if is_fusion_l:
+            if prev_pixel is None or prev_proprio is None:
+                raise ValueError(
+                    f"FusionEncoder at level {lvl} requires pixel/proprio streams from level {lvl - 1}."
+                )
+            pix_emb = enc_l.pixel_encoder(prev_pixel, allow_cls_token=True)
+            pro_emb = enc_l.proprio_encoder(prev_proprio, allow_cls_token=True)
+            hid = torch.cat([pix_emb, pro_emb], dim=-1)
+            proj = enc_l.projector(hid)
+            prev_pixel = pix_emb.detach()
+            prev_proprio = pro_emb.detach()
+        elif hasattr(enc_l, "encoder") and hasattr(enc_l, "projector"):
+            z_in = feats[lvl - 1]["post_proj"]
             hid = enc_l.encoder(z_in)
             proj = enc_l.projector(hid)
+            prev_pixel = None
+            prev_proprio = None
         else:
+            z_in = feats[lvl - 1]["post_proj"]
             proj = enc_l(z_in)
             hid = proj
+            prev_pixel = None
+            prev_proprio = None
         feats[lvl] = {"pre_proj": hid.detach(), "post_proj": proj.detach()}
     return feats
 
@@ -238,45 +259,57 @@ def _compute_rollout_metrics(
             var_accum.append(z_seq.detach().cpu().numpy())
             H = min(max_horizon, T - 1)
             a_win = a_emb[:H].unsqueeze(0)  # (1, H, d)
+            num_levels = _get_num_levels(model)
             use_dc_adaln = (
                 getattr(model, "dynamic_chunking", False)
                 and getattr(model, "use_topdown_adaln", False)
-                and int(getattr(model, "num_levels", 1)) >= 2
+                and num_levels >= 2
             )
+            dc_state: dict[int, dict[str, Any]] = {}
             if use_dc_adaln:
                 from models.dynamic_chunking import router_step
                 from nadi_solver import _encode_upper_state
 
-                stage2 = model.get_dc_stage(2)
-                jepa2 = _get_level(model, 2)
                 device = a_win.device
                 dtype = a_win.dtype
-                y0 = _encode_upper_state(model, 2, z_seq[0:1])  # (1, d2)
-                enc_cache = stage2.outer_encoder.allocate_inference_cache(1, dtype=dtype)
-                dec_cache = stage2.dechunker.allocate_inference_cache(1, dtype=dtype)
-                a_zero = torch.zeros(1, stage2.outer_encoder.action_dim_prev, device=device, dtype=dtype)
-                h0, enc_cache = stage2.outer_encoder.step(y0, a_zero, enc_cache)
-                p0, _, k_prev = router_step(stage2.router, h0, None, y_t=y0)
-                u_bar = stage2.dechunker.step_ema_anchor(None, y0, y0, p0)
-                c_cur, dec_cache = stage2.dechunker.step_dechunk(u_bar, a_zero, dec_cache)
-                a_exec_buf: list[torch.Tensor] = []
-                z_hist = [y0]
-                h_hist = [h0]
-                cond_hist: list[torch.Tensor] = []
-                max_ctx2 = _predictor_max_ctx(jepa2, default=32)
-            else:
-                stage2 = jepa2 = enc_cache = dec_cache = k_prev = u_bar = c_cur = None
-                a_exec_buf = []
-                z_hist = []
-                h_hist = []
-                cond_hist = []
-                max_ctx2 = 32
+                prev_z0 = z_seq[0:1]
+                for lvl in range(2, num_levels + 1):
+                    stage_l = model.get_dc_stage(lvl)
+                    jepa_l = _get_level(model, lvl)
+                    y0 = _encode_upper_state(model, lvl, prev_z0)  # (1, d_l)
+                    enc_cache = stage_l.outer_encoder.allocate_inference_cache(1, dtype=dtype)
+                    dec_cache = stage_l.dechunker.allocate_inference_cache(1, dtype=dtype)
+                    a_zero = torch.zeros(
+                        1, stage_l.outer_encoder.action_dim_prev, device=device, dtype=dtype
+                    )
+                    h0, enc_cache = stage_l.outer_encoder.step(y0, a_zero, enc_cache)
+                    p0, _, k_prev = router_step(stage_l.router, h0, None, y_t=y0)
+                    u_bar = stage_l.dechunker.step_ema_anchor(None, y0, y0, p0)
+                    c_cur, dec_cache = stage_l.dechunker.step_dechunk(u_bar, a_zero, dec_cache)
+                    dc_state[lvl] = {
+                        "stage": stage_l,
+                        "jepa": jepa_l,
+                        "enc_cache": enc_cache,
+                        "dec_cache": dec_cache,
+                        "k_prev": k_prev,
+                        "u_bar": u_bar,
+                        "c_cur": c_cur,
+                        "a_exec_buf": [],
+                        "z_hist": [y0],
+                        "h_hist": [h0],
+                        "cond_hist": [],
+                        "max_ctx": _predictor_max_ctx(jepa_l, default=32),
+                    }
+                    prev_z0 = y0
 
             cur = z_seq[:1].unsqueeze(0)  # (1, 1, d)
             cond_list: list[torch.Tensor] = []
             for h in range(1, H + 1):
                 if use_dc_adaln:
-                    cond_step = a_win[:, h - 1 : h] + stage2.zero_proj_adaln(c_cur.unsqueeze(1))
+                    st2 = dc_state[2]
+                    cond_step = a_win[:, h - 1 : h] + st2["stage"].zero_proj_adaln(
+                        st2["c_cur"].unsqueeze(1)
+                    )
                 else:
                     cond_step = a_win[:, h - 1 : h]
                 cond_list.append(cond_step)
@@ -290,33 +323,62 @@ def _compute_rollout_metrics(
                 per_h_sq[h].append(mse_h)
 
                 if use_dc_adaln and h < H:
-                    # Step online Level-2 router & EMA along predicted rollout (mirrors closed-loop execution)
+                    # Cascade online routers & EMAs bottom-up across levels 2..L (mirrors closed-loop execution)
+                    z_lower = pred_next[0]
                     a_step = a_win[:, h - 1]
-                    y_next = _encode_upper_state(model, 2, pred_next[0])
-                    h_next, enc_cache = stage2.outer_encoder.step(y_next, a_step, enc_cache)
-                    p_next, b_next, k_prev = router_step(stage2.router, h_next, k_prev, y_t=y_next)
-                    a_exec_buf.append(a_step)
-                    if bool(b_next.any().item()):
-                        a_done_raw = jepa2.action_encoder.forward_prefix(
-                            torch.stack(a_exec_buf, dim=1)
+                    for lvl in range(2, num_levels + 1):
+                        st = dc_state[lvl]
+                        stage_l = st["stage"]
+                        jepa_l = st["jepa"]
+                        y_next = _encode_upper_state(model, lvl, z_lower)
+                        h_next, st["enc_cache"] = stage_l.outer_encoder.step(
+                            y_next, a_step, st["enc_cache"]
+                        )
+                        p_next, b_next, st["k_prev"] = router_step(
+                            stage_l.router, h_next, st["k_prev"], y_t=y_next
+                        )
+                        st["a_exec_buf"].append(a_step)
+                        if not bool(b_next.any().item()):
+                            st["c_cur"], st["dec_cache"] = stage_l.dechunker.step_dechunk(
+                                st["u_bar"], a_step, st["dec_cache"]
+                            )
+                            break
+
+                        a_done_raw = jepa_l.action_encoder.forward_prefix(
+                            torch.stack(st["a_exec_buf"], dim=1)
                         )[:, -1]
-                        a_done_emb = jepa2.action_embed(a_done_raw)
-                        cond_hist.append(a_done_emb)
-                        x_h2 = torch.stack(z_hist[-max_ctx2:], dim=1)
-                        c_h2 = torch.stack(cond_hist[-max_ctx2:], dim=1)
+                        a_done_emb = jepa_l.action_embed(a_done_raw)
+                        cond_actual = a_done_emb
+                        if lvl < num_levels:
+                            upper_st = dc_state[lvl + 1]
+                            cond_actual = cond_actual + upper_st["stage"].zero_proj_adaln(
+                                upper_st["c_cur"]
+                            )
+                        st["cond_hist"].append(cond_actual)
+                        max_ctx_l = st["max_ctx"]
+                        x_hl = torch.stack(st["z_hist"][-max_ctx_l:], dim=1)
+                        c_hl = torch.stack(st["cond_hist"][-max_ctx_l:], dim=1)
                         if (
                             bool(getattr(model, "use_chunk_context_residual", False))
-                            and len(z_hist) <= max_ctx2
-                            and h_hist
+                            and len(st["z_hist"]) <= max_ctx_l
+                            and st["h_hist"]
                         ):
-                            x_h2 = x_h2.clone()
-                            x_h2[:, 0:1] = x_h2[:, 0:1] + stage2.zero_proj_in(h_hist[0].unsqueeze(1))
-                        z_hat2 = jepa2.predict(x_h2, c_h2)[:, -1]
-                        u_bar = stage2.dechunker.step_ema_anchor(u_bar, y_next, z_hat2, p_next)
-                        z_hist.append(y_next)
-                        h_hist.append(h_next)
-                        a_exec_buf = []
-                    c_cur, dec_cache = stage2.dechunker.step_dechunk(u_bar, a_step, dec_cache)
+                            x_hl = x_hl.clone()
+                            x_hl[:, 0:1] = x_hl[:, 0:1] + stage_l.zero_proj_in(
+                                st["h_hist"][0].unsqueeze(1)
+                            )
+                        z_hat_l = jepa_l.predict(x_hl, c_hl)[:, -1]
+                        st["u_bar"] = stage_l.dechunker.step_ema_anchor(
+                            st["u_bar"], y_next, z_hat_l, p_next
+                        )
+                        st["c_cur"], st["dec_cache"] = stage_l.dechunker.step_dechunk(
+                            st["u_bar"], a_step, st["dec_cache"]
+                        )
+                        st["z_hist"].append(y_next)
+                        st["h_hist"].append(h_next)
+                        st["a_exec_buf"] = []
+                        z_lower = y_next
+                        a_step = a_done_emb
 
     if not var_accum:
         return {"horizons": {}, "mean_nmse": float("nan")}

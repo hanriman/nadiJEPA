@@ -331,3 +331,173 @@ def test_arm1b_ring_buffer_excludes_padded_short_clip_l3_actions():
     )
     assert world_model.get_level(2).get_latent_action_queue() is not None
     assert world_model.get_level(3).get_latent_action_queue() is None
+
+
+def test_varclip_action_sigreg_and_unsupported_flag_errors():
+    """M3: VarClip supports masked action_sigreg_coeff > 0 and fails loud on unsupported flags."""
+    import pytest
+
+    torch.manual_seed(29)
+    cfg = _make_l3_varclip_cfg()
+    cfg.num_levels = 2
+    del cfg["level3"]
+    del cfg.data.dataset["level3"]
+    cfg.level1.action_sigreg_coeff = 0.05
+    cfg.level2.action_sigreg_coeff = 0.05
+    world_model, losses = create_world_model(cfg)
+    module = _DummyTrainerModule(world_model, losses)
+
+    B, T = 4, 16
+    batch = {
+        "pixels_level1": torch.randn(B, T, 3, 32, 32),
+        "action_level1": torch.randn(B, T, 10),
+        "valid_mask_level1": torch.ones(B, T, dtype=torch.bool),
+    }
+    batch["valid_mask_level1"][0, 6:] = False
+
+    out = hjepa_forward(module, batch, "fit", cfg, normalize_batch=lambda b: None)
+    assert "sigreg_loss_action_level1" in out and torch.isfinite(out["sigreg_loss_action_level1"])
+    assert "sigreg_loss_action_level2" in out and torch.isfinite(out["sigreg_loss_action_level2"])
+    out["loss"].backward()
+
+    # Unsupported options must fail loud with NotImplementedError instead of silent ignore
+    for bad_key, bad_val in [("wm.rollout_n", 2), ("wm.nsteps", 2), ("idm_coeff", 0.1)]:
+        cfg_bad = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        if bad_key == "wm.rollout_n":
+            cfg_bad.level1.wm.rollout_n = bad_val
+        elif bad_key == "wm.nsteps":
+            cfg_bad.level1.wm.nsteps = bad_val
+        else:
+            cfg_bad.level1.idm_coeff = bad_val
+            cfg_bad.level1.idm = {"hidden_dim": 32}
+        with pytest.raises(NotImplementedError):
+            hjepa_forward(module, batch, "fit", cfg_bad, normalize_batch=lambda b: None)
+
+
+def test_bn_refresh_preserves_num_batches_tracked_and_tiny_ddp_guard():
+    """L1c: refresh_batchnorm_stats preserves num_batches_tracked; _build_loader safely handles tiny datasets."""
+    from utils import BatchNormRefreshCallback, refresh_batchnorm_stats
+
+    torch.manual_seed(7)
+    cfg = _make_l3_varclip_cfg()
+    cfg.num_levels = 2
+    del cfg["level3"]
+    del cfg.data.dataset["level3"]
+    world_model, _ = create_world_model(cfg)
+
+    bn = next(
+        m for m in world_model.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)
+    )
+    bn.num_batches_tracked.fill_(1234)
+    old_mean = bn.running_mean.clone()
+
+    class _MiniClipDS(torch.utils.data.Dataset):
+        def __init__(self, n: int):
+            self.items = [
+                {
+                    "pixels_level1": torch.randn(8, 3, 32, 32),
+                    "action_level1": torch.randn(8, 10),
+                    "valid_mask_level1": torch.ones(8, dtype=torch.bool),
+                }
+                for _ in range(n)
+            ]
+
+        def __len__(self):
+            return len(self.items)
+
+        def __getitem__(self, i):
+            return self.items[i]
+
+    ds = _MiniClipDS(6)
+    loader = torch.utils.data.DataLoader(ds, batch_size=2, shuffle=False)
+    batches_run = refresh_batchnorm_stats(world_model, loader, max_batches=3, device="cpu")
+    assert batches_run == 3
+    assert int(bn.num_batches_tracked.item()) == 1234
+    assert not torch.allclose(bn.running_mean, old_mean)
+
+    tiny_cb = BatchNormRefreshCallback(train_dataset=_MiniClipDS(1), batch_size=2)
+    assert tiny_cb._build_loader(0) == []
+
+
+def test_arm1b_varclip_action_encoder_4dof_parity_and_1a_compat():
+    """C2: Arm 1b configs match NadiJEPA's 4-DOF/128-d action pooler while preserving Arm 1a final_ln=True compat."""
+    from hydra import compose, initialize_config_dir
+    from models.encoders.seq_encoder import SequenceEncoder
+
+    torch.manual_seed(42)
+    if not OmegaConf.has_resolver("eval"):
+        OmegaConf.register_new_resolver("eval", eval)
+
+    x = torch.randn(4, 3, 2, 16)
+    ae_1a = SequenceEncoder(output_dim=4, input_dim=16, d_model=64, nhead=2, dropout=0.1, final_ln=True).eval()
+    ae_1b = SequenceEncoder(output_dim=4, input_dim=16, d_model=128, nhead=4, dropout=0.0, final_ln=False).eval()
+    assert isinstance(ae_1a.final_ln, torch.nn.LayerNorm)
+    assert isinstance(ae_1b.final_ln, torch.nn.Identity)
+    with torch.no_grad():
+        z_1a = ae_1a(x)
+        z_1b = ae_1b(x)
+    # 1a LayerNorm collapses output onto zero-mean unit-RMS sphere; 1b preserves all 4 DOF
+    assert z_1a.mean(dim=-1).abs().max().item() < 0.5
+    assert not torch.allclose(z_1b.var(dim=-1, unbiased=False), torch.ones_like(z_1b[..., 0]), atol=1e-2)
+
+    cfg_dir = str((Path(__file__).resolve().parent.parent / "h_jepa" / "config" / "train").resolve())
+    for name in (
+        "fourroom_hjepa_varclip_l2",
+        "fourroom_hjepa_varclip_s3_l2",
+        "fourroom_hjepa_varclip_l3",
+        "pusht_hjepa_varclip_l2",
+        "pusht_hjepa_varclip_s3_l2",
+        "pusht_hjepa_varclip_l3",
+    ):
+        with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+            cfg = compose(config_name=name)
+        for lvl in range(2, int(cfg.num_levels) + 1):
+            ae_cfg = OmegaConf.to_container(cfg[f"level{lvl}"].action_encoder, resolve=True)
+            assert ae_cfg["final_ln"] is False, f"{name} level{lvl} missing final_ln=false"
+            assert int(ae_cfg["d_model"]) == 128
+            assert int(ae_cfg["nhead"]) == 4
+            assert float(ae_cfg["dropout"]) == 0.0
+            ae_cfg.pop("queue_size", None)
+            ae_cfg.pop("type", None)
+            ae_cfg["input_dim"] = 64
+            ae = SequenceEncoder(**ae_cfg)
+            assert isinstance(ae.final_ln, torch.nn.Identity)
+            assert ae.step_mlp.fc1.out_features == 128
+
+    for name_1a in ("fourroom_hjepa_l2", "pusht_hjepa_l2"):
+        with initialize_config_dir(version_base=None, config_dir=cfg_dir):
+            cfg_1a = compose(config_name=name_1a)
+        ae_cfg_1a = OmegaConf.to_container(cfg_1a.level2.action_encoder, resolve=True)
+        ae_cfg_1a.pop("queue_size", None)
+        ae_cfg_1a.pop("type", None)
+        ae_cfg_1a["input_dim"] = 64
+        ae_legacy = SequenceEncoder(**ae_cfg_1a)
+        assert isinstance(ae_legacy.final_ln, torch.nn.LayerNorm)
+        assert ae_legacy.step_mlp.fc1.out_features == 64
+
+    # End-to-end create_world_model + forward with 4-DOF SequenceEncoder
+    cfg_syn = _make_l3_varclip_cfg()
+    for lvl in (2, 3):
+        cfg_syn[f"level{lvl}"].action_encoder.final_ln = False
+        cfg_syn[f"level{lvl}"].action_encoder.d_model = 128
+        cfg_syn[f"level{lvl}"].action_encoder.nhead = 4
+        cfg_syn[f"level{lvl}"].action_encoder.dropout = 0.0
+    wm, losses = create_world_model(cfg_syn)
+    for lvl in (2, 3):
+        ae = wm.get_level(lvl).action_encoder
+        assert isinstance(ae.final_ln, torch.nn.Identity)
+        assert ae.step_mlp.fc1.out_features == 128
+    mod = _DummyTrainerModule(wm, losses)
+    out = hjepa_forward(
+        mod,
+        {
+            "pixels_level1": torch.randn(2, 16, 3, 32, 32),
+            "action_level1": torch.randn(2, 16, 10),
+            "valid_mask_level1": torch.ones(2, 16, dtype=torch.bool),
+        },
+        "fit",
+        cfg_syn,
+        normalize_batch=lambda b: None,
+    )
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
