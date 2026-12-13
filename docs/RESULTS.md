@@ -89,7 +89,8 @@
 | `eval/04` | **Arm 1a: Official H-JEPA (L=2)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
 | `eval/07` | **Arm 1a: Official H-JEPA (L=3)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
 | `eval/12` | **Arm 1a: Official Flat LeWM (L=1)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | N/A | — |
-| `03` | **Arm 1b: VarClip Control (L=2)** | Pending (v3 `BN+refresh`, Kaggle `T4 x2`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
+| `test` | **Arm 1b: VarClip Control (L=2) *(FourRoom-Mini 250k)*** | `T1=16, s=2`, 7 ep (`6,503` steps, v3 `BN+refresh`, `RoPE`, `rh=1, L2 ns=100`) | **42** | **`30.0`** (15/50) | **`146.06`** *(L1: `42.0×0.319=13.4`, L2: `38.0×3.491=132.7`; `90.5%` L2 wake)* | Fixed `0.50 / 2.00` | — |
+| `03` | **Arm 1b: VarClip Control (L=2) *(FourRoom-Full 1M)*** | Pending (v3 `BN+refresh`, Kaggle `T4 x2`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
 | `01` | **Arm 6: NadiJEPA (L=2) — v2 *(FourRoom-Mini 250k)*** | `T1=16, s=2`, 7 ep (`6,503` steps, `CosineRouter` + `BN`) | **42** | **`24.0`** (12/50) | `399.5` *(L1: `42.0×1.084=45.6`, L2: `40.2×8.800=354.0`; `95.8%` L2 wake)* | `0.588 / 1.63` *(`80.1% dt=1`, `tau=0.25`)* | `0.601 vs 0.586` *(immune)* |
 | `test` | **Arm 6: NadiJEPA (L=2) — v3 *(FourRoom-Mini 250k)*** | `T1=16, s=2`, 7 ep (`6,503` steps, `BN+refresh` + `MomentumSurprise` + `min_dt=2` + 4-DOF + `sched_slack=1`) | **42** | **`62.0`** (31/50) | **`166.35`** *(L1: `42.0×1.949=81.9`, L2: `17.5×4.833=84.5`; `41.6%` L2 wake, `76.0%` router)* | **`0.234 / 3.98`** *(`0.0% dt=1`, `sel=1.77×`, `mov_dt=3.87`, `tau=0.095`)* | `0.290 vs 0.226` |
 | `01` | **Arm 6: NadiJEPA (L=2) — v3 *(FourRoom-Full 1M)*** | Pending (`BN+refresh` + angular `MomentumSurprise` + `min_dt=2` + 4-DOF pooler + `sched_slack=1`) | 42–44 | *TBD* | *TBD* | *TBD* | *TBD* |
@@ -102,7 +103,15 @@
 - **Rollout & Monotonicity:** `open_loop_nmse = 0.130` (`h=1..20`), `goal_monotonicity` Spearman $\rho = 0.928$ (L1) / `0.922` (L2), `gd_landscape_audit`: `gd_final = 0.045 < cost_gt = 0.076`, `cos = 0.597`.
 - **Root-Cause Failure Signals:** `80.1%` (`1,483 / 1,852`) of L2 chunks had `dt = 1` alongside `21` stall chunks (`dt = 10..40`); `BatchNorm1d` eval drift caused `val_p1 = 732 → 903 → 0.021` (Ep 1–7) and `20.6×` val SIGReg mismatch; `sched_fired` woke L2 on `98.1%` of ticks (`steps_to_success = 187.7`).
 
-### 4.2 FourRoom-Mini v3 Latent X-Ray, 7-Epoch Convergence & Compute Breakdown (`fourroommini_6_nadijepa_l2`, Seed 42, Commit `47982c2`)
+### 4.2 FourRoom-Mini v3 Controlled Head-to-Head (`6_nadijepa_l2` vs. Matched `1b_varclip_l2`, Seed 42)
+- **Matched Setup (`250k` transitions, `7` ep / `6,503` steps, `T1=16, s=2`, `BN+refresh`, `RoPE`, `rh=1, L1=L2 ns=100, L2_h=12`, 50 fixed tasks):**
+  - **NadiJEPA v3 (`6_nadijepa_l2`, `47982c2`) beats Matched Arm 1b (`1b_varclip_l2`, `add22b7`) by `+32.0 pts` (`62.0%` [31/50] vs. `30.0%` [15/50], `2.07×`), with `-53.9%` fewer L2 planning calls (`17.5` vs. `38.0/ep`), `-36.3%` lower L2 compute (`84.49` vs. `132.67 TFLOPs/ep`), `2.11×` lower open-loop rollout NMSE (`0.1023` vs. `0.2159`), `2.16×` lower L1 validation MSE (`0.0182` vs. `0.0394`), and stronger distractor filtering (`L1 post distractor0_xy R²: 0.145` vs. `0.454`, `L2 post: -1.451` vs. `-0.085`).**
+  - **Arm 1b VarClip Control Details (`outputs/kaggle/fourroom/fourroommini_1b_varclip_l2_seed42_artifacts`):**
+    - **Planning Eval (`50` tasks, `~108.4 min` wall / `216.8 min` GPU-sum across `2× T4`):** **`30.0%` (15/50)**, `steps_to_success_success_only = 194.73`, solved indices `[0, 1, 3, 6, 9, 10, 15, 21, 23, 32, 38, 44, 45, 46, 47]`.
+    - **Planner Compute (`planning_compute.json`, `4,000` records):** **Total `146.06 TFLOPs/ep`** — **L1:** `2,100` calls (`42.0/ep`), `0.319 TFLOPs/call`, `mean_H = 1.95`, `mean_iters = 36.6`, `13.39 TFLOPs/ep`; **L2:** `1,900` calls (`38.0/ep`, `90.5%` wakeup rate), `3.491 TFLOPs/call`, `mean_H = 6.61`, `mean_iters = 38.3`, `132.67 TFLOPs/ep`.
+    - **Offline Latent X-Ray (`probe_xray_n50.json`, 40 Val Ep):** `L1 pre_proj xy R² = 0.9718` (`distractor0_xy = 0.8836`) → `L1 post_proj xy R² = 0.9622` (`distractor0_xy = 0.4535`) → `L2 post_proj xy R² = 0.9390` (`distractor0_xy = -0.0854`, `min_distractor_dist = -0.3412`); `open_loop_nmse = 0.2159` (`h=1..20`); `goal_monotonicity` Spearman $\rho = 0.8800$ (`pearson_r = 0.8533`, L1) / `0.9325` (`pearson_r = 0.9106`, L2); `gd_landscape_audit` (`n=8`): `cost_gt = 0.0841`, `gd_final = 0.0562`, `init_grad_norm = 0.1816`, `gt_planned_cosine = 0.5957`, `hit_max_iters = 3.13%`.
+    - **7-Epoch Convergence (`4h 52m`, `~41.5 min/ep`, `6,503` steps, `BatchNormRefreshCallback`):** Clean, zero-collapse convergence (`val_p1: 0.2241 → 0.0394`, `val_p2: 0.2312 → 0.0529`, `val_erank = 14.9 / 12.1`, `fit_erank = 50.5 / 48.5`, `val d_std = 1.02 / 0.97`), confirming Arm 1b is a healthy, well-converged baseline (with slightly higher linear `xy R²` than NadiJEPA, yet still losing by `-32.0 pts` due to fixed-stride horizon limits and higher rollout drift).
+  - **NadiJEPA v3 Details (`fourroommini_6_nadijepa_l2`, Seed 42, Commit `47982c2`):**
 - **Planning Eval (`50` tasks, `~120.3 min` wall / `240.7 min` summed across `2× T4`):** **`62.0%` (31/50)** (`+38.0 pts` / `2.58×` vs. v2 `24.0%`), `steps_to_success_success_only = 185.68` (budget `210`), `eval_taus.level2 = 0.095175`, **`9 / 9 [OK]`** automated health checks.
 - **Planner Compute & Wakeup Telemetry (`planning_compute.json`, `2,974` records):**
   - **Total: `166.35 TFLOPs/ep`** (`-58.4%` / `2.4×` cheaper vs. v2 `399.50 TFLOPs/ep`).
@@ -141,4 +150,5 @@
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Colab `1× L4` (24 GB)** | NadiJEPA L=2 (`T1=32, s=5`) | `bf16-mixed` | `~2.7 s/step` | `6.5 / 23.0 GiB` | `2.45–2.92h` (3,096 steps) | `~24.1h` | `216.1m` *(v1 pre-fix)* |
 | **Colab `1× T4` (15 GB)** | NadiJEPA L=2 (`T1=32, s=5`) | `16-mixed` | `~5.2 s/step` | `6.2 / 15.3 GiB` | `~4.5–5.0h` (3,096 steps) | `~45–62h` | `36.1m` *(Official H-JEPA FP32)* |
+| **Kaggle `2× T4` (15 GB × 2)** | Arm 1b VarClip L=2 FourRoom-Mini (`T1=16, s=2`) | `16-mixed` | `~2.5 s/step` | `~5.0 / 15.3 GiB` | `~41.5 min` (929 steps) | `~4.9h` (7 ep) | **`~108.4m`** wall (`216.8m` GPU-sum) |
 | **Kaggle `2× T4` (15 GB × 2)** | NadiJEPA L=2 FourRoom-Mini (`T1=16, s=2`) | `16-mixed` | `~2.5–3.0 s/step` | `5.2–5.4 / 15.3 GiB` | `~46.5 min` (929 steps) | `~5.4h` (7 ep) | `218.6m` *(v2)* / **`~120.3m`** wall (`240.7m` GPU-sum, *v3*) |
