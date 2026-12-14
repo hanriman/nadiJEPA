@@ -32,12 +32,11 @@ uv sync --python 3.11 --extra train --extra env --group dev
 uv run pytest tests/ -v
 ```
 
-### Turnkey Cloud Notebooks (34 Total)
-- **Kaggle `T4 x2` — End-to-End Small-Dataset Tests (`notebooks/kaggle/test/`):** Single-notebook `Train → Eval → X-Ray → Zip` pipelines producing one downloadable `*_artifacts.zip` in `/kaggle/working/` ([`fourroom_mini_e2e.ipynb`](notebooks/kaggle/test/fourroom_mini_e2e.ipynb) for `fourroom_mini` `250k`, and [`pusht10k_e2e.ipynb`](notebooks/kaggle/test/pusht10k_e2e.ipynb) for `Hanifanrn/pusht-10k` `10k` episodes / `3 ep` with `DATASET_MODE = "pusht10k" | "pusht5k"` and optional `TOTAL_TRANSITIONS` sub-capping).
-- **Kaggle `T4 x2` — Official FourRoom Distractors (Split `train/` & `eval/`):**
-  - **Training (8 trainable arms):** [`notebooks/kaggle/fourroom/train/`](notebooks/kaggle/fourroom/train/) (`01`, `03`, `05`, `06`, `08`–`11`; 11h graceful commit pause + multi-session resume via `RESUME_MODE = "require"` with automatic `/kaggle/input` discovery)
-  - **Evaluation (all 12 arms, incl. official pretrained `04`/`07`/`12` & eval-only `02`):** [`notebooks/kaggle/fourroom/eval/`](notebooks/kaggle/fourroom/eval/) (start with [`eval/04_baseline_l2.ipynb`](notebooks/kaggle/fourroom/eval/04_baseline_l2.ipynb) or [`train/01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/train/01_nadijepa_l2.ipynb) → [`eval/01_nadijepa_l2.ipynb`](notebooks/kaggle/fourroom/eval/01_nadijepa_l2.ipynb))
-- **Google Colab (`T4` / `L4` / `A100` + Drive) — Official Push-T / `pusht5k` (12 arms `01`–`12`):** [`notebooks/colab/pusht/`](notebooks/colab/pusht/) (lean core matrix: [`01_nadijepa_l2.ipynb`](notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](notebooks/colab/pusht/03_varclip_l2.ipynb) → [`04_baseline_l2.ipynb`](notebooks/colab/pusht/04_baseline_l2.ipynb); defaults to v2 Option A `T1 = 16`, `CLIP_START_STRIDE = 3`, `level1.lr = 8e-5`, explicit single-responsibility cells, strict same-GPU `RESUME_MODE`, and Tier A/B post-session diagnostics)
+### Turnkey Cloud Notebooks (4 Consolidated Parameterized Notebooks)
+- **Kaggle `T4 x2` — Stage 0 Mini & Fast End-to-End Tests (`notebooks/kaggle/test/`):** Single-notebook `Train → Eval → X-Ray → Zip` pipelines (`16-mixed`) producing one downloadable `*_artifacts.zip` in `/kaggle/working/` ([`fourroom_mini_e2e.ipynb`](notebooks/kaggle/test/fourroom_mini_e2e.ipynb) for Stage 0 `fourroom_mini` `250k`, and [`pusht10k_e2e.ipynb`](notebooks/kaggle/test/pusht10k_e2e.ipynb) for `Hanifanrn/pusht-10k` `10k` episodes / `3 ep`). Both expose `ARM`, `SKIP_TRAINING`, `THRESHOLD_MULTIPLIER`, and `EXTRA_EVAL_OVERRIDES`.
+- **Google Colab (`L4` / `A100` `bf16-mixed` + Drive) — Official Full Paper Runs (`notebooks/colab/`):**
+  - **FourRoom Distractors (`1M` transitions):** [`fourroom_nadijepa.ipynb`](notebooks/colab/fourroom/fourroom_nadijepa.ipynb) selects any FourRoom `ARM` (`"6_nadijepa_l2"`, `"1b_varclip_l2"`, `"1b_varclip_s3_l2"`, `"5_every_step_replan_l2"`, `"1a_baseline_l2"`, `"1a_lewm"`, ablations) in native `bf16-mixed` matching Official H-JEPA, with strict same-GPU `RESUME_MODE` and Tier A/B diagnostics.
+  - **Push-T (`pusht_full`, `18.5k` eps):** [`pusht_nadijepa.ipynb`](notebooks/colab/pusht/pusht_nadijepa.ipynb) selects any Push-T `ARM` (`"6_nadijepa_l2"`, `"1b_varclip_l2"`, `"1b_varclip_s3_l2"`, `"5_every_step_replan_l2"`, `"1a_baseline_l2"`, `"1a_lewm"`, ablations, `L=3`), defaulting to `T1 = 16`, `CLIP_START_STRIDE = "auto"`, `THRESHOLD_MULTIPLIER`, `EXTRA_EVAL_OVERRIDES`, strict same-GPU `RESUME_MODE`, and Tier A/B diagnostics.
 
 ---
 
@@ -141,11 +140,11 @@ uv run python scripts/probe_latents.py \
 | Document | Contents |
 | :--- | :--- |
 | [`docs/README.md`](docs/README.md) | Documentation index & 60-second quickstart |
-| [`docs/experiment_design.md`](docs/experiment_design.md) | 12-arm experiment matrix (`1a`, `1b`, `2–6`, `4b`), hypotheses, configs & caveats |
+| [`docs/experiment_design.md`](docs/experiment_design.md) | Streamlined 3-RQ exploratory design, Two-Tier Baseline Framing (`1a` + `1b`), Two-Phase plan & 12-arm reference |
 | [`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md) | Reverse-chronological research & experiment log (latest at top: decisions, bugs, fixes & next steps) |
 | [`docs/RESULTS.md`](docs/RESULTS.md) | Dedicated living benchmark tables (Push-T & FourRoom planning, X-Ray probes, compute & hardware speeds) |
 | [`docs/AUDIT_AND_FIXES.md`](docs/AUDIT_AND_FIXES.md) | Repository & empirical forensic audit log (resolved fixes + v2/v3/full-repo audit fixes) |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Codebase module map, two-pass U-Net dataflow, Mamba-2 parity, planner design & **116-test** `pytest` verification suite |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Codebase module map, two-pass U-Net dataflow, Mamba-2 parity, planner design & **127-test** `pytest` verification suite |
 | [`docs/TRAINING_AND_EVAL.md`](docs/TRAINING_AND_EVAL.md) | Ablation matrix (Arms 1a–6), v3 schedules (`T1=16/24`, `stride=3`, `level1.lr=8e-5`), sharded eval, threshold slider & `probe_latents.py` X-Ray |
 | [`docs/KAGGLE_AND_RUNTIMES.md`](docs/KAGGLE_AND_RUNTIMES.md) | Kaggle `T4 x2`, Google Colab, and Linux/SLURM runtime playbooks |
 | [`docs/nadiJEPA.md`](docs/nadiJEPA.md) | Complete unified technical specification (Phases 0–5 + v2 amendments) |

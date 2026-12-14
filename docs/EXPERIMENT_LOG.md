@@ -6,10 +6,10 @@
 
 ---
 
-## Current Status & Immediate Handoff (As of 2026-12-13)
+## Current Status & Immediate Handoff (As of 2026-12-14)
 
-- **Results status — FourRoom-Mini v3 `62.0%` is pre-fix / provisional:** The headline NadiJEPA v3 run (`fourroommini_6_nadijepa_l2`, seed 42, commit `47982c2`) predates the §11.2 post-debounce calibration and §11.3 config cleanup. It ran at `mean_dt = 3.984` (target `3.0`), with `ratio_weight=0.15` (inert under the detached router) and `recalibrate_epoch=1`; current `main` uses `solve_post_debounce_tau`, `ratio_weight=0.0`, and `recalibrate_epoch=null`. The `62.0%` vs. `30.0%` head-to-head is also planning-horizon-confounded (`mean_H = 4.59 / 7.53` vs. `1.95 / 6.61`, roughly `240` vs. `120` env steps at `L2_h=12`), and its artifact is not in the repo (the archived `fourroommini_6_nadijepa_l2_seed42_artifacts/` is v2). Keep all historical numbers, but label the claim as provisional until the post-fix rerun and zero-training horizon controls land. See [AUDIT_AND_FIXES.md](AUDIT_AND_FIXES.md) §11.10.
-- **Test & Notebook Status:** `116` automated pytest tests (`115` CPU/T4 passed + `1` Ampere CUDA parity test skipped on CPU/T4; `34` generated notebooks verified in sync via `--check`, including 2 all-in-one Kaggle E2E test notebooks under `notebooks/kaggle/test/`: `fourroom_mini_e2e.ipynb` and `pusht10k_e2e.ipynb`).
+- **Results status — FourRoom-Mini v3 `62.0%` is pre-fix / provisional:** The headline NadiJEPA v3 run (`fourroommini_6_nadijepa_l2`, seed 42, commit `47982c2`) predates the §11.2 post-debounce calibration and §11.3 config cleanup. It ran at `mean_dt = 3.984` (target `3.0`), with `ratio_weight=0.15` (inert under the detached router) and `recalibrate_epoch=1`; current `main` (`e7c66cd`) uses `solve_post_debounce_tau`, `ratio_weight=0.0`, and `recalibrate_epoch=null`. The `62.0%` vs. `30.0%` head-to-head is also planning-horizon-confounded (`mean_H = 4.59 / 7.53` vs. `1.95 / 6.61`, roughly `240` vs. `120` env steps at `L2_h=12`), and its artifact is not in the repo (the archived `fourroommini_6_nadijepa_l2_seed42_artifacts/` is v2). Keep all historical numbers, but label the claim as provisional until the post-fix rerun and zero-training horizon controls land. See [AUDIT_AND_FIXES.md](AUDIT_AND_FIXES.md) §11.10.
+- **Test & Notebook Status:** `127` automated pytest tests (`126` CPU/T4 passed + `1` Ampere CUDA parity test skipped on CPU/T4; `34` generated notebooks verified in sync via `--check`, including 2 all-in-one Kaggle E2E test notebooks under `notebooks/kaggle/test/`: `fourroom_mini_e2e.ipynb` and `pusht10k_e2e.ipynb`).
 - **Completed Empirical Runs:**
   1. **Official H-JEPA L=2 Baseline on Push-T (`pusht_hjepa_l2`, seeds `42, 43, 44`, Colab `T4`):** **`34.7 ± 2.7%`** (`32.0%, 32.0%, 40.0%`), `39.0 TFLOPs/ep`, `~36.1 min` per 50-task eval.
   2. **NadiJEPA L=2 v1 on Push-T (`pushtfull_6_nadijepa_l2`, seed `42`, 9 ep, Colab `L4`):** **`10.0%` (5/50)**, `605.3 TFLOPs/ep`, `216.1 min` eval (`~24.1h` training).
@@ -27,16 +27,13 @@
   4. **Planner `sched_fired` Floor/Slack + Wakeup Telemetry (`h_jepa/nadi_solver.py`):** `min_sched_steps: 2`, `sched_slack: 1`, and per-solve `wake_reason` (`router` / `sched` / `surprise`) logged in `planning_compute.json`.
   5. **X-Ray Motion/Turn/Pause Alignment (`scripts/probe_latents.py`, `scripts/notebook_runner.py`):** Every X-Ray now reports `dt1_fraction`, `motion_alignment` (`F(move/pause/turn/straight)`, `turn_over_straight_ratio`, `moving_chunks`, `speed_score_spearman`), and automatic `router_motion_l2` health flags.
   6. **Completed Kaggle `fourroom_mini_e2e` v3 Validation (`47982c2`):** Every single v3 fix held end-to-end across 7 epochs (`val_p1: 0.2474 → 0.0182`, `d_std = 1.00–1.02`), 40-ep X-Ray (`dt1=0%`, `TURN/STRAIGHT=1.77×`, `mov_dt=3.87`, `9/9 [OK]`), and 50-task planning (`62.0%` success, `166.35 TFLOPs/ep`, `76.0%` router-driven L2 wakeups).
-- **Research Targets & Next Execution Order:**
-  1. **Target 1 (Primary Controlled Claim — PROVISIONAL on FourRoom-Mini; post-fix rerun + horizon controls pending):** The pre-fix NadiJEPA v3 checkpoint (`62.0%`, `17.5` L2 calls/ep) scored `+32.0 pts` (`2.07×`) over the training-matched Arm 1b (`30.0%`, `38.0` L2 calls/ep) with **`-53.9%` fewer L2 planning calls** and **`-36.3%` less L2 compute** at matched `T1=16`, notebook `clip_start_stride=2`, `BN+refresh`, `RoPE`, `receding_horizon=1`, `L1/L2 num_samples=100`, and `6,503` optimizer steps. **This does not yet establish the claim:** the run predates §11.2 post-debounce calibration (`mean_dt=3.984` vs. target `3.0`) and the `L2_h=12` planning reach is ~`240` vs. ~`120` env steps. Required before publishing: (a) post-fix rerun on current `main`, (b) zero-training horizon-matched controls. Remaining Target 1 check after that: eval-only Arm 5 (`every_step_replan`) on the post-fix ckpt to verify `≥ 95%` retention at `~40–60%` compute.
-  2. **Target 2 (Cross-Domain Generality & Where Original H-JEPA Breaks):** Verify v3 on Push-T (`pusht10k_e2e.ipynb`: NadiJEPA v3 vs. Arm 1b), then scale to **`L=3`** (where Official H-JEPA collapses from `45.3%` down to `17.3%` on Push-T) and `FourRoom-Full` (`1M`) / multi-seed (`43, 44`).
-  3. **Immediate Next / Active Runs:**
-     - **Currently running on Kaggle:** None — **both** Push-T runs (`1b_varclip_l2` and `6_nadijepa_l2`) were stopped so both launch cleanly together from the same post-fix commit (`pusht10k_e2e.ipynb`).
-     - **Next runs:**
-       1. Push-T `pusht10k_e2e.ipynb` head-to-head: `1b_varclip_l2` (`stride=2`) and `6_nadijepa_l2` (post-fix `mean_dt ≈ 3.0`), verifying X-Ray selectivity guardrail (`TURN/STRAIGHT > 1.3×` on FourRoom, positive contact alignment on Push-T; `target_ratio=3.5` fallback only if selectivity washes out).
-       2. **Pending — zero-training FourRoom-Mini horizon controls on existing checkpoints:** capped NadiJEPA v3 (`nadi_plan.h_cap=6 hierarchical_plan_config.level2.horizon=6` -> `120` env-step reach), extended Arm 1b (`hierarchical_plan_config.level2.horizon=24` or `18` -> `240`/`180` reach), Arm 5 (`nadi_plan.every_step_replan=true`), and official `eval/04_baseline_l2`. These are required to separate planning reach from routing gains.
-       3. **Pending — post-fix FourRoom-Mini v3 rerun** on current `main` (`ratio_weight=0.0`, `recalibrate_epoch=null`, post-debounce `tau`) to replace the pre-fix `62.0%` headline.
-        4. Optional targeted compression/reach-matched FourRoom control: `ARM = "1b_varclip_s3_l2"` (`stride=3`, `T1=16` → `6` states / `5` transitions, `180`-step reach).
+- **Research Targets & Next Execution Order (Streamlined 3-RQ Exploratory Plan, see `docs/experiment_design.md`):**
+  1. **Thesis & Two-Tier Baseline Framing:** Explore adaptive temporal abstraction and asynchronous higher-level planning (`6_nadijepa_l2` vs. matched `1b_varclip_l2` + horizon controls), anchored against zero-training official `1a_baseline_l2` and `1a_lewm` checkpoints (without retraining `1a`).
+  2. **Phase A — Fast Gate on `fourroom_mini` (Now, Kaggle `T4 x2`):** Run `fourroom_mini_e2e.ipynb` (`6_nadijepa_l2` + `1b_varclip_l2`, plus `h_cap=8` / `horizon=24` horizon controls and `eval/04_baseline_l2`, `eval/12_baseline_lewm_l1`) from `e7c66cd` to verify `mean_dt ≈ 3.0`, `dt1 = 0%`, and `TURN/STRAIGHT > 1.3×` (`target_ratio=3.5` fallback only if selectivity washes out).
+  3. **Phase B — Full-Dataset Paper Runs (After Phase A Gate Clears):**
+     - **FourRoom (`fourroom_full`, `1M`, Kaggle `T4 x2`):** `train/01_nadijepa_l2` + `train/03_varclip_l2` (and `eval/{01,02,03,04,12}` + slider `r ∈ {0.75, 1.20}`), plus RQ3 mechanism ablations `09_ablation_no_adaln_l2` and `11_ablation_pointwise_only_l2` (seed 42).
+     - **Push-T (`pusht_full`, `18.5k × 9 ep`, Colab `L4`/`A100`):** `01_nadijepa_l2` + `03_varclip_l2` + eval-only `02_every_step_replan_l2`, `r ∈ {0.75, 1.20}`, and `12_baseline_lewm_l1` (`04_baseline_l2` already completed at `34.7 ± 2.7%`).
+     - *(Optional upgrades after core 6 training runs complete: 3 seeds `42–44` on RQ1, or a 1-seed `L=3` cascading case study.)*
 
 ---
 
@@ -65,6 +62,14 @@
 ---
 
 ## Reverse-Chronological Log (Latest at Top)
+
+### 2026-12-14 — Provisional Docs Pass, Streamlined 3-RQ Design, `CausalTransformerPredictor.attn_mask`, & GD `final_c` Fix (`e7c66cd`, `126 passed, 1 skipped`)
+- **Audit Status & Docs Alignment:** Marked the pre-§11.2 FourRoom-Mini v3 `62.0%` (`47982c2`) result **pre-fix / provisional** across `RESULTS.md`, `AUDIT_AND_FIXES.md` (§11.10), `EXPERIMENT_LOG.md`, and `experiment_design.md`; fixed `H_L^max = max(horizon_L, H_cap)` in `nadiJEPA.md`; documented the FourRoom-Mini E2E `clip_start_stride=2` override, `min_chunk_dt=2` mechanical `dt1=0%`, and teleport boundary-rate sensitivity vs. literal immunity.
+- **Streamlined 3-RQ Exploratory Experiment Design (`docs/experiment_design.md`):** Narrowed paper scope from 6 RQs / 12 arms (~28–32 runs) to **3 RQs** with a **Two-Tier Baseline Framing** (`1a` zero-training official anchor + `1b` matched fixed-stride control), **6 core training runs + 11 zero-training evals** (1 seed), executed in two phases: Phase A (`fourroom_mini` fast gate on Kaggle `T4 x2`) → Phase B (`fourroom_full` on Kaggle `T4 x2` + `pusht_full` on Colab `L4`/`A100`). Demoted `4b_uncalibrated_l2` and `3_no_dechunk_loss_l2` to optional appendix checks.
+- **Code & Diagnostic Fixes (`e7c66cd`):**
+  - `h_jepa/models/predictors/predictors.py`: Added optional `attn_mask=None` through `CausalTransformerPredictor`, `_CTTransformer`, `_CTConditionalBlock`, and `_CTAttention` (`is_causal=False` when masked), verified by `test_causal_transformer_predictor_attn_mask_and_padding_isolation`.
+  - `scripts/probe_latents.py`: Moved `final_c` evaluation in `_gd_landscape_audit` after the optimization loop (`torch.no_grad()`) so `gd_final_mean` measures post-`opt.step()` cost, verified by `test_gd_landscape_audit_measures_final_c_after_last_opt_step`.
+  - Full pytest suite: **`126 passed, 1 skipped`**.
 
 ### 2026-12-13 — Resolved Issue #2 (Post-Debounce Bisection Calibration, Slider `{0.75, 1.0, 1.20}`, & Targeted `1b_varclip_s3_l2` Control) (`115 passed, 1 skipped`)
 - **Post-Debounce Exact Bisection (`h_jepa/models/dynamic_chunking.py`):**

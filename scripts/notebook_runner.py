@@ -746,10 +746,10 @@ class ExperimentRunner:
         dataset_mode: str | None = None,
         total_transitions: int | None = None,
         train_from_scratch: bool = False,
-        max_epochs: int | None = None,
+        max_epochs: int | str | None = None,
         train_steps_per_epoch: str | int | None = "all",
         val_steps_per_epoch: str | int | None = "all",
-        clip_start_stride: int | None = None,
+        clip_start_stride: int | str | None = None,
         global_batch_size: int = 128,
         skip_training: bool = False,
         mode: str = "full",
@@ -885,12 +885,16 @@ class ExperimentRunner:
                 f"Official H-JEPA checkpoints exist for seeds (42, 43, 44), got SEED={self.seed}."
             )
 
-        self.max_epochs = int(self.spec.default_epochs if max_epochs is None else max_epochs)
+        self.max_epochs = int(
+            self.spec.default_epochs
+            if (max_epochs is None or str(max_epochs).strip().lower() == "auto")
+            else max_epochs
+        )
         self.train_step_limit = parse_step_limit(train_steps_per_epoch, "TRAIN_STEPS_PER_EPOCH")
         self.val_step_limit = parse_step_limit(val_steps_per_epoch, "VAL_STEPS_PER_EPOCH")
         self.clip_start_stride = int(
             (3 if self.spec.is_varclip_or_nadi else 1)
-            if clip_start_stride is None
+            if (clip_start_stride is None or str(clip_start_stride).strip().lower() == "auto")
             else clip_start_stride
         )
         self.global_batch_size = int(global_batch_size)
@@ -1326,7 +1330,7 @@ class ExperimentRunner:
                 raise RuntimeError(
                     f"[RESUME VALIDATION FAILED] No final *_object.ckpt found in {self.run_dir}! "
                     + (
-                        "For Arm 5 (every_step_replan), train Arm 6 (01_nadijepa_l2.ipynb) first."
+                        "For Arm 5 (every_step_replan), train Arm 6 ('6_nadijepa_l2') first."
                         if self.spec.arm_kind == "eval_only_arm5"
                         else "Train the model first or set SKIP_TRAINING=False."
                     )
@@ -2139,8 +2143,8 @@ class ExperimentRunner:
             final_ckpt = self.locate_final_ckpt()
             print(f"Status        : ✅ TRAINING COMPLETE ({final_ckpt.name})")
             print(
-                f"Next Step     : Attach this notebook's output to "
-                f"notebooks/kaggle/fourroom/eval/{self.spec.notebook_filename} to run Eval & X-Ray."
+                f"Next Step     : Run Eval & X-Ray in this notebook with "
+                f"SKIP_TRAINING=True (ARM={self.arm!r})."
             )
         else:
             print(f"Status        : {st.get('status') if st else 'unknown'}")
@@ -2172,7 +2176,7 @@ class ExperimentRunner:
             with self.cell_timer("Zip Artifacts"):
                 self.locate_final_ckpt()
                 self.archive_dir.mkdir(parents=True, exist_ok=True)
-                zip_tag = "everystep_" if self.spec.arm_kind == "eval_only_arm5" else ""
+                zip_tag = self._eval_tag()
                 zip_path = self.archive_dir / f"{self.model_name}_{zip_tag}seed{self.seed}_artifacts.zip"
                 with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                     for p in sorted(self.run_dir.rglob("*")):

@@ -60,11 +60,10 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l2 \
   output_model_name=pusht_nadijepa_l2_pointwise \
   nadijepa.use_chunk_context_residual=false seed=42
 
-# Arm 4b: Uncalibrated Fixed Threshold (tau = 0.5, single raw s_cos routing fallback)
+# Arm 4b: Uncalibrated Fixed Threshold (tau = 0.20, keeps split-temp angular routing)
 uv run python main_hjepa.py --config-name pusht_nadijepa_l2 \
   output_model_name=pusht_nadijepa_l2_uncalibrated \
-  nadijepa.calibrate_thresholds=false \
-  nadijepa.use_split_temp_sigmoid=false seed=42
+  nadijepa.calibrate_thresholds=false seed=42
 
 # Arm 6: Full NadiJEPA v2 (L=2 and L=3, 3 seeds: 42, 43, 44)
 uv run python main_hjepa.py --config-name pusht_nadijepa_l2 seed=42
@@ -107,15 +106,12 @@ uv run python main_hjepa.py --config-name pusht_nadijepa_l3 seed=42
 
 ---
 
-## 4. Phased Validation Roadmap
+## 4. Phased Validation Roadmap (Stages 0 → 1 → 2)
 
-1. **Stage 1 — Fast End-to-End Smoke Test:** Open [`notebooks/kaggle/test/fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb) or [`notebooks/kaggle/test/pusht10k_e2e.ipynb`](../notebooks/kaggle/test/pusht10k_e2e.ipynb) for an all-in-one `Train → Eval → X-Ray → Zip` Kaggle run (set `MAX_EPOCHS=1`, `TRAIN_STEPS_PER_EPOCH=50`, `EVAL_NUM_TASKS=2`, `PROBE_MAX_EPISODES=8` for a minutes-long smoke test, or keep defaults for full E2E small-dataset runs producing a single downloadable `*_artifacts.zip`), or use [`notebooks/colab/pusht/01_nadijepa_l2.ipynb`](../notebooks/colab/pusht/01_nadijepa_l2.ipynb). Verify finite losses, calibrated $\tau_\ell \in [0.01, 0.90]$, non-collapsing `erank_min`, and flat VRAM (`~5.4–6.5 GiB`).
-2. **Stage 2 — Free Kaggle `T4 x2` FourRoom First (`fourroom_mini` fast A/B or `fourroom_full` paper parity):**
-   - *(Optional Fast A/B — `~2.5–3.5h`):* Set `DATASET_MODE = "fourroom_mini"` (`250,000` deterministic transitions, isolated `fourroommini_*` checkpoints), `CLIP_START_STRIDE = 2`, `MAX_EPOCHS = 10` in both `train/` and `eval/` notebooks to rapidly verify Fixes 1–3 (`F_l2` in `0.35–0.65`, `tau2` inside `(0.26, 0.74)`, `erank >= 15`) and compare Arms `01` vs. `03` before full 1M runs.
-   - Run [`eval/04_baseline_l2.ipynb`](../notebooks/kaggle/fourroom/eval/04_baseline_l2.ipynb) (official pretrained baseline, 0 training cost).
-   - Run [`train/01_nadijepa_l2.ipynb`](../notebooks/kaggle/fourroom/train/01_nadijepa_l2.ipynb) (`DATASET_MODE = "fourroom_full"`, `CLIP_START_STRIDE = 3`, `MAX_EPOCHS = 7`, single 12h commit) and verify the **Epoch-2 health gate** → evaluate via [`eval/01_nadijepa_l2.ipynb`](../notebooks/kaggle/fourroom/eval/01_nadijepa_l2.ipynb) and [`eval/02_every_step_replan_l2.ipynb`](../notebooks/kaggle/fourroom/eval/02_every_step_replan_l2.ipynb).
-   - Run [`train/03_varclip_l2.ipynb`](../notebooks/kaggle/fourroom/train/03_varclip_l2.ipynb) → [`eval/03_varclip_l2.ipynb`](../notebooks/kaggle/fourroom/eval/03_varclip_l2.ipynb), followed by `05`–`07` ($L=3$) and `08`–`12` (ablations + slider sweeps $r \in \{0.75, 1.0, 1.20\}$).
-3. **Stage 3 — Colab `L4`/`A100` Push-T v2 (`MAX_EPOCHS=9`, `EVAL_NUM_TASKS=50`, seeds `42–44`):** Run [`01_nadijepa_l2.ipynb`](../notebooks/colab/pusht/01_nadijepa_l2.ipynb) → [`02_every_step_replan_l2.ipynb`](../notebooks/colab/pusht/02_every_step_replan_l2.ipynb) → [`03_varclip_l2.ipynb`](../notebooks/colab/pusht/03_varclip_l2.ipynb) alongside `04` (`0.7.12` official baselines on `T4`), checking Tier A `block_ori R²` and `F_l2` at paused session boundaries (`MAX_SESSION_EPOCHS=2`).
+1. **Stage 0 — FourRoom-Mini Fast Gate on Kaggle `T4 x2` (`16-mixed`, [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb)):** Run `ARM = "6_nadijepa_l2"`, `"1b_varclip_l2"` (`s=2`), and `"1b_varclip_s3_l2"` (`s=3`) (`DATASET_MODE = "fourroom_mini"`, `250k` transitions, `~7.5h` each in 1 commit), plus zero-training horizon controls (`SKIP_TRAINING=True` + `EXTRA_EVAL_OVERRIDES`) and official `1a` anchors (`TRAIN_FROM_SCRATCH=False`). Confirm post-§11.2 calibration (`mean_dt ≈ 3.0`, `dt1 = 0%`, `TURN/STRAIGHT > 1.3×`, flat VRAM `~5.2–5.4 GiB`) before full-dataset runs. *(For a minutes-long smoke test first, set `MAX_EPOCHS=1`, `TRAIN_STEPS_PER_EPOCH=50`, `EVAL_NUM_TASKS=2`, `PROBE_MAX_EPISODES=8`.)*
+2. **Stage 1A — Full FourRoom on Colab `L4`/`A100` (`bf16-mixed`, [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb), `DATASET_MODE = "fourroom_full"`, `1M` transitions):**
+   - Runs natively in `bf16-mixed` (matching Official H-JEPA `base/fourroom.yaml`) with persistent Google Drive checkpoints: `ARM = "6_nadijepa_l2"`, `"1b_varclip_l2"`, `"1b_varclip_s3_l2"`, zero-train `1a` anchors (`1a_baseline_l2`, `1a_lewm`), `"5_every_step_replan_l2"`, slider `THRESHOLD_MULTIPLIER ∈ {0.75, 1.20}`, horizon controls via `EXTRA_EVAL_OVERRIDES`, and RQ3 ablations (`"2_no_adaln_l2"`, `"4_pointwise_only_l2"`).
+3. **Stage 1B — Full Push-T on Colab `L4`/`A100` (`bf16-mixed`, [`pusht_nadijepa.ipynb`](../notebooks/colab/pusht/pusht_nadijepa.ipynb), `DATASET_MODE = "pusht_full"`):** Run `ARM = "6_nadijepa_l2"` → `ARM = "5_every_step_replan_l2"` & slider $r \in \{0.75, 1.20\}$ (`SKIP_TRAINING=True`) → `ARM = "1b_varclip_l2"` (and `"1b_varclip_s3_l2"`) alongside `"1a_lewm"` (`1a_baseline_l2` is already completed). *(Stage 2 optional upgrades: seeds `43, 44` on RQ1, or 1-seed `L=3` via `ARM = "6_nadijepa_l3" / "1b_varclip_l3" / "1a_baseline_l3"`.)*
 
 ---
 

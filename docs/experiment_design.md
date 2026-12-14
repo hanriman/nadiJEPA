@@ -1,124 +1,107 @@
-# NadiJEPA Experiment Design
+# NadiJEPA Experiment Design & Research Flow
 
-This document defines the **12 experimental arms** in NadiJEPA, what scientific hypothesis each arm isolates, the exact Hydra configs and overrides that implement them in [`scripts/notebook_runner.py`](../scripts/notebook_runner.py), and the **full experiment matrix** across **Push-T** and **FourRoom Distractors**.
-
-For live benchmark numbers see [RESULTS.md](RESULTS.md); for implementation details see [TRAINING_AND_EVAL.md](TRAINING_AND_EVAL.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+A practical guide to **what each experiment proves, which model arm answers each Research Question, and which notebook runs each step**. For live benchmark numbers, see [RESULTS.md](RESULTS.md); for CLI commands and hyperparameters, see [TRAINING_AND_EVAL.md](TRAINING_AND_EVAL.md); for module architecture, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
-## Research Questions & Arm Mapping
+## 1. Big-Picture Research Flow
 
-| ID | Research Question | Arms Compared | What Answers the Question (Success / Evidence Criterion) |
+We use a **Two-Tier Baseline Framing** across **FourRoom Distractors** and **Push-T**:
+- **Official Anchors (`Arm 1a`, zero retraining):** Evaluate downloaded unmodified upstream `jepa-world-models/h-jepa` checkpoints (`Flat LeWM L=1`, `H-JEPA L=2`) in our exact simulator and FLOPs harness.
+- **Controlled Fixed-Stride Twins (`Arm 1b`):** Match NadiJEPA's variable-length loader ($T_1=16$, `0%` episode rejection), `RoPE`, `BatchNorm1d + BatchNormRefreshCallback`, `1%` LR warmup, `clip_start_stride`, LRs, and 4-DOF/128-d action pooler (`final_ln=false`)—varying **only fixed temporal strides ($s=2$ or $s=3$) vs. NadiJEPA's adaptive Mamba-2 chunking + top-down AdaLN U-Net + asynchronous event-triggered planner**.
+
+```mermaid
+flowchart TD
+    subgraph S0["Stage 0 — FourRoom-Mini Fast Gate (Kaggle T4 x2 16-mixed, 250k, Seed 42)"]
+        S0A["1. Full NadiJEPA L=2<br/>ARM='6_nadijepa_l2'<br/>fourroom_mini_e2e.ipynb"] --> S0B["Check Post-Fix Gates:<br/>mean_dt ~ 3.0, dt1 = 0%, TURN/STRAIGHT > 1.3x, SR%"]
+        S0B --> S0C["2. Controls: Fixed s=2 & Fixed s=3 + Official 1a<br/>ARM='1b_varclip_l2' & '1b_varclip_s3_l2'<br/>+ SKIP_TRAINING Horizon Controls & 1a Anchors"]
+    end
+
+    S0C -->|"Gates Pass (< 1 Day)"| S1
+
+    subgraph S1["Stage 1 — Full Paper Benchmarks (Colab L4/A100 bf16-mixed, Seed 42)"]
+        S1A["FourRoom Full (1M, Colab L4/A100 bf16-mixed)<br/>RQ1: Full NadiJEPA, Fixed s=2, Fixed s=3, Horizon Ctrls, 1a Anchors<br/>RQ3: No-AdaLN & Pointwise-Only Ablations<br/>fourroom_nadijepa.ipynb"]
+        S1B["Push-T Full (18.5k eps, Colab L4/A100 bf16-mixed)<br/>RQ1: Full NadiJEPA, Fixed s=2 (+ s=3), Official 1a Anchors<br/>pusht_nadijepa.ipynb"]
+        S1C["RQ2 Compute & Slider Sweeps (0 Extra Training)<br/>Every-Step Replan & Slider r in {0.75, 1.20}<br/>fourroom_nadijepa.ipynb / pusht_nadijepa.ipynb (SKIP_TRAINING=True)"]
+        S1A --> S1C
+        S1B --> S1C
+    end
+
+    S1C --> S2["Stage 2 — Optional Extensions (Seeds 43, 44 + L=3 Case Study)<br/>Multi-seed RQ1 + 6_nadijepa_l3 vs 1b_varclip_l3 & 1a_baseline_l3<br/>fourroom_nadijepa.ipynb / pusht_nadijepa.ipynb"]
+```
+
+### Why This Order?
+1. **Stage 0 (FourRoom-Mini Gate, Kaggle `T4 x2`, Seed 42):** Validates post-fix routing (`mean_dt ≈ 3.0`, `dt1 = 0%`, `TURN/STRAIGHT > 1.3×`) and separates **planning-reach gains** (`s=3` / horizon controls) from **adaptive boundary + top-down dynamics gains** in `< 1` day on Kaggle `fourroom_mini` before spending Colab full-dataset hours. *(Kaggle uses `16-mixed` FP16 and is kept strictly for Stage 0 / fast E2E tests.)*
+2. **Stage 1 (Full-Data Proof, Colab `L4`/`A100` `bf16-mixed`, Seed 42):** Runs the full `1M` FourRoom and `18.5k`-episode Push-T head-to-head in **exact `bf16-mixed` precision parity with Official H-JEPA** (**RQ1**), zero-training asynchronous compute & threshold-slider sweeps (**RQ2**), and surgical mechanism ablations (**RQ3**: AdaLN vs. `H_chk` on FourRoom).
+3. **Stage 2 (Optional Scaling):** Scales **RQ1** to seeds `43, 44` (`mean ± SE`) and tests whether adaptive chunking prevents 3-level planning collapse (`L=3`).
+
+---
+
+## 2. Research Questions & Which Arms Answer Them
+
+| RQ | Research Question | Arms Compared (Human Name → Exact `ARM` ID) | Primary Evidence / Success Criterion | Parameterized Notebook(s) |
+| :--- | :--- | :--- | :--- | :--- |
+| **RQ1** | **Event-Driven vs. Fixed-Stride Abstraction:** Do learned event boundaries outperform fixed strides under matched training, action-pooler DOF, and planning reach? | • **Full NadiJEPA L=2** (`6_nadijepa_l2`)<br>• **Fixed Stride s=2** (`1b_varclip_l2`, canonical stride)<br>• **Fixed Stride s=3** (`1b_varclip_s3_l2`, compression/reach twin)<br>• **Horizon Controls** (`h_cap=8` on Arm 6; `level2.horizon=24` on s=2)<br>• **Official Anchors** (`1a_baseline_l2`, `1a_lewm` — zero train) | • 50-task Planning `success_rate` (%)<br>• L1 open-loop rollout NMSE ($h=1..20$) & GD cosine<br>• Router motion selectivity (`TURN/STRAIGHT > 1×`)<br>• Linear `RidgeCV` distractor attenuation | • [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb) *(Stage 0)*<br>• [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb) *(Full FourRoom)*<br>• [`pusht_nadijepa.ipynb`](../notebooks/colab/pusht/pusht_nadijepa.ipynb) *(Full Push-T)* |
+| **RQ2** | **Asynchronous Compute Savings & Test-Time Slider:** Does event-triggered wakeup cut upper-level compute without losing accuracy, and trade compute smoothly at inference? | **Zero extra training on `6_nadijepa_l2`:**<br>• **Cascading Default (`r=1.0`)** (`6_nadijepa_l2`)<br>• **Every-Step Replan** (`5_every_step_replan_l2`, forces L2 every tick)<br>• **Threshold Slider** (`THRESHOLD_MULTIPLIER` `0.75` & `1.20` -> `mean_dt ∈ {4.0, 3.0, 2.5}`) | • Retains `≥ 95%` of `5_every_step_replan_l2`'s SR at `~40–60%` vs `100%` L2 wakeups<br>• Total & L2 `TFLOPs/ep` + `wake_reasons`<br>• Monotonic compute–accuracy slider curve | • [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb)<br>• [`pusht_nadijepa.ipynb`](../notebooks/colab/pusht/pusht_nadijepa.ipynb) (`SKIP_TRAINING=True`) |
+| **RQ3** | **Recursive U-Net Mechanism Ablations:** Which architectural feedbacks drive NadiJEPA's gains? | **Trained on FourRoom (`1M`, seed `42`):**<br>• **Full NadiJEPA** (`6_nadijepa_l2`)<br>• **No Top-Down AdaLN** (`2_no_adaln_l2`, `use_topdown_adaln=false`)<br>• **Pointwise-Only L2** (`4_pointwise_only_l2`, `use_chunk_context_residual=false`) | • **No-AdaLN:** isolates slow-to-fast AdaLN modulation at Level 1<br>• **Pointwise-Only:** isolates intra-chunk `H_chk` context residual at Level 2 | • [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb) |
+
+*(Optional appendix checks already implemented in code & selectable via `ARM`: **`4b_uncalibrated_l2`** [disables EMA calibration at fixed angular `tau=0.20`], **`3_no_dechunk_loss_l2`** [`dechunk_weight=0.0`], and **`6_nadijepa_l3` / `1b_varclip_l3` / `1a_baseline_l3`** [3-level depth case study]. Visual AntMaze and OGBench Cube are out of scope for this study.)*
+
+---
+
+## 3. Master Experiment Matrix & Exact Notebook Settings
+
+### A. Stage 0 — FourRoom-Mini Fast Gate (Kaggle `T4 x2` `16-mixed`, `250k` Transitions, Seed `42`)
+
+| Status | Run # | Role | `ARM` ID | Budget | Exact Notebook & Cell-1 Settings |
+| :---: | :---: | :--- | :--- | :--- | :--- |
+| `--` *(pre-fix `62.0%`)* | **G1** | **Full NadiJEPA (L=2)** | `6_nadijepa_l2` | `7 ep` (~7.5h) | [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb): `ARM="6_nadijepa_l2"`, `DATASET_MODE="fourroom_mini"`, `CLIP_START_STRIDE=2` |
+| `--` *(pre-C2 `30.0%`)* | **G2** | **Fixed Stride s=2 (Control)** | `1b_varclip_l2` | `7 ep` (~7h) | [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb): `ARM="1b_varclip_l2"`, `DATASET_MODE="fourroom_mini"`, `CLIP_START_STRIDE=2` |
+| `--` | **G3** | **Fixed Stride s=3 (Reach Twin)** | `1b_varclip_s3_l2` | `7 ep` (~7h) | [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb): `ARM="1b_varclip_s3_l2"`, `DATASET_MODE="fourroom_mini"`, `CLIP_START_STRIDE=2` |
+| `--` | **G4** | **Horizon Controls (Zero Train)** | `6_nadijepa_l2` / `1b_varclip_l2` | Eval only (~2h) | Attach G1/G2 output under Add Input in [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb) (`SKIP_TRAINING=True`, `DATASET_MODE="fourroom_mini"`):<br>• Capped Arm 6: `EXTRA_EVAL_OVERRIDES=("nadi_plan.h_cap=8","hierarchical_plan_config.level2.horizon=8")`, `EVAL_TAG_SUFFIX="hcap8"`<br>• Extended Arm 1b: `EXTRA_EVAL_OVERRIDES=("hierarchical_plan_config.level2.horizon=24",)`, `EVAL_TAG_SUFFIX="h24"` |
+| `--` | **G5** | **Official `1a` Anchors (Zero Train)** | `1a_baseline_l2`, `1a_lewm` | Eval only (~1h) | [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb): leave Add Input empty (`TRAIN_FROM_SCRATCH=False`), `DATASET_MODE="fourroom_mini"`, run with `ARM="1a_baseline_l2"` then `"1a_lewm"` |
+| `--` | *(opt)* | **Push-T 10k E2E Pilot** | `6_nadijepa_l2` | `3 ep` (~8h) | [`pusht10k_e2e.ipynb`](../notebooks/kaggle/test/pusht10k_e2e.ipynb): `ARM="6_nadijepa_l2"`, `DATASET_MODE="pusht10k"`, `MAX_EPOCHS=3` |
+
+### B. Stages 1 & 2 — Full Paper Matrix (`fourroom_full` 1M & `pusht_full` 18.5k eps on Colab `L4`/`A100` `bf16-mixed`)
+
+**Core Exploratory Budget (Seed 42):** **7 training runs** (4 FourRoom + 3 Push-T) + **10 zero-training evals** — all running in **`bf16-mixed` precision parity with Official H-JEPA**.
+
+| Status | Stage | Benchmark & Platform | Arm Name (Human) | Exact `ARM` ID | Train / Eval Specs | Exact Notebook & Cell-2 Settings |
+| :---: | :---: | :--- | :--- | :--- | :--- | :--- |
+| `--` | **Stage 1** | **FourRoom** (Colab `L4`/`A100`) | **Full NadiJEPA (L=2)** | `6_nadijepa_l2` | `7 ep`, `s=3`, Seed `42` *(+ `43, 44` in Stage 2)* | [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb): `ARM="6_nadijepa_l2"`, `DATASET_MODE="fourroom_full"` |
+| `--` | **Stage 1** | **FourRoom** (Colab `L4`/`A100`) | **Fixed Stride s=2 (Ctrl)** | `1b_varclip_l2` | `7 ep`, `s=3`, Seed `42` *(+ `43, 44` in Stage 2)* | [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb): `ARM="1b_varclip_l2"` |
+| `--` | **Stage 1** | **FourRoom** (Colab `L4`/`A100`) | **Fixed Stride s=3 (Ctrl)** | `1b_varclip_s3_l2` | `7 ep`, `s=3`, Seed `42` | [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb): `ARM="1b_varclip_s3_l2"` |
+| `--` | **Stage 1** | **FourRoom** (Colab `L4`/`A100`) | **Horizon Controls** | `6_nadijepa_l2` / `1b_varclip_l2` | **0 train**, Seed `42` | `fourroom_nadijepa.ipynb` (`SKIP_TRAINING=True`): set `EXTRA_EVAL_OVERRIDES` + `EVAL_TAG_SUFFIX` (as in **G4** above) |
+| `--` | **Stage 1** | **FourRoom** (Colab `L4`/`A100`) | **Official H-JEPA / LeWM** | `1a_baseline_l2`, `1a_lewm` | **0 train**, Seed `42` | `fourroom_nadijepa.ipynb`: `ARM="1a_baseline_l2"` then `"1a_lewm"`, `TRAIN_FROM_SCRATCH=False` |
+| `--` | **Stage 1** | **FourRoom** (Colab `L4`/`A100`) | **No Top-Down AdaLN** *(RQ3)* | `2_no_adaln_l2` | `7 ep`, Seed `42` | [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb): `ARM="2_no_adaln_l2"` |
+| `--` | **Stage 1** | **FourRoom** (Colab `L4`/`A100`) | **Pointwise-Only L2** *(RQ3)* | `4_pointwise_only_l2` | `7 ep`, Seed `42` | [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb): `ARM="4_pointwise_only_l2"` |
+| `--` | **Stage 1** | **FourRoom** (Colab `L4`/`A100`) | **Every-Step & Slider `0.75/1.20`** *(RQ2)* | `5_every_step_replan_l2` & `6_nadijepa_l2` | **0 train** (reuses `6_nadijepa_l2` ckpt) | `fourroom_nadijepa.ipynb` (reuses Drive ckpt):<br>• `ARM="5_every_step_replan_l2"`<br>• `ARM="6_nadijepa_l2"`, `SKIP_TRAINING=True`, `THRESHOLD_MULTIPLIER=0.75` then `1.20` |
+| `--` *(v1 `10.0%`)* | **Stage 1** | **Push-T** (Colab `L4`/`A100`) | **Full NadiJEPA (L=2)** | `6_nadijepa_l2` | `9 ep`, `s=3`, Seed `42` *(+ `43, 44` in Stage 2)* | [`pusht_nadijepa.ipynb`](../notebooks/colab/pusht/pusht_nadijepa.ipynb): `ARM="6_nadijepa_l2"`, `DATASET_MODE="pusht_full"` |
+| `--` | **Stage 1** | **Push-T** (Colab `L4`/`A100`) | **Fixed Stride s=2 & s=3 (Ctrls)** | `1b_varclip_l2`, `1b_varclip_s3_l2` | `9 ep`, `s=3`, Seed `42` | [`pusht_nadijepa.ipynb`](../notebooks/colab/pusht/pusht_nadijepa.ipynb): run `ARM="1b_varclip_l2"` *(and `"1b_varclip_s3_l2"`)* |
+| `✅ 1a_baseline_l2` (`34.7 ± 2.7%`)<br>`-- 1a_lewm` | **Stage 1** | **Push-T** (Colab `L4`/`A100`) | **Official H-JEPA / LeWM** | `1a_baseline_l2`, `1a_lewm` | **0 train**, Seeds `42–44` / `42` | [`pusht_nadijepa.ipynb`](../notebooks/colab/pusht/pusht_nadijepa.ipynb): `ARM="1a_lewm"`, `TRAIN_FROM_SCRATCH=False` |
+| `--` | **Stage 1** | **Push-T** (Colab `L4`/`A100`) | **Every-Step & Slider `0.75/1.20`** *(RQ2)* | `5_every_step_replan_l2` & `6_nadijepa_l2` | **0 train** (reuses `6_nadijepa_l2` ckpt) | `pusht_nadijepa.ipynb`:<br>• `ARM="5_every_step_replan_l2"`<br>• `ARM="6_nadijepa_l2"`, `SKIP_TRAINING=True`, `THRESHOLD_MULTIPLIER=0.75` then `1.20` |
+| `--` | **Stage 2** | Both Envs | **Optional `L=3` Depth Study** | `6_nadijepa_l3`, `1b_varclip_l3`, `1a_baseline_l3` | `7/9 ep`, Seed `42` *(1a: 0 train)* | Same Colab parameterized notebooks (`ARM="6_nadijepa_l3"`, `"1b_varclip_l3"`, `"1a_baseline_l3"`) |
+| `--` | *(appx)* | Either Env | **Optional Appendix Ablations** | `4b_uncalibrated_l2`, `3_no_dechunk_loss_l2` | `7/9 ep`, Seed `42` | `4b` fixes angular `tau=0.20` (`calibrate_thresholds=false`); `3` sets `dechunk_weight=0.0` |
+
+---
+
+## 4. Notebook Directory Guide (4 Consolidated Notebooks)
+
+Generated deterministically by [`scripts/generate_notebooks.py`](../scripts/generate_notebooks.py) and backed by [`scripts/notebook_runner.py`](../scripts/notebook_runner.py):
+
+| Notebook | Platform & Precision | Role | When to Run |
 | :--- | :--- | :--- | :--- |
-| **RQ1** | **Does event-driven dynamic chunking outperform fixed-stride hierarchical planning under matched training/data conditions?** | **`6_nadijepa_l2`** *(01)* vs. **`1b_varclip_l2`** *(03)* *(+ **`1a_baseline_l2`** *(04)* & **`1a_lewm`** *(12)* as official paper anchors)* | `6_nadijepa_l2` beats `1b_varclip_l2` in planning success rate, open-loop rollout NMSE, and L2 planner calls/compute under matched `T1=16`, `RoPE`, `BN+refresh`, LR schedules, and **matched planning reach**; plus X-Ray motion alignment (`TURN/STRAIGHT > 1×`, `dt1 ≈ 0%`) and distractor filtering. The current FourRoom-Mini head-to-head is **training-matched but not reach-matched** (FourRoom-Mini E2E notebooks override `clip_start_stride=2` vs. the YAML `3`), so horizon controls are required before attributing the success gap to routing. |
-| **RQ2** | **Does recursive dynamic chunking rescue deep ($L=3$) hierarchies where fixed-stride H-JEPA collapses (e.g., Push-T $17.3\%$)?** | **`6_nadijepa_l3`** *(05)* vs. **`1b_varclip_l3`** *(06)* & **`1a_baseline_l3`** *(07)* | `6_nadijepa_l3` avoids L=3 degradation relative to `1b_varclip_l3` and `1a_baseline_l3` while keeping `L=3` X-Ray rollout NMSE and goal monotonicity coherent across levels `3 -> 2 -> 1`. |
-| **RQ3** | **Does asynchronous event-triggered planning cut planner FLOPs without hurting task performance?** | **`6_nadijepa_l2`** *(01)* vs. **`5_every_step_replan_l2`** *(02)* *(eval-only on Run 01)* | `6_nadijepa_l2` retains `≥ 95%` of `5_every_step_replan_l2`'s success rate while triggering substantially fewer L2 replans (`~40–60%` wakeup rate vs. `100%`) and lower L2 TFLOPs/episode. |
-| **RQ4** | **Are all core NadiJEPA architectural components necessary?** | **`6_nadijepa_l2`** *(01)* vs.:<br>• **`2_no_adaln_l2`** *(09)*<br>• **`3_no_dechunk_loss_l2`** *(10)*<br>• **`4_pointwise_only_l2`** *(11)* | • **Arm 2:** isolates slow-to-fast AdaLN modulation at Level 1 (`use_topdown_adaln=false`).<br>• **Arm 3:** isolates direct $\mathcal{L}_{\text{dechunk}}$ supervision on `ResidualDechunker` vs. $\mathcal{L}_{\text{pred}}^{(1)}$ alone (`dechunk_weight=0.0`).<br>• **Arm 4:** isolates intra-chunk `H_chk` context residual at Level 2 vs. boundary states alone (`use_chunk_context_residual=false`). |
-| **RQ5** | **Is calibrated, split-temperature routing needed over an uncalibrated fixed threshold?** | **`6_nadijepa_l2`** *(01)* vs. **`4b_uncalibrated_l2`** *(08)* | `6_nadijepa_l2` prevents over/under-segmentation and maintains target chunk rates (`mean_dt`) and planning performance compared to fixed `tau = 0.5` without calibration (`calibrate_thresholds=false`, `use_split_temp_sigmoid=false`). |
-| **RQ6** | **Can a single trained checkpoint trade off compute vs. planning performance smoothly at inference time?** | **`6_nadijepa_l2`** *(01)* with **`THRESHOLD_MULTIPLIER ∈ {0.75, 1.0, 1.20}`** | Sweeping `r` (`0.75 -> 1.0 -> 1.20`, targeting `mean_dt ∈ {4.0, 3.0, 2.5}`) produces a clean monotonic Pareto curve between L2 wakeup rate / planner TFLOPs and task success without retraining. |
+| [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb) | Kaggle `T4 x2` (`16-mixed`) | All-in-one FourRoom Mini (`250k`) `Train -> Eval -> X-Ray -> Zip` *(supports `SKIP_TRAINING=True`)* | **Stage 0 Fast Gate** (before `1M` FourRoom Colab runs) |
+| [`pusht10k_e2e.ipynb`](../notebooks/kaggle/test/pusht10k_e2e.ipynb) | Kaggle `T4 x2` (`16-mixed`) | All-in-one Push-T 10k (`3 ep`) `Train -> Eval -> X-Ray -> Zip` | Optional Push-T Kaggle pipeline pilot |
+| [`fourroom_nadijepa.ipynb`](../notebooks/colab/fourroom/fourroom_nadijepa.ipynb) | Colab `L4`/`A100` (`bf16-mixed`) | Parameterized FourRoom all-in-one runner (`mode="full"`, Drive persistence + multi-session resume + slider/overrides) | **Stages 1 & 2** Full FourRoom (`1M`) training & eval |
+| [`pusht_nadijepa.ipynb`](../notebooks/colab/pusht/pusht_nadijepa.ipynb) | Colab `L4`/`A100` (`bf16-mixed`) | Parameterized Push-T all-in-one runner (`mode="full"`, Drive persistence + multi-session resume + slider/overrides) | **Stages 1 & 2** Full Push-T (`18.5k` eps) training & eval |
 
 ---
 
-## 1. Experimental Philosophy: Unconfounded Attribution
+## 5. Benchmarks, Guardrails & Reported Metrics
 
-Comparing a new hierarchical world model directly against an original upstream baseline (`Arm 1a`) mixes **engineering/loader differences** (longer variable-length clips, `0%` episode rejection, RoPE, `1%` warmup, `BatchNormRefreshCallback`, clip-start stride) with the **core algorithmic claims** (dynamic Mamba-2 chunking, residual dechunking, top-down AdaLN conditioning, and cascading event-triggered replanning).
-
-To prevent false attribution, the study is structured into four groups:
-
-1. **Arm 1a — Official Paper Baselines (`L=1, 2, 3`):** Evaluates the unmodified upstream `jepa-world-models/h-jepa` checkpoints (`LeWM` flat `L=1`, `H-JEPA L=2`, `H-JEPA L=3`) to anchor our eval harness and compute/FLOP accounting against the H-JEPA paper.
-2. **Arm 1b — Fixed-Stride Variable-Clip Control (`L=2, 3`):** Uses the **exact same** variable-length dataloader ($T_1=16$ for $L=2$, $T_1=24$ for $L=3$, `min_level1_frames=4`, `clip_start_stride=3`), `0%` episode rejection, `RoPE`, `BatchNorm1d + BatchNormRefreshCallback`, `1%` LR warmup, and matched Level-1/Level-2 LRs as NadiJEPA—**but keeps fixed temporal strides ($s_\ell = 2$)**. Any gap between **Arm 6** and **Arm 1b** is attributable to NadiJEPA's dynamic chunking and top-down U-Net architecture **only after planning reach/horizon is matched**; the current FourRoom-Mini head-to-head is training-matched but reach-confounded, so the zero-training horizon controls below are mandatory before making that attribution.
-3. **Arm 6 — Full NadiJEPA (`L=2, 3`):** Adds Mamba-2 Dynamic Chunking (`MomentumSurpriseRouter`), Causal Segment-Masked action pooling, `ResidualDechunker`, dual-stream `H_chk` context residual, top-down AdaLN conditioning, and event-triggered cascading planning.
-4. **Arms 2–5 & 4b — Causal Component & Planner Ablations (`L=2`):** Toggle exactly one mechanism at a time relative to `6_nadijepa_l2` (or evaluate the trained `6_nadijepa_l2` checkpoint under a different planner policy in Arm 5) to verify that every component is necessary.
-
----
-
-## 2. Master Experiment Table (All 12 Arms)
-
-All 12 arms exist for both **Push-T** (`notebooks/colab/pusht/01..12`) and **FourRoom Distractors** (`notebooks/kaggle/fourroom/{train,eval}/01..12`), plus the all-in-one E2E test notebooks ([`pusht10k_e2e.ipynb`](../notebooks/kaggle/test/pusht10k_e2e.ipynb), [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb)).
-
-| Run # | Arm ID | Group | $L$ | Train Config (`h_jepa/config/train/`) | Eval Config (`h_jepa/config/eval/`) | Key Overrides / Setting | Primary Hypothesis / Question Answered | Train Cost |
-| :---: | :--- | :--- | :---: | :--- | :--- | :--- | :--- | :--- |
-| **01** | `6_nadijepa_l2` | **Proposed** | 2 | `{env}_nadijepa_l2` | `{env}_nadijepa_l2` | Full NadiJEPA (`MomentumSurprise`, `min_dt=2`, AdaLN, `H_chk`, cascading planner) | Does adaptive dynamic chunking + top-down AdaLN outperform fixed-stride planning at lower/equal compute? | Full (`9` ep Push-T / `7` ep FourRoom) |
-| **02** | `5_every_step_replan_l2` | **Planner Ablation** | 2 | *(loads Run 01 ckpt)* | `{env}_nadijepa_l2` | `nadi_plan.every_step_replan=true` | How much planner FLOPs does event-triggered cascading wakeup save vs. replanning L2 every step, and does it hurt success rate? | **0** (Eval-only on Run 01) |
-| **03** | `1b_varclip_l2` | **Control** | 2 | `{env}_hjepa_varclip_l2` | `{env}_varclip_l2` | Fixed stride $s_2=2$, matched $T_1=16$, `clip_start_stride=3` (FourRoom-Mini E2E notebooks override to `2`), `RoPE`, `BN+refresh` | **Mandatory control:** isolates NadiJEPA gains from loader, clip length, RoPE, warmup, and BN fixes. | Full |
-| **04** | `1a_baseline_l2` | **Baseline** | 2 | `{env}_hjepa_l2` | `{env}_l2` | Official pretrained ckpt (`jepa-world-models/h-jepa`, fixed $T_1=7$, $s_2=2$) | Paper-parity reference for unmodified 2-level H-JEPA. | **0** (Pretrained; optional train) |
-| **05** | `6_nadijepa_l3` | **Proposed** | 3 | `{env}_nadijepa_l3` | `{env}_nadijepa_l3` | 3-level recursive U-Net (`L3 -> L2 -> L1`, $T_1=24$, `N2=3.0`, `N3=2.0`) | Does recursive dynamic chunking prevent the L=3 collapse seen in fixed-stride H-JEPA on Push-T (`17.3%`)? | Full |
-| **06** | `1b_varclip_l3` | **Control** | 3 | `{env}_hjepa_varclip_l3` | `{env}_varclip_l3` | Fixed strides $s_2=s_3=2$, matched $T_1=24$, `clip_start_stride=3`, `RoPE` | **Mandatory L=3 control:** isolates recursive dynamic chunking from longer clips / RoPE / BN. | Full |
-| **07** | `1a_baseline_l3` | **Baseline** | 3 | `{env}_hjepa_l3` | `{env}_l3` | Official pretrained ckpt (fixed $T_1=13$, $s_2=s_3=2$) | Paper-parity reference for unmodified 3-level H-JEPA. | **0** (Pretrained; optional train) |
-| **08** | `4b_uncalibrated_l2` | **Ablation** | 2 | `{env}_nadijepa_l2` | `{env}_nadijepa_l2` | `nadijepa.calibrate_thresholds=false`, `nadijepa.use_split_temp_sigmoid=false` | Tests whether threshold calibration & split-temp sigmoid are needed to prevent router collapse/saturation. | Full |
-| **09** | `2_no_adaln_l2` | **Ablation** | 2 | `{env}_nadijepa_l2` | `{env}_nadijepa_l2` | `nadijepa.use_topdown_adaln=false` | Tests whether slow-to-fast AdaLN conditioning at L1 improves rollout accuracy & planning success beyond chunking alone. | Full |
-| **10** | `3_no_dechunk_loss_l2` | **Ablation** | 2 | `{env}_nadijepa_l2` | `{env}_nadijepa_l2` | `nadijepa.dechunk_weight=0.0` | Tests whether direct $\mathcal{L}_{\text{dechunk}}$ supervision is needed for `ResidualDechunker`'s top-down AdaLN context (vs. $\mathcal{L}_{\text{pred}}^{(1)}$ alone). | Full |
-| **11** | `4_pointwise_only_l2` | **Ablation** | 2 | `{env}_nadijepa_l2` | `{env}_nadijepa_l2` | `nadijepa.use_chunk_context_residual=false` | Tests whether the dual-stream `zero_proj_in(H_chk)` context residual helps upper-level planning over pointwise boundary states alone. | Full |
-| **12** | `1a_lewm` | **Baseline** | 1 | `{env}_lewm` | `{env}_flat` | Official pretrained flat LeWM (`L=1`) | Single-level non-hierarchical baseline reference. | **0** (Pretrained; optional train) |
-
-### Additional Inference-Only Sweeps (Zero Training Cost)
-
-| Sweep | Base Checkpoint | Override | Question Answered |
-| :--- | :--- | :--- | :--- |
-| **Threshold Slider ($r \in \{0.75, 1.0, 1.20\}$)** | `6_nadijepa_l2` (Run 01) | `THRESHOLD_MULTIPLIER={0.75, 1.0, 1.20}` (`nadi_plan.threshold_multiplier`) | Can a single trained NadiJEPA model trade off compute (L2 wakeup rate) vs. planning horizon/accuracy smoothly at test time (`mean_dt ∈ {4.0, 3.0, 2.5}`)? |
-| **Zero-Training Horizon Controls (FourRoom) — PENDING** | `6_nadijepa_l2` / `1b_varclip_l2` | Capped NadiJEPA: `nadi_plan.h_cap=6 hierarchical_plan_config.level2.horizon=6` (`8` at post-fix `mean_dt=3.0`); Extended Arm 1b: `hierarchical_plan_config.level2.horizon={18, 24}` | Isolates adaptive chunking + L1 dynamics gains from planning-horizon reach (`120` vs. `180/240` env steps) at zero training cost. Scaffolded in `ExperimentRunner(extra_eval_overrides=...)`; **not yet run** as of 2026-12-13. |
-
----
-
-## 3. Detailed Breakdown: What Each Arm Is For
-
-### A. Proposed Model (`Arm 6`)
-- **`6_nadijepa_l2` (Run 01):** The primary 2-level NadiJEPA system. Replaces fixed stride $s_2=2$ with `MomentumSurpriseRouter` (action-free prediction error in angular space, `min_chunk_dt=2`, `target_ratio=3.0`), variable-duration `CausalSegmentActionEncoder` (`output_dim=4`), `ResidualDechunker`, dual-stream `H_chk` context residual, top-down AdaLN conditioning (`zero_proj_adaln`), and event-triggered cascading planning (`NadiHierarchicalSolver`).
-- **`6_nadijepa_l3` (Run 05):** Extends the recursive U-Net to 3 levels (`L3 -> L2 -> L1`) using $T_1=24$ clips. Specifically tests whether adaptive temporal abstraction rescues 3-level planning (where fixed-stride H-JEPA drops sharply on Push-T).
-
-### B. Controls & Baselines (`Arm 1b` & `Arm 1a`)
-- **`1b_varclip_l2` (Run 03) & `1b_varclip_l3` (Run 06):** The **primary comparison arms** for proving NadiJEPA's claim. Because NadiJEPA uses longer variable-length clips ($T_1=16$ / $24$ with `0%` episode rejection), `clip_start_stride=3`, `RoPE`, `1%` warmup, and `BatchNormRefreshCallback`, comparing directly to `1a_baseline` would be confounded. Arm 1b matches all of those training/data conditions while keeping **canonical H-JEPA fixed stride $s_\ell=2$**.
-- **`1b_varclip_s3_l2` (Targeted Compression-Matched Control — `ARM_SPECS` only, not duplicated into the 12-arm matrix):** Fixed stride $s_2=3$ (`{env}_hjepa_varclip_s3_l2` / `{env}_varclip_s3_l2`, `T1=16` → `6` L2 states / `5` complete 3-tick transitions, `level1.horizon=3`, `180`-step FourRoom reach at `L2_h=12`). Used primarily on FourRoom to match NadiJEPA's post-fix `mean_dt = 3.0` compression and lookahead reach without bloating the 12-arm matrix.
-- **`1a_baseline_l2` (Run 04), `1a_baseline_l3` (Run 07), `1a_lewm` (Run 12):** Official pretrained `jepa-world-models/h-jepa` models evaluated in our exact environment/compute harness to verify reproducibility against published numbers.
-
-### C. Planner & Component Ablations (`Arms 2, 3, 4, 4b, 5`)
-- **`5_every_step_replan_l2` (Run 02):** Eval-only ablation on Run 01's checkpoint. Forces Level-2 replanning on every environment tick (`nadi_plan.every_step_replan=true`) instead of waiting for router boundary / surprise / schedule wakeups. Quantifies the **exact FLOPs saved** by asynchronous cascading replanning and checks whether skipping intermediate L2 replans preserves (or even improves) success rate.
-- **`2_no_adaln_l2` (Run 09):** Keeps dynamic chunking, `ResidualDechunker`, and $\mathcal{L}_{\text{dechunk}}$, but sets `nadijepa.use_topdown_adaln=false` so Level 1 receives no slow-to-fast conditioning from Level 2. Isolates the value of top-down context modulation.
-- **`4_pointwise_only_l2` (Run 11):** Keeps dynamic chunking and top-down AdaLN, but removes the causal chunk context residual (`zero_proj_in(H_chk)`) into Level 2 (`nadijepa.use_chunk_context_residual=false`). Tests whether Level 2 needs summarized intra-chunk history in addition to the boundary frame $Y_t^{(1)}$.
-- **`4b_uncalibrated_l2` (Run 08):** Disables quantile threshold calibration and split-temperature sigmoids (`calibrate_thresholds=false`, `use_split_temp_sigmoid=false`) to test fixed-threshold routing stability.
-- **`3_no_dechunk_loss_l2` (Run 10):** Sets `nadijepa.dechunk_weight=0.0` to test whether direct $\mathcal{L}_{\text{dechunk}}$ supervision is needed to train `ResidualDechunker`'s top-down AdaLN context (`c_cur`), versus learning solely through downstream $\mathcal{L}_{\text{pred}}^{(1)}$ via AdaLN.
-
----
-
-## 4. Pre-Launch Checklist & Post-Fix Guardrails
-
-> [!NOTE]
-> **All High-Severity Audit Issues (#1–#5) are now resolved:**
-> - **Issue #2 (`min_chunk_dt=2` quantile offset — FIXED):** `_update_tau_ema`, `calibrate_router_thresholds`, and `calibrate_eval_thresholds` now use exact 16-step post-debounce bisection (`solve_post_debounce_tau`) over `t >= min_chunk_dt`, so `target_ratio=3.0` cleanly produces true post-debounce `mean_dt ≈ 3.0` and slider `r ∈ {0.75, 1.0, 1.20}` maps linearly to `mean_dt ∈ {4.0, 3.0, 2.5}`.
-> - **X-Ray Selectivity Guardrail:** On the first post-fix `mean_dt = 3.0` run, confirm event selectivity stays healthy (`TURN/STRAIGHT > 1.3×` on FourRoom; positive contact alignment on Push-T). Use `target_ratio = 3.5` as a fallback **only** if selectivity washes out.
-> - **Arm 1b Stride & Horizon Control Policy:** Keep `1b_varclip_l2` (`stride=2`) as the primary H-JEPA control on Push-T and FourRoom; supplement FourRoom with zero-training horizon-matched evals (`h_cap=6` + `level2.horizon=6` on NadiJEPA v3, `level2.horizon={18, 24}` on `1b_varclip_l2`) and the targeted `1b_varclip_s3_l2` (`stride=3`) control.
-
----
-
-## 5. Benchmarks, Dataset Modes & Metrics
-
-### Environments & Eval Suites
-- **Push-T (`pusht`):**
-  - **Train datasets:** `pusht_full` (`18,487` episodes, paper parity), `pusht10k` (`Hanifanrn/pusht-10k`, fast E2E test), `pusht5k` (`Hanifanrn/pusht-5k`).
-  - **Planning benchmark:** `goal_offset_75_val.pt` — `50` fixed tasks, `budget=90` env steps (`frameskip=5`, `18` planning ticks max).
-- **FourRoom Distractors (`fourroom`):**
-  - **Train datasets:** `fourroom_full` (`1M` transitions, `fourroom_tp35_d1.h5`), `fourroom_mini` (`250k` deterministic transitions, fast E2E A/B).
-  - **Planning benchmark:** `fourroom_tp35_cross2_goal75_n50_d1.pt` — `50` fixed tasks with moving distractor, `budget=210` env steps (`frameskip=5`, `42` planning ticks max).
-
-### Evaluation Metrics Reported per Arm
-1. **Task Success:** `success_rate` (`%` over 50 tasks) and `mean_steps_to_success` (solved tasks).
-2. **Compute & Wakeups (`planning_compute.json`):** Total `TFLOPs / episode` (broken down into L1 vs. L2/L3), calls per episode, L2 wakeup rate (`%`), and `wake_reasons` (`router`, `sched`, `surprise`, `init`).
-3. **Offline Latent X-Ray (`probe_latents.py`):**
-   - Open-loop rollout NMSE ($h=1..20$)
-   - Goal monotonicity ($\rho$, Spearman/Pearson) & GD landscape audit (`cost_gt` vs `gd_final`, `gt_planned_cosine`)
-   - Linear state probes ($R^2$ for Push-T `agent_xy`, `block_xy`, `block_ori`; FourRoom `xy`, `distractor0_xy`, `min_distractor_dist`)
-   - Router diagnostics: `F` (boundary rate), `mean_chunk_dt`, `dt1_fraction`, `tau`, `contact_alignment` (Push-T), `motion_alignment` & `distractor_teleport_immunity` (FourRoom), and `erank` (`L1`, `L2`).
-
----
-
-## 6. Recommended Run Order
-
-1. **Fast Sanity / E2E Check:** `pusht10k_e2e.ipynb` / `fourroom_mini_e2e.ipynb` comparing `1b_varclip_l2` vs. `6_nadijepa_l2` (seed `42`).
-2. **Core Hypothesis (`L=2`, 3 seeds `42–44`):**
-   - `1b_varclip_l2` (Run 03) vs. `6_nadijepa_l2` (Run 01)
-   - `5_every_step_replan_l2` (Run 02, eval-only on Run 01)
-   - `1a_baseline_l2` (Run 04) & `1a_lewm` (Run 12) (eval-only on official pretrained checkpoints)
-3. **3-Level Hierarchy (`L=3`, seeds `42–44`):**
-   - `6_nadijepa_l3` (Run 05) vs. `1b_varclip_l3` (Run 06) & `1a_baseline_l3` (Run 07)
-4. **Component Ablations & Slider Sweeps (`L=2`, seed `42`):**
-   - `2_no_adaln_l2` (Run 09), `4_pointwise_only_l2` (Run 11), `4b_uncalibrated_l2` (Run 08), `3_no_dechunk_loss_l2` (Run 10), and `THRESHOLD_MULTIPLIER ∈ {0.75, 1.20}` on Run 01.
+- **Environments:**
+  - **Push-T (`pusht`):** `pusht_full` (`18,487` episodes) / `pusht10k` (`10k` eps) / `pusht5k`; eval on `goal_offset_75_val.pt` (`50` fixed tasks, `budget=90`, `frameskip=5`).
+  - **FourRoom Distractors (`fourroom`):** `fourroom_full` (`1M` transitions) / `fourroom_mini` (`250k` deterministic transitions); eval on `fourroom_tp35_cross2_goal75_n50_d1.pt` (`50` fixed cross-2-door tasks, `budget=210`, `frameskip=5`).
+- **Metrics:** Planning `success_rate` (%) & `steps_to_success`, `planning_compute.json` (`total` & per-level `TFLOPs/ep`, L2 wakeup rate, `wake_reasons`), and [`probe_latents.py`](../scripts/probe_latents.py) X-Ray (open-loop NMSE $h=1..20$, goal monotonicity, GD landscape cosine, linear state/distractor `RidgeCV` $R^2$, and `motion_alignment` `TURN/STRAIGHT`).
+- **Guardrails:** Post-§11.2 post-debounce bisection (`solve_post_debounce_tau`) hits `mean_dt ≈ 3.0` with `dt1 = 0%` at `target_ratio = 3.0` and linear slider scaling (`mean_dt ∈ {4.0, 3.0, 2.5}`); confirm `TURN/STRAIGHT > 1.3×` on FourRoom Stage 0 (`target_ratio = 3.5` fallback only if selectivity washes out). Both Arm 1b (`s=2` & `s=3`) and Arm 6 share the upgraded 4-DOF/128-d unconstrained action pooler (`final_ln=false`).
