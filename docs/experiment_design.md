@@ -60,7 +60,7 @@ flowchart TD
 | `--` | **G3** | **Fixed Stride s=3 (Reach Twin)** | `1b_varclip_s3_l2` | `7 ep` (~7h) | [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb): `ARM="1b_varclip_s3_l2"`, `DATASET_MODE="fourroom_mini"`, `CLIP_START_STRIDE=2` |
 | `--` | **G4** | **Horizon Controls (Zero Train)** | `6_nadijepa_l2` / `1b_varclip_l2` | Eval only (~2h) | Attach G1/G2 output under Add Input in [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb) (`SKIP_TRAINING=True`, `DATASET_MODE="fourroom_mini"`):<br>• Capped Arm 6: `EXTRA_EVAL_OVERRIDES=("nadi_plan.h_cap=8","hierarchical_plan_config.level2.horizon=8")`, `EVAL_TAG_SUFFIX="hcap8"`<br>• Extended Arm 1b: `EXTRA_EVAL_OVERRIDES=("hierarchical_plan_config.level2.horizon=24",)`, `EVAL_TAG_SUFFIX="h24"` |
 | `--` | **G5** | **Official `1a` Anchors (Zero Train)** | `1a_baseline_l2`, `1a_lewm` | Eval only (~1h) | [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb): leave Add Input empty (`TRAIN_FROM_SCRATCH=False`), `DATASET_MODE="fourroom_mini"`, run with `ARM="1a_baseline_l2"` then `"1a_lewm"` |
-| `--` | *(opt)* | **Push-T 10k E2E Pilot** | `6_nadijepa_l2` | `3 ep` (~8h) | [`pusht10k_e2e.ipynb`](../notebooks/kaggle/test/pusht10k_e2e.ipynb): `ARM="6_nadijepa_l2"`, `DATASET_MODE="pusht10k"`, `MAX_EPOCHS=3` |
+| `✅ 6_nadijepa_l2 (6.0%)`<br>`✅ 1b_varclip_s3_l2 (0.0%)` | *(opt)* | **Push-T 10k E2E Pilot** | `6_nadijepa_l2`, `1b_varclip_s3_l2` | `3 ep` (~8h) | [`pusht10k_e2e.ipynb`](../notebooks/kaggle/test/pusht10k_e2e.ipynb): `ARM="6_nadijepa_l2"` / `"1b_varclip_s3_l2"`, `DATASET_MODE="pusht10k"`, `MAX_EPOCHS=3` |
 
 ### B. Stages 1 & 2 — Full Paper Matrix (`fourroom_full` 1M & `pusht_full` 18.5k eps on Colab `L4`/`A100` `bf16-mixed`)
 

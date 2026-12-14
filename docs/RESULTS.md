@@ -4,7 +4,7 @@
 >
 > All reproduced runs use the locked [uv.lock](../uv.lock) environment (`torch==2.7.1`, `gymnasium==1.2.3`, `pymunk==7.4.0`, `pygame==2.6.1`, `opencv-python-headless==5.1.0.95`, `transformers==5.25.1`). See [EXPERIMENT_LOG.md](EXPERIMENT_LOG.md) for chronological history and [AUDIT_AND_FIXES.md](AUDIT_AND_FIXES.md) for forensic notes.
 >
-> **Status (2026-12-14) — Post-§11.2/§11.3 FourRoom-Mini Head-to-Head (`44.0%` vs. `40.0%`) is a statistical null; pre-fix v3 `62.0%` remains provisional.** The completed post-fix NadiJEPA L=2 (`44.0%`, `22/50`) and stride-3 VarClip control (`40.0%`, `20/50`) runs under `outputs/kaggle/fourroom/` show no detectable success-rate difference (McNemar exact `p = 0.824`, bootstrap 95% CI `[-14, +22] pts`), and NadiJEPA's total compute is slightly higher (`173.2` vs. `153.3 TFLOPs/ep`) primarily because `level1.horizon` differs (`4` vs. `3`). Local router forensics show the router is genuinely turn-selective (`AUC = 0.665`; `T/S = 1.245` vs. rate-matched random `0.993 ± 0.043`), but `tau = 0.0765` sits below the straight-motion score median (`0.0856`), saturating the `dt = 2` cooldown floor (`72.8%`). Meanwhile, the earlier v3 `62.0%` (`47982c2`, `mean_dt = 3.984`) remains pre-fix / horizon-confounded, and the v2 archive lives under `outputs/archive_v1_v2/`. See §4.4 and [AUDIT_AND_FIXES.md](AUDIT_AND_FIXES.md) §11.12.
+> **Status (2026-12-14) — Post-§11.2/§11.3 FourRoom-Mini Head-to-Head (`44.0%` vs. `40.0%`) is a statistical null; pre-fix v3 `62.0%` remains provisional.** The completed post-fix NadiJEPA L=2 (`44.0%`, `22/50`) and stride-3 VarClip control (`40.0%`, `20/50`) runs under `outputs/kaggle/fourroom/` show no detectable success-rate difference (McNemar exact `p = 0.824`, bootstrap 95% CI `[-14, +22] pts`), and NadiJEPA's total compute is slightly higher (`173.2` vs. `153.3 TFLOPs/ep`) primarily because `level1.horizon` differs (`4` vs. `3`). Local router forensics show the router is genuinely turn-selective (`AUC = 0.665`; `T/S = 1.245` vs. rate-matched random `0.993 ± 0.043`), but `tau = 0.0765` sits below the straight-motion score median (`0.0856`), saturating the `dt = 2` cooldown floor (`72.8%`). Meanwhile, the earlier v3 `62.0%` (`47982c2`, `mean_dt = 3.984`) remains pre-fix / horizon-confounded, and the v2 archive lives under `outputs/archive_v1_v2/`. Completed `eval_extended` sweeps (`r=0.75`: `36.0%` / `167.3 TF/ep`; `VarClip s=3 rh=2`: `26.0%` / `81.9 TF/ep` with halved L1+L2 calls) close FourRoom-Mini; next step is Push-T v3 validation. See §4.4 and [AUDIT_AND_FIXES.md](AUDIT_AND_FIXES.md) §11.12.
 
 ---
 
@@ -33,6 +33,15 @@
 | `pusht_hjepa_l2` (Official `04`) | **43** | `32.0%` | 16 / 50 | `73.19` | `36.2m` (`T4`) | `39.9` | `[4, 9, 10, 14, 24, 25, 26, 29, 33, 34, 36, 37, 41, 42, 47, 48]` |
 | `pusht_hjepa_l2` (Official `04`) | **44** | `40.0%` | 20 / 50 | `76.70` | `35.1m` (`T4`) | `38.5` | `[1, 3, 7, 9, 10, 15, 19, 25, 26, 28, 29, 31, 33, 34, 36, 37, 44, 47, 48, 49]` |
 | `pushtfull_6_nadijepa_l2` (v1 `01`) | **42** | `10.0%` | 5 / 50 | `84.40` | `216.1m` (`L4`) | `605.3` | `[13, 24, 37, 41, 48]` *(3 overlap with H-JEPA seed 42)* |
+
+### 1.2 Push-T 10k Kaggle E2E Pilot (`pusht10k_e2e.ipynb`, 3 Epochs / `8,295` Steps, `T4 x2` `16-mixed`, Seed 42)
+
+| Model (`T1=16, clip_start_stride=3`) | Success Rate | Mean Steps (Succ) | Total Compute (`TFLOPs/ep`) | L1 (`Calls`, `mean_H`, `TF/ep`) | L2 (`Calls / Wake%`, `mean_H`, `TF/ep`) | `val_p1` / `val_p2` | Open-Loop NMSE | Goal Mono ($\rho$ L1/L2) | GD Cosine | `L1 post` (`ag / bk / ori` $R^2$) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Arm 1b Stride-3 (`1b_varclip_s3_l2`)** | `0.0%` (0/50) | — | `81.60` | `18.0`, `2.83`, `8.86` | `15.0 / 83.3%`, `4.80`, `72.74` | `0.0465 / 0.1219` | `0.6986` | `0.492 / 0.488` | `0.490` | `0.769 / 0.342 / -1.961` |
+| **Arm 6 NadiJEPA v3 (`6_nadijepa_l2`)** | **`6.0%`** (3/50: `[9, 13, 26]`) | `87.00` | **`55.92`** (`-31.5%`) | `18.0`, `4.52`, `21.77` | **`7.9 / 43.8%`**, `4.44`, **`34.15`** (`-53.1%`) | **`0.0307 / 0.0898`** | **`0.6122`** | **`0.573 / 0.530`** | **`0.727`** | **`0.852 / 0.614 / -0.536`** |
+
+*(NadiJEPA v3 `pusht10k` router telemetry: `tau2 = 0.0883`, `F_l2 = 0.388`, `mean_dt = 2.50`, `dt1 = 0.0%`, `dt_2_to_5 = 94.9%`, `dt >= 10 = 0.0%`, `contact_alignment` `onset = 0.440` vs `background = 0.351` [`1.25×`], `90.4%` post-init L2 wakeups router-driven, `erank = 43.2`, `d_std = 0.95`. Both runs trained only 3 epochs / `8,295` steps [~18% of the 9-epoch `pusht_full` schedule].)*
 
 ---
 
@@ -93,10 +102,12 @@
 | `eval/12` | **Arm 1a: Official Flat LeWM (L=1)** | Official pretrained ckpt | 42–44 | *TBD* | *TBD* | N/A | — |
 | `test` | **Arm 1b: VarClip Control s=2 (L=2) *(FourRoom-Mini 250k)*** | `T1=16, s=2`, 7 ep (`6,503` steps, v3 `BN+refresh`, `RoPE`, `rh=1, L1_h=2, L2 ns=100`; `outputs/archive_v1_v2/`) | **42** | **`30.0`** (15/50) | **`146.06`** *(L1: `42.0×0.319=13.4`, L2: `38.0×3.491=132.7`; `90.5%` L2 wake)* | Fixed `0.50 / 2.00` | — |
 | `test` | **Arm 1b: VarClip Control s=3 (L=2) *(FourRoom-Mini 250k)*** | `T1=16, s=2` *(E2E)*, eval `s2=3`, 7 ep (`6,503` steps, `rh=1, L1_h=3, L2 ns=100`; `outputs/kaggle/fourroom/`) | **42** | **`40.0`** (20/50) | **`153.35`** *(L1: `42.0×0.660=27.7`, L2: `38.0×3.306=125.6`; `90.5%` L2 wake)* | Fixed `0.333 / 3.00` | — |
+| `eval` | **Arm 1b: VarClip s=3 `rh=2, L1_h=4`** | Eval-only on above ckpt (`receding_horizon=2, L1_h=4`, throttles L1+L2 to 22/19 calls) | **42** | **`26.0`** (13/50) | **`81.89`** *(L1: `22.0×1.085=23.9`, L2: `19.0×3.054=58.0`)* | Fixed `0.333 / 3.00` | — |
 | `03` | **Arm 1b: VarClip Control (L=2) *(FourRoom-Full 1M)*** | Pending (v3 `BN+refresh`, Kaggle `T4 x2`) | 42–44 | *TBD* | *TBD* | Fixed `0.50 / 2.00` | — |
 | `01` | **Arm 6: NadiJEPA (L=2) — v2 *(FourRoom-Mini 250k)*** | `T1=16, s=2`, 7 ep (`6,503` steps, `CosineRouter` + `BN`; `outputs/archive_v1_v2/`) | **42** | **`24.0`** (12/50) | `399.5` *(L1: `42.0×1.084=45.6`, L2: `40.2×8.800=354.0`; `95.8%` L2 wake)* | `0.588 / 1.63` *(`80.1% dt=1`, `tau=0.25`)* | `0.601 vs 0.586` *(mild sensitivity)* |
 | `test` | **Arm 6: NadiJEPA (L=2) — v3 *(FourRoom-Mini 250k, pre-fix, provisional)*** | `T1=16, s=2` *(notebook `clip_start_stride=2` override; YAML default `3`)*, 7 ep (`6,503` steps, `BN+refresh` + `MomentumSurprise` + `min_dt=2` + 4-DOF + `sched_slack=1`; pre-§11.2 calibration, `mean_dt=3.98`, `ratio_weight=0.15`, `recalibrate_epoch=1`) | **42** | **`62.0`** (31/50) | **`166.35`** *(L1: `42.0×1.949=81.9`, L2: `17.5×4.833=84.5`; `41.6%` L2 wake, `76.0%` router)* | **`0.234 / 3.98`** *(`0.0% dt=1`, `sel=1.77×`, `mov_dt=3.87`, `tau=0.095`)* | `0.290 vs 0.226` *(mild sensitivity, not immunity)* |
 | `test` | **Arm 6: NadiJEPA (L=2) — v3 post-fix *(FourRoom-Mini 250k)*** | Current `main` (post-§11.2/§11.3: post-debounce `tau`, `ratio_weight=0.0`, `recalibrate_epoch=null`, `L1_h=4`; `outputs/kaggle/fourroom/`) | **42** | **`44.0`** (22/50) | **`173.21`** *(L1: `42.0×1.868=78.4`, L2: `19.0×4.983=94.8`; `45.3%` L2 wake)* | **`0.348 / 2.83`** *(`0.0% dt=1`, `72.8% dt=2` floor, `sel=1.245×`, `AUC=0.665`, `tau=0.0765`)* | `0.439 vs 0.330` *(mild sensitivity)* |
+| `eval` | **Arm 6: NadiJEPA `r=0.75` (`L1_h=4`)** | Eval-only on above ckpt (`threshold_multiplier=0.75`, `eval_tau=0.0918`) | **42** | **`36.0`** (18/50) | **`167.29`** *(L1: `42.0×2.458=103.2`, L2: `17.1×3.755=64.1`; `40.6%` L2 wake)* | `eval_tau=0.0918` *(base X-Ray `0.348 / 2.83`)* | — |
 | `eval` | **Arm 6 v3 (pre-fix ckpt) — capped-horizon control** | Zero-training eval: `nadi_plan.h_cap=6` + `hierarchical_plan_config.level2.horizon=6` (`~120` env-step reach) | 42 | *TBD (pending)* | *TBD* | *TBD* | *TBD* |
 | `eval` | **Arm 1b — extended-horizon control** | Zero-training eval: `hierarchical_plan_config.level2.horizon=24` (`~240` env-step reach) | 42 | *TBD (pending)* | *TBD* | Fixed `0.50 / 2.00` | *TBD* |
 | `01` | **Arm 6: NadiJEPA (L=2) — v3 *(FourRoom-Full 1M)*** | Pending (`BN+refresh` + angular `MomentumSurprise` + `min_dt=2` + 4-DOF pooler + `sched_slack=1`) | 42–44 | *TBD* | *TBD* | *TBD* | *TBD* |
@@ -141,23 +152,27 @@
 
 *(Wakeup breakdown for NadiJEPA v3: `router = 75 (55%)`, `sched = 32 (24%)`, `surprise = 29 (21%)`. At matched `H_2 = 10`, NadiJEPA's `mean_dt = 3.40` reaches `170` raw steps vs. Fixed-Stride's `100` raw steps at less than half the L2 replanning calls.)*
 
-### 4.4 Post-§11.2/§11.3 FourRoom-Mini Head-to-Head (`6_nadijepa_l2` vs. `1b_varclip_s3_l2`, Seed 42) & Local Router Forensics
+### 4.4 Post-§11.2/§11.3 FourRoom-Mini Head-to-Head (`6_nadijepa_l2` vs. `1b_varclip_s3_l2`, Seed 42), Budget/Rate Sweeps & Local Forensics
 
-> **Verdict (2026-12-14):** Treat FourRoom-Mini as a **null result on planning accuracy** (`44.0%` vs. `40.0%`, `p = 0.824`). Do **not** chase this 4-pt difference with additional seeds (~2,400 tasks/arm required for 80% power). Next Kaggle evals match `level1.horizon = 4` across arms and test whether relieving `dt = 2` floor saturation (`threshold_multiplier = 0.75` or `target_ratio = 4.5`) yields an efficiency/allocation win.
+> **Verdict (2026-12-14):** Treat FourRoom-Mini as a **null result on both planning accuracy and net compute efficiency**. At matched `42` L1 calls/ep, NadiJEPA (`44.0%`, `173.2 TFLOPs/ep`, `393.7 TF/success`) is statistically indistinguishable from stride-3 VarClip (`40.0%`, `153.3 TFLOPs/ep`, `383.4 TF/success`; McNemar `p = 0.824`, 95% CI `[-14, +22] pts`). Furthermore, the completed `eval_extended` sweeps show: (1) `VarClip rh=2` (`26.0%`, `81.9 TFLOPs/ep`, `315.0 TF/success`) throttled **both L1 and L2** (`22` L1 calls/ep, 10-step open-loop blocks) rather than isolating L2 wakeups; (2) `NadiJEPA r=0.75` (`36.0%`, `167.3 TFLOPs/ep`, `464.7 TF/success`) raised `eval_tau` (`0.0765 → 0.0918`), **but shifted compute into longer-horizon L1 planning** (`L1 mean_h 4.43 → 5.11`, `L1 TFLOPs 78.4 → 103.2`) while `sched`+`surprise` kept L2 calls at `17.1/ep`. Skip further FourRoom-Mini sweeps (`rh=3`, `r=1.20`, `tr45`) and validate **Push-T v3** next (`pusht10k_e2e.ipynb`).
 
 - **Paired 50-Task Outcomes (`outputs/kaggle/fourroom/`):**
-  - `both = 11`, `NadiJEPA-only = 11`, `control_s3-only = 9`, `neither = 19` → **McNemar exact `p = 0.824`** (two-sided), bootstrap 95% CI on success difference **`[-14, +22] pts`** (`mean steps`: `191.5` vs. `189.3`).
-- **Compute & `level1.horizon` Decomposition (`planning_compute.json`):**
+  - `NadiJEPA r=1.00` (22/50) vs. `VarClip s=3 rh=1` (20/50): `both=11, NadiJEPA-only=11, control_s3-only=9, neither=19` → **McNemar `p = 0.824`**, 95% CI `[-14, +22] pts`.
+  - `NadiJEPA r=1.00` (22/50) vs. `VarClip s=3 rh=2` (13/50): `both=6, A_only=16, B_only=7, neither=21` → **McNemar `p = 0.093`**, 95% CI `[+0, +36] pts` *(note: `2×` total compute & `42` vs `22` L1 calls/ep)*.
+  - `NadiJEPA r=0.75` (18/50) vs. `NadiJEPA r=1.00` (22/50): `both=13, A_only=5, B_only=9, neither=23` → **McNemar `p = 0.424`**, 95% CI `[-22, +6] pts`.
+  - `NadiJEPA r=0.75` (18/50) vs. `VarClip s=3 rh=2` (13/50): `both=5, A_only=13, B_only=8, neither=24` → **McNemar `p = 0.383`**, 95% CI `[-8, +28] pts`.
+- **Compute & `level1.horizon` Decomposition across All 4 Runs (`planning_compute.json`):**
 
-  | Metric | Arm 1b: VarClip `s=3` (`1b_varclip_s3_l2`) | Arm 6: NadiJEPA Post-Fix (`6_nadijepa_l2`) | Notes |
-  | :--- | :---: | :---: | :--- |
-  | **50-Task Planning Success** | `40.0%` (`20 / 50`) | `44.0%` (`22 / 50`) | Statistical null (`p = 0.824`) |
-  | **L2 Calls / Ep (`mean_H` / `mean_iters`)** | `38.0 / ep` (`6.61` / `39.1`) | **`19.0 / ep`** (`8.19` / `40.8`) | NadiJEPA halves L2 wakeups |
-  | **L2 Planner Compute / Ep** | `125.62 TFLOPs` | **`94.77 TFLOPs`** | `-24.6%` L2 compute |
-  | **L1 Calls / Ep (`mean_H` / `mean_iters`)** | `42.0 / ep` (`2.88` / `39.9`, `L1_h=3`) | `42.0 / ep` (`4.43` / `45.5`, `L1_h=4`) | **Config asymmetry (`L1_h=3` vs `4`)** |
-  | **L1 Planner Compute / Ep** | **`27.73 TFLOPs`** | `78.44 TFLOPs` | `2.83×` heavier L1 per task |
-  | **Total TFLOPs / Ep (`TFLOPs / Success`)** | **`153.35`** (`383.4`) | `173.21` (`393.7`) | Net `+13.0%` total compute on NadiJEPA |
-  | **X-Ray (`L1/L2 xy R²`, `NMSE`, `GD cos`)** | `0.960 / 0.956`, `0.141`, `0.584` | `0.937 / 0.900`, `0.139`, **`0.659`** | Higher GD action alignment (`+0.075`) |
+  | Metric | `VarClip s=3 rh=2` (`L1_h=4`) | `VarClip s=3 rh=1` (`L1_h=3`) | `NadiJEPA r=0.75` (`L1_h=4`) | `NadiJEPA r=1.00` (`L1_h=4`) |
+  | :--- | :---: | :---: | :---: | :---: |
+  | **50-Task Planning Success** | `26.0%` (`13 / 50`) | `40.0%` (`20 / 50`) | `36.0%` (`18 / 50`) | **`44.0%`** (`22 / 50`) |
+  | **Mean Steps (Success)** | `196.1` | `189.3` | **`181.7`** | `191.5` |
+  | **L2 Calls / Ep (`mean_H`)** | `19.0` (`6.37`) | `38.0` (`6.61`) | **`17.1`** (`6.76`) | `19.0` (`8.19`) |
+  | **L1 Calls / Ep (`mean_H`)** | `22.0` (`3.73`) | `42.0` (`2.88`) | `42.0` (`5.11`) | `42.0` (`4.43`) |
+  | **L1 / L2 / Total TFLOPs/ep** | `23.9 / 58.0 /` **`81.9`** | `27.7 / 125.6 /` **`153.3`** | `103.2 / 64.1 / 167.3` | `78.4 / 94.8 / 173.2` |
+  | **TFLOPs / Success** | **`315.0`** | `383.4` | `464.7` | `393.7` |
+  | **L2 Wake Reasons** | Fixed (`rh=2`) | Fixed (`rh=1`) | `router: 564, sched: 91, surp: 83, combo: 65, init: 50` | `router: 687, sched: 68, surp: 74, combo: 72, init: 50` |
+  | **X-Ray (`L1/L2 xy R²`, `NMSE`, `GD cos`)** | `0.960 / 0.956`, `0.141`, `0.584` | `0.960 / 0.956`, `0.141`, `0.584` | `0.937 / 0.900`, `0.139`, **`0.659`** | `0.937 / 0.900`, `0.139`, **`0.659`** |
 
 - **Local Router Forensics (`scripts/probe_latents.py` on M4 Pro MPS, 40 episodes of `fourroom_tp35_d1_val.h5`):**
   - **Genuine turn selectivity:** `score_turn_vs_straight_auc = 0.6651` (`turn_score_mean = 0.1273`, median `0.1106` vs. `straight_score_mean = 0.0963`, median `0.0856`), `speed_score_spearman = +0.3671`, `score_pause_vs_moving_auc = 0.3026` (`pause_score_mean = 0.0765`, median `0.0679` vs. `moving_score_mean = 0.1038`, median `0.0920`), `score_stop_start_vs_straight_auc = 0.3962`.
