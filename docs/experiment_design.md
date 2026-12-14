@@ -45,7 +45,7 @@ flowchart TD
 | **RQ2** | **Asynchronous Compute Savings & Test-Time Slider:** Does event-triggered wakeup cut upper-level compute without losing accuracy, and trade compute smoothly at inference? | **Zero extra training on `6_nadijepa_l2`:**<br>• **Cascading Default (`r=1.0`)** (`6_nadijepa_l2`)<br>• **Every-Step Replan** (`5_every_step_replan_l2` / `RUN_EVERY_STEP_REPLAN=True`)<br>• **Threshold Slider** (`SLIDER_SWEEP=(0.75, 1.20)` -> `mean_dt ∈ {4.0, 3.0, 2.5}`) | • Retains `≥ 95%` of `5_every_step_replan_l2`'s SR at `~40–60%` vs `100%` L2 wakeups<br>• Total & L2 `TFLOPs/ep` + `wake_reasons`<br>• Monotonic compute–accuracy slider curve | • [`fourroom_eval.ipynb`](../notebooks/colab/fourroom/fourroom_eval.ipynb)<br>• [`pusht_eval.ipynb`](../notebooks/colab/pusht/pusht_eval.ipynb) |
 | **RQ3** | **Recursive U-Net Mechanism Ablations:** Which architectural feedbacks drive NadiJEPA's gains? | **Trained on FourRoom (`1M`, seed `42`):**<br>• **Full NadiJEPA** (`6_nadijepa_l2`)<br>• **No Top-Down AdaLN** (`2_no_adaln_l2`, `use_topdown_adaln=false`)<br>• **Pointwise-Only L2** (`4_pointwise_only_l2`, `use_chunk_context_residual=false`) | • **No-AdaLN:** isolates slow-to-fast AdaLN modulation at Level 1<br>• **Pointwise-Only:** isolates intra-chunk `H_chk` context residual at Level 2 | • [`fourroom_train.ipynb`](../notebooks/colab/fourroom/fourroom_train.ipynb) → [`fourroom_eval.ipynb`](../notebooks/colab/fourroom/fourroom_eval.ipynb) |
 
-*(Optional appendix checks already implemented in code & selectable via `ARM`: **`4b_uncalibrated_l2`** [disables EMA calibration at fixed angular `tau=0.20`], **`3_no_dechunk_loss_l2`** [`dechunk_weight=0.0`], and **`6_nadijepa_l3` / `1b_varclip_l3` / `1a_baseline_l3`** [3-level depth case study]. Visual AntMaze and OGBench Cube are out of scope for this study.)*
+*(Optional appendix & generalization checks already implemented in code & selectable via `ARM`: **`4b_uncalibrated_l2`** [disables EMA calibration at fixed angular `tau=0.20`], **`3_no_dechunk_loss_l2`** [`dechunk_weight=0.0`], **`6_nadijepa_l3` / `1b_varclip_l3` / `1a_baseline_l3`** [3-level depth case study], and optional **Visual AntMaze** / **OGBench Cube** generalization runs via `notebooks/colab/ant/` & `notebooks/colab/cube/`.)*
 
 ---
 
@@ -85,7 +85,7 @@ flowchart TD
 
 ---
 
-## 4. Notebook Directory Guide (6 Consolidated Notebooks)
+## 4. Notebook Directory Guide (10 Consolidated Notebooks)
 
 Generated deterministically by [`scripts/generate_notebooks.py`](../scripts/generate_notebooks.py) and backed by [`scripts/notebook_runner.py`](../scripts/notebook_runner.py):
 
@@ -97,6 +97,10 @@ Generated deterministically by [`scripts/generate_notebooks.py`](../scripts/gene
 | [`fourroom_eval.ipynb`](../notebooks/colab/fourroom/fourroom_eval.ipynb) | Colab `L4`/`T4` (FP32 eval) | Parameterized FourRoom evaluator (`mode="eval"`, `RUN_EVERY_STEP_REPLAN`, `SLIDER_SWEEP`, detailed Compute/X-Ray report) | **Stages 1 & 2** Full FourRoom eval (`1a`, trained, RQ2, horizon controls) |
 | [`pusht_train.ipynb`](../notebooks/colab/pusht/pusht_train.ipynb) | Colab `L4`/`A100` (`bf16-mixed`) | Parameterized Push-T trainer (`mode="train"`, Drive resume + Tier A/B gate) | **Stages 1 & 2** Full Push-T (`18.5k` eps) training |
 | [`pusht_eval.ipynb`](../notebooks/colab/pusht/pusht_eval.ipynb) | Colab `L4`/`T4` (FP32 eval) | Parameterized Push-T evaluator (`mode="eval"`, `RUN_EVERY_STEP_REPLAN`, `SLIDER_SWEEP`, detailed Compute/X-Ray report) | **Stages 1 & 2** Full Push-T eval (`1a`, trained, RQ2) |
+| [`ant_train.ipynb`](../notebooks/colab/ant/ant_train.ipynb) | Colab `L4`/`A100` (`bf16-mixed`) | Parameterized Visual AntMaze trainer (`mode="train"`, `ant_full` 25k eps / `ant_mini`, `FusionEncoder`) | Optional Visual AntMaze generalization training |
+| [`ant_eval.ipynb`](../notebooks/colab/ant/ant_eval.ipynb) | Colab `L4`/`T4` (FP32 + `egl`) | Parameterized Visual AntMaze evaluator (`mode="eval"`, `--skip-train-h5`, `1a`, RQ2, detailed Compute/X-Ray report) | Optional Visual AntMaze generalization eval |
+| [`cube_train.ipynb`](../notebooks/colab/cube/cube_train.ipynb) | Colab `L4`/`A100` (`bf16-mixed`) | Parameterized OGBench Cube trainer (`mode="train"`, `cube_full` 9.8k train eps / `cube_mini`) | Optional OGBench Cube generalization training |
+| [`cube_eval.ipynb`](../notebooks/colab/cube/cube_eval.ipynb) | Colab `L4`/`T4` (FP32 + `egl`) | Parameterized OGBench Cube evaluator (`mode="eval"`, `1a`, RQ2, detailed Compute/X-Ray report) | Optional OGBench Cube generalization eval |
 
 ---
 

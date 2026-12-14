@@ -917,6 +917,9 @@ def run_probe_latents(
         ep_offs = f["ep_offset"][:]
         actions_all = f["action"][:]
         proprio_all = f["proprio"][:] if "proprio" in f else None
+        if proprio_all is None and "qpos" in f and "qvel" in f:
+            proprio_all = np.concatenate([f["qpos"][:, 2:], f["qvel"][:]], axis=-1)
+        obs_all = f["observation"][:] if "observation" in f else None
         state_all = f["state"][:] if "state" in f else (f["xy"][:] if "xy" in f else None)
         xy_all = f["xy"][:] if "xy" in f else None
         distractor0_xy_all = f["distractor0_xy"][:] if "distractor0_xy" in f else None
@@ -956,6 +959,11 @@ def run_probe_latents(
             ep_actions_emb.append(a_emb)
             ep_feats.append(feats)
 
+            obs_l1 = (
+                obs_all[off : off + n_l1 * frameskip : frameskip].astype(np.float32)
+                if obs_all is not None
+                else None
+            )
             if state_all is not None:
                 st_l1 = state_all[off : off + n_l1 * frameskip : frameskip].astype(np.float32)
                 ep_states.append(st_l1)
@@ -964,6 +972,15 @@ def run_probe_latents(
                     ep_targets.setdefault("agent_xy", []).append(st_l1[:, 0:2])
                     ep_targets.setdefault("block_xy", []).append(st_l1[:, 2:4])
                     ep_targets.setdefault("agent_vel", []).append(st_l1[:, 5:7])
+            elif obs_l1 is not None and obs_l1.shape[-1] >= 28:
+                # OGBench Cube observation layout: effector_pos [12:15], block_pos [19:22], block_ori [22:28]
+                eff_pos = obs_l1[:, 12:15]
+                blk_pos = obs_l1[:, 19:22]
+                ep_states.append(np.concatenate([eff_pos, blk_pos], axis=-1))
+                ep_targets.setdefault("effector_pos", []).append(eff_pos)
+                ep_targets.setdefault("block_pos", []).append(blk_pos)
+                if block_ori_all is None:
+                    ep_targets.setdefault("block_ori", []).append(obs_l1[:, 22:28])
             else:
                 ep_states.append(np.zeros((n_l1, 2), dtype=np.float32))
 

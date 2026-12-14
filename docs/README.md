@@ -35,7 +35,10 @@ cd h_jepa
 uv run python main_hjepa.py --config-name pusht_nadijepa_l2 seed=42
 ```
 
-For zero-setup GPU experimentation (**6 consolidated parameterized notebooks** backed by `scripts/notebook_runner.py`, see [experiment_design.md](experiment_design.md#4-notebook-directory-guide-6-consolidated-notebooks)):
+For zero-setup GPU experimentation (**10 consolidated parameterized notebooks** backed by `scripts/notebook_runner.py`, see [experiment_design.md](experiment_design.md#4-notebook-directory-guide-10-consolidated-notebooks)):
 - **Kaggle `T4 x2` (`16-mixed`) Stage 0 Mini & E2E Tests (`notebooks/kaggle/test/`):** [`fourroom_mini_e2e.ipynb`](../notebooks/kaggle/test/fourroom_mini_e2e.ipynb) (`fourroom_mini` `250k`) and [`pusht10k_e2e.ipynb`](../notebooks/kaggle/test/pusht10k_e2e.ipynb) (`Hanifanrn/pusht-10k`) run `Train → Eval → X-Ray → Zip` in one commit.
-- **Google Colab (`L4` / `A100` `bf16-mixed` + Drive) Official Full FourRoom (`notebooks/colab/fourroom/`):** [`fourroom_train.ipynb`](../notebooks/colab/fourroom/fourroom_train.ipynb) trains any FourRoom `ARM` (`1M` transitions) in `bf16-mixed` parity with Official H-JEPA + Tier A/B gate; [`fourroom_eval.ipynb`](../notebooks/colab/fourroom/fourroom_eval.ipynb) runs 50-task FP32 eval, detailed compute/X-Ray reporting, RQ2 sweeps, and `1a` anchors.
-- **Google Colab (`L4` / `A100` `bf16-mixed` + Drive) Official Full Push-T (`notebooks/colab/pusht/`):** [`pusht_train.ipynb`](../notebooks/colab/pusht/pusht_train.ipynb) trains any Push-T `ARM` with Drive resume + diagnostics; [`pusht_eval.ipynb`](../notebooks/colab/pusht/pusht_eval.ipynb) runs eval, RQ2 sweeps, `1a` anchors, and detailed Compute/X-Ray reporting.
+- **Google Colab (`L4` / `A100` `bf16-mixed` + Drive) Full Runs (`notebooks/colab/`):**
+  - **FourRoom Distractors:** [`fourroom_train.ipynb`](../notebooks/colab/fourroom/fourroom_train.ipynb) → [`fourroom_eval.ipynb`](../notebooks/colab/fourroom/fourroom_eval.ipynb)
+  - **Push-T:** [`pusht_train.ipynb`](../notebooks/colab/pusht/pusht_train.ipynb) → [`pusht_eval.ipynb`](../notebooks/colab/pusht/pusht_eval.ipynb)
+  - **Visual AntMaze:** [`ant_train.ipynb`](../notebooks/colab/ant/ant_train.ipynb) → [`ant_eval.ipynb`](../notebooks/colab/ant/ant_eval.ipynb)
+  - **OGBench Cube:** [`cube_train.ipynb`](../notebooks/colab/cube/cube_train.ipynb) → [`cube_eval.ipynb`](../notebooks/colab/cube/cube_eval.ipynb)

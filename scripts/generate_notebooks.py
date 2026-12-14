@@ -1,13 +1,15 @@
-"""Deterministically generate the 6 consolidated NadiJEPA notebooks:
-- 4 Google Colab (`L4`/`A100` `bf16-mixed` + Drive) split Train & Eval notebooks:
+"""Deterministically generate the 10 consolidated NadiJEPA notebooks:
+- 8 Google Colab (`L4`/`A100` `bf16-mixed` + Drive) split Train & Eval notebooks:
   - `notebooks/colab/fourroom/fourroom_train.ipynb` & `fourroom_eval.ipynb` (FourRoom full 1M paper runs)
   - `notebooks/colab/pusht/pusht_train.ipynb` & `pusht_eval.ipynb` (Push-T full 18.5k paper runs)
+  - `notebooks/colab/ant/ant_train.ipynb` & `ant_eval.ipynb` (Visual AntMaze 25k eps paper runs)
+  - `notebooks/colab/cube/cube_train.ipynb` & `cube_eval.ipynb` (OGBench Cube 9.8k eps paper runs)
 - 2 Kaggle (`T4 x2`) end-to-end mini/pilot test notebooks under `notebooks/kaggle/test/`:
   - `notebooks/kaggle/test/fourroom_mini_e2e.ipynb` (`fourroom_mini` 250k Stage-0 gate)
   - `notebooks/kaggle/test/pusht10k_e2e.ipynb` (`pusht10k` pilot test)
 
 Usage:
-    python scripts/generate_notebooks.py           # Generate all 6 notebooks & prune stale files
+    python scripts/generate_notebooks.py           # Generate all 10 notebooks & prune stale files
     python scripts/generate_notebooks.py --check   # Verify checked-in notebooks match generator output
 """
 
@@ -70,6 +72,32 @@ COLAB_SPECS: tuple[dict[str, str], ...] = (
         "session_hint": "e.g. MAX_SESSION_EPOCHS = 2 for ~6.4h L4 chunks in bf16-mixed",
         "download_desc": "Download public Push-T dataset & 50-task eval trajectories",
         "download_val_desc": "Download Push-T val HDF5 & 50-task eval trajectories (`--skip-train-h5` automatic)",
+    },
+    {
+        "env": "ant",
+        "env_label": "Visual AntMaze",
+        "train_filename": "ant_train.ipynb",
+        "eval_filename": "ant_eval.ipynb",
+        "dataset_mode": "ant_full",
+        "dataset_options": '"ant_full" (25k eps, paper parity) | "ant_mini" (250k transitions fast A/B)',
+        "epochs_comment": '"auto" (5 for AntMaze) | int (e.g. 1 for a quick smoke test)',
+        "extra_override_example": 'e.g. ("nadi_plan.h_cap=8",) or ("hierarchical_plan_config.level2.horizon=14",)',
+        "session_hint": "e.g. MAX_SESSION_EPOCHS = 2 on L4 in exact paper bf16-mixed precision",
+        "download_desc": "Download official Visual AntMaze dataset & 50-task eval trajectories",
+        "download_val_desc": "Download Visual AntMaze val HDF5 & 50-task eval trajectories (`--skip-train-h5` automatic)",
+    },
+    {
+        "env": "cube",
+        "env_label": "OGBench Cube",
+        "train_filename": "cube_train.ipynb",
+        "eval_filename": "cube_eval.ipynb",
+        "dataset_mode": "cube_full",
+        "dataset_options": '"cube_full" (9,800 train / 200 val eps, paper parity) | "cube_mini" (250k transitions fast A/B)',
+        "epochs_comment": '"auto" (8 for Cube) | int (e.g. 1 for a quick smoke test)',
+        "extra_override_example": 'e.g. ("nadi_plan.h_cap=4",)',
+        "session_hint": "e.g. MAX_SESSION_EPOCHS = 2 on L4 in exact paper bf16-mixed precision",
+        "download_desc": "Download & split OGBench Cube dataset + 50-task eval trajectories",
+        "download_val_desc": "Download OGBench Cube val HDF5 & 50-task eval trajectories",
     },
 )
 
@@ -704,14 +732,14 @@ def generate_all_notebooks(*, check: bool = False) -> list[Path]:
                 obsolete_dir.rmdir()
         print(
             f"Generated {len(written)} consolidated notebooks "
-            "(4 Colab Train/Eval + 2 Kaggle Mini/E2E tests) "
+            "(8 Colab Train/Eval + 2 Kaggle Mini/E2E tests) "
             f"and removed {len(stale)} stale notebook(s)."
         )
     return [p for p, _ in targets]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate or verify all 6 consolidated NadiJEPA notebooks.")
+    parser = argparse.ArgumentParser(description="Generate or verify all 10 consolidated NadiJEPA notebooks.")
     parser.add_argument("--check", action="store_true", help="Exit non-zero if any notebook differs from generator output.")
     args = parser.parse_args()
     generate_all_notebooks(check=args.check)

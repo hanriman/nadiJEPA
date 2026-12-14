@@ -50,6 +50,8 @@ def _build_arm_specs() -> dict[str, dict[str, ArmSpec]]:
     for env, env_label, default_epochs in (
         ("pusht", "Push-T", 9),
         ("fourroom", "FourRoom Distractors", 7),
+        ("ant", "Visual AntMaze", 5),
+        ("cube", "OGBench Cube", 8),
     ):
         lewm_epochs = 10 if env == "fourroom" else default_epochs
         specs[env] = {
@@ -1023,7 +1025,11 @@ def evaluate_diagnostic_health(
 
         # 4. Linear state probing R^2
         l1_probes = ((xray.get("ridge_probes") or {}).get("level1") or {}).get("post_proj") or {}
-        pos_keys = [k for k in ("agent_xy", "block_xy", "xy") if k in l1_probes]
+        pos_keys = [
+            k
+            for k in ("agent_xy", "block_xy", "xy", "block_pos", "effector_pos")
+            if k in l1_probes
+        ]
         if pos_keys:
             r2_vals = {k: _safe_float((l1_probes[k] or {}).get("r2")) for k in pos_keys}
             primary = r2_vals[pos_keys[0]]
@@ -1183,24 +1189,41 @@ class ExperimentRunner:
                     f"Invalid DATASET_MODE={self.dataset_mode!r}; expected 'pusht_full', 'pusht10k', or 'pusht5k'."
                 )
             self.val_h5_name = "pusht_expert_val.h5"
-        else:
+        elif env == "fourroom":
             self.dataset_mode = dataset_mode or "fourroom_full"
             if self.dataset_mode not in ("fourroom_full", "fourroom_mini"):
                 raise ValueError(
                     f"Invalid DATASET_MODE={self.dataset_mode!r}; expected 'fourroom_full' or 'fourroom_mini'."
                 )
             self.val_h5_name = "fourroom_tp35_d1_val.h5"
+        elif env == "ant":
+            self.dataset_mode = dataset_mode or "ant_full"
+            if self.dataset_mode not in ("ant_full", "ant_mini"):
+                raise ValueError(
+                    f"Invalid DATASET_MODE={self.dataset_mode!r}; expected 'ant_full' or 'ant_mini'."
+                )
+            self.val_h5_name = "visual_antmaze_medium_stitch_val.h5"
+        else:
+            self.dataset_mode = dataset_mode or "cube_full"
+            if self.dataset_mode not in ("cube_full", "cube_mini"):
+                raise ValueError(
+                    f"Invalid DATASET_MODE={self.dataset_mode!r}; expected 'cube_full' or 'cube_mini'."
+                )
+            self.val_h5_name = "cube_single_expert_val.h5"
 
+        is_mini_mode = (
+            (self.env == "fourroom" and self.dataset_mode == "fourroom_mini")
+            or (self.env == "ant" and self.dataset_mode == "ant_mini")
+            or (self.env == "cube" and self.dataset_mode == "cube_mini")
+        )
         if total_transitions is not None:
             if int(total_transitions) <= 0:
                 raise ValueError(f"total_transitions must be positive, got {total_transitions!r}")
             self.total_transitions: int | None = int(total_transitions)
             self._custom_total_transitions = not (
-                self.env == "fourroom"
-                and self.dataset_mode == "fourroom_mini"
-                and self.total_transitions == self.FOURROOM_MINI_TRANSITIONS
+                is_mini_mode and self.total_transitions == self.FOURROOM_MINI_TRANSITIONS
             )
-        elif self.env == "fourroom" and self.dataset_mode == "fourroom_mini":
+        elif is_mini_mode:
             self.total_transitions = self.FOURROOM_MINI_TRANSITIONS
             self._custom_total_transitions = False
         else:
@@ -1325,8 +1348,12 @@ class ExperimentRunner:
                     prefix = "pusht10k"
                 else:
                     prefix = "pushtfull"
-            else:
+            elif self.env == "fourroom":
                 prefix = "fourroommini" if self.dataset_mode == "fourroom_mini" else "fourroom"
+            elif self.env == "ant":
+                prefix = "antmini" if self.dataset_mode == "ant_mini" else "ant"
+            else:
+                prefix = "cubemini" if self.dataset_mode == "cube_mini" else "cube"
             base_name = f"{prefix}_{ckpt_arm}"
             if self._custom_total_transitions and self.total_transitions is not None:
                 base_name = f"{base_name}_n{self.total_transitions}"
@@ -1397,8 +1424,9 @@ class ExperimentRunner:
             _run(["uv", "--version"])
 
             if not os.path.exists(self.venv_py):
+                env_extra = "env" if self.env in ("ant", "cube") else "pusht"
                 _run(
-                    ["uv", "sync", "--python", "3.11", "--extra", "train", "--extra", "pusht", "--group", "dev"],
+                    ["uv", "sync", "--python", "3.11", "--extra", "train", "--extra", env_extra, "--group", "dev"],
                     cwd=self.repo_dir,
                 )
             else:
@@ -1938,6 +1966,11 @@ class ExperimentRunner:
         # NEVER set expandable_segments:True under DDP (PyTorch 2.x + NCCL deadlock trigger)
         env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
 
+        gc_key = (
+            "level1.encoder.pixel_encoder.encoder.grad_checkpointing"
+            if self.env == "ant"
+            else "level1.encoder.grad_checkpointing"
+        )
         cmd = [
             str(self.venv_py),
             "main_hjepa.py",
@@ -1952,7 +1985,7 @@ class ExperimentRunner:
             f"loader.persistent_workers={str(pers_workers).lower()}",
             f"trainer.precision={self.precision}",
             f"trainer.devices={actual_devices}" if n_gpus > 0 else "trainer.accelerator=cpu",
-            f"level1.encoder.grad_checkpointing={self.grad_checkpointing}",
+            f"{gc_key}={self.grad_checkpointing}",
             "+trainer.enable_progress_bar=false",
             "planning_eval.enabled=false",
             "final_probing_decoding_eval.enabled=false",
@@ -2159,6 +2192,8 @@ class ExperimentRunner:
             log_path = self.log_dir / f"{log_prefix}_shard0.log"
             e_env = os.environ.copy()
             e_env["HJEPA_HOME"] = str(self.data_dir)
+            if self.env in ("ant", "cube"):
+                e_env.setdefault("MUJOCO_GL", "egl")
             if n_gpus > 0:
                 e_env["CUDA_VISIBLE_DEVICES"] = "0"
             e_cmd = [
@@ -2193,6 +2228,8 @@ class ExperimentRunner:
             for shard_idx in range(num_shards):
                 s_env = os.environ.copy()
                 s_env["HJEPA_HOME"] = str(self.data_dir)
+                if self.env in ("ant", "cube"):
+                    s_env.setdefault("MUJOCO_GL", "egl")
                 s_env["CUDA_VISIBLE_DEVICES"] = str(shard_idx)
                 s_cmd = [
                     str(self.venv_py),
@@ -2243,6 +2280,8 @@ class ExperimentRunner:
             if not (eval_out_dir / "metrics.yaml").exists():
                 agg_env = os.environ.copy()
                 agg_env["HJEPA_HOME"] = str(self.data_dir)
+                if self.env in ("ant", "cube"):
+                    agg_env.setdefault("MUJOCO_GL", "egl")
                 agg_env["CUDA_VISIBLE_DEVICES"] = "0"
                 _run(
                     [

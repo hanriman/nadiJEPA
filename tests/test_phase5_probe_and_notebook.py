@@ -118,7 +118,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert not (ROOT / "notebooks" / "kaggle" / "kaggle_fourroom_nadijepa.ipynb").exists()
     assert not (ROOT / "notebooks" / "kaggle" / "fourroom").exists()
 
-    # Zero drift & zero stale files across all 6 consolidated notebooks
+    # Zero drift & zero stale files across all 10 consolidated notebooks
     generate_all_notebooks(check=True)
 
     # Shared runner module operational guardrails
@@ -206,6 +206,10 @@ def test_colab_notebook_schema_syntax_and_guardrails():
         for p in (ROOT / "notebooks" / "colab").rglob("*.ipynb")
     )
     assert actual_colab_files == [
+        "ant/ant_eval.ipynb",
+        "ant/ant_train.ipynb",
+        "cube/cube_eval.ipynb",
+        "cube/cube_train.ipynb",
         "fourroom/fourroom_eval.ipynb",
         "fourroom/fourroom_train.ipynb",
         "pusht/pusht_eval.ipynb",
@@ -215,6 +219,8 @@ def test_colab_notebook_schema_syntax_and_guardrails():
     expected_envs = [
         ("fourroom", "fourroom_full"),
         ("pusht", "pusht_full"),
+        ("ant", "ant_full"),
+        ("cube", "cube_full"),
     ]
     for colab_env, exp_ds in expected_envs:
         # 1. Colab Train notebook (9 code cells, mode="train", no full eval/xray)
@@ -597,6 +603,39 @@ def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
     assert "trainer.precision=auto" in cmd_fr_colab
     assert "data.dataset.clip_start_stride=3" in cmd_fr_colab
 
+    # 1c. Colab AntMaze & Cube full runs (FusionEncoder grad_checkpointing vs standard ProjectedEncoder)
+    r_colab_ant = ExperimentRunner(
+        platform="colab",
+        mode="train",
+        env="ant",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="ant_full",
+        work_root=tmp_path / "colab_work",
+        project_out_dir=tmp_path / "colab_drive",
+    )
+    assert r_colab_ant.data_dir.name == "hjepa_data_ant_full"
+    assert r_colab_ant.model_name == "ant_6_nadijepa_l2"
+    assert r_colab_ant.max_epochs == 5
+    cmd_ant, _ = r_colab_ant.build_train_command(n_gpus=1)
+    assert "level1.encoder.pixel_encoder.encoder.grad_checkpointing=auto" in cmd_ant
+
+    r_colab_cube = ExperimentRunner(
+        platform="colab",
+        mode="train",
+        env="cube",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        dataset_mode="cube_full",
+        work_root=tmp_path / "colab_work",
+        project_out_dir=tmp_path / "colab_drive",
+    )
+    assert r_colab_cube.data_dir.name == "hjepa_data_cube_full"
+    assert r_colab_cube.model_name == "cube_6_nadijepa_l2"
+    assert r_colab_cube.max_epochs == 8
+    cmd_cube, _ = r_colab_cube.build_train_command(n_gpus=1)
+    assert "level1.encoder.grad_checkpointing=auto" in cmd_cube
+
     # 2. Kaggle FourRoom 2-GPU DDP command & Arm 5 / Arm 1a behavior
     r_kag = ExperimentRunner(
         platform="kaggle",
@@ -759,6 +798,18 @@ def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
         ("fourroom_hjepa_varclip_l3", "fourroom"),
         ("fourroom_nadijepa_l2", "fourroom"),
         ("fourroom_nadijepa_l3", "fourroom"),
+        ("ant_hjepa_l2", "ant"),
+        ("ant_hjepa_varclip_l2", "ant"),
+        ("ant_hjepa_varclip_s3_l2", "ant"),
+        ("ant_hjepa_varclip_l3", "ant"),
+        ("ant_nadijepa_l2", "ant"),
+        ("ant_nadijepa_l3", "ant"),
+        ("cube_hjepa_l2", "cube"),
+        ("cube_hjepa_varclip_l2", "cube"),
+        ("cube_hjepa_varclip_s3_l2", "cube"),
+        ("cube_hjepa_varclip_l3", "cube"),
+        ("cube_nadijepa_l2", "cube"),
+        ("cube_nadijepa_l3", "cube"),
     ],
 )
 def test_hydra_train_configs_compose_cleanly(config_name: str, expected_env: str):
@@ -770,7 +821,10 @@ def test_hydra_train_configs_compose_cleanly(config_name: str, expected_env: str
     with initialize_config_dir(version_base=None, config_dir=cfg_dir):
         cfg = compose(config_name=config_name)
         assert cfg.env == expected_env
-        assert cfg.level1.encoder.use_mask_token is False
+        if expected_env == "ant":
+            assert cfg.level1.encoder.pixel_encoder.encoder.use_mask_token is False
+        else:
+            assert cfg.level1.encoder.use_mask_token is False
 
 
 @pytest.mark.parametrize(
@@ -788,6 +842,18 @@ def test_hydra_train_configs_compose_cleanly(config_name: str, expected_env: str
         ("fourroom_varclip_l3", "swm/FourRoomDistractors-v0"),
         ("fourroom_nadijepa_l2", "swm/FourRoomDistractors-v0"),
         ("fourroom_nadijepa_l3", "swm/FourRoomDistractors-v0"),
+        ("ant_l2", "swm/OGBAntMaze-v0"),
+        ("ant_varclip_l2", "swm/OGBAntMaze-v0"),
+        ("ant_varclip_s3_l2", "swm/OGBAntMaze-v0"),
+        ("ant_varclip_l3", "swm/OGBAntMaze-v0"),
+        ("ant_nadijepa_l2", "swm/OGBAntMaze-v0"),
+        ("ant_nadijepa_l3", "swm/OGBAntMaze-v0"),
+        ("cube_l2", "swm/OGBCube-v0"),
+        ("cube_varclip_l2", "swm/OGBCube-v0"),
+        ("cube_varclip_s3_l2", "swm/OGBCube-v0"),
+        ("cube_varclip_l3", "swm/OGBCube-v0"),
+        ("cube_nadijepa_l2", "swm/OGBCube-v0"),
+        ("cube_nadijepa_l3", "swm/OGBCube-v0"),
     ],
 )
 def test_hydra_eval_configs_compose_cleanly(config_name: str, expected_env_name: str):
@@ -813,7 +879,7 @@ def test_hydra_eval_configs_compose_cleanly(config_name: str, expected_env_name:
                 assert int(loaded.solver.solvers.level2.num_samples) == 100
             else:
                 assert int(loaded.solver.solvers.level3.num_samples) == 100
-                if config_name.startswith("fourroom_"):
+                if config_name.startswith(("fourroom_", "ant_", "cube_")):
                     assert int(loaded.solver.solvers.level2.num_samples) == 100
         if config_name == "pusht_l2":
             assert int(loaded.solver.solvers.level2.num_samples) == 400
@@ -842,6 +908,14 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
             "fourroom_hjepa_varclip_l3",
             "fourroom_nadijepa_l2",
             "fourroom_nadijepa_l3",
+            "ant_hjepa_varclip_l2",
+            "ant_hjepa_varclip_l3",
+            "ant_nadijepa_l2",
+            "ant_nadijepa_l3",
+            "cube_hjepa_varclip_l2",
+            "cube_hjepa_varclip_l3",
+            "cube_nadijepa_l2",
+            "cube_nadijepa_l3",
         ):
             cfg = compose(config_name=name)
             assert float(cfg.optimizer.warmup_ratio) == pytest.approx(0.01)
@@ -850,7 +924,10 @@ def test_arm1b_and_nadijepa_train_configs_aligned():
             assert cfg.level1.predictor.use_rope is True
             assert cfg.level2.predictor.use_rope is True
             assert float(cfg.level2.lr) == pytest.approx(1.5e-5)
-            assert cfg.level1.encoder.projector.norm == "batchnorm"
+            if name.startswith("ant_"):
+                assert cfg.level1.encoder.pixel_encoder.projector.norm == "batchnorm"
+            else:
+                assert cfg.level1.encoder.projector.norm == "batchnorm"
             assert cfg.level1.predictor.projector.norm == "batchnorm"
             assert cfg.level2.predictor.projector.norm == "batchnorm"
             if int(cfg.num_levels) >= 3:
@@ -1099,6 +1176,77 @@ def test_probe_latents_fourroom_distractors_teleport_immunity(tmp_path: Path):
     assert "dt1_fraction" in report["nadijepa_boundaries"]["levels"]["level2"]
 
 
+def test_probe_latents_antmaze_proprio_and_cube_observation(tmp_path: Path):
+    """Verify probe_latents handles AntMaze qpos[:,2:]+qvel merge and Cube observation targets."""
+    from hjepa_utils import create_world_model
+    from scripts.probe_latents import run_probe_latents
+
+    torch.manual_seed(0)
+    n_eps, steps_per_ep = 4, 25
+    total = n_eps * steps_per_ep
+    lengths = [steps_per_ep] * n_eps
+    offsets = np.cumsum([0] + lengths[:-1], dtype=np.int64)
+    img_size = 32
+    pixels = np.random.randint(0, 255, size=(total, img_size, img_size, 3), dtype=np.uint8)
+    actions = np.random.randn(total, 2).astype(np.float32)
+
+    # 1. AntMaze HDF5 without explicit 'proprio' column (has qpos + qvel + xy)
+    ant_h5 = tmp_path / "ant_val.h5"
+    with h5py.File(ant_h5, "w") as f:
+        f.create_dataset("ep_len", data=np.asarray(lengths, dtype=np.int64))
+        f.create_dataset("ep_offset", data=offsets)
+        f.create_dataset("pixels", data=pixels, chunks=(1, img_size, img_size, 3))
+        f.create_dataset("action", data=actions)
+        f.create_dataset("xy", data=np.random.randn(total, 2).astype(np.float32))
+        f.create_dataset("qpos", data=np.random.randn(total, 15).astype(np.float32))
+        f.create_dataset("qvel", data=np.random.randn(total, 14).astype(np.float32))
+
+    ant_cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    ant_cfg.level1.wm.use_proprio = True
+    ant_cfg.level1.wm.proprio_dim = 27
+    ant_cfg.level1.wm.proprio_emb_dim = 16
+    ant_cfg.level1.encoder = {
+        "projector": {"type": "identity"},
+        "pixel_encoder": {
+            "encoder": {"type": "vit", "scale": "tiny"},
+            "projector": {"type": "mlp", "output_dim": 48, "norm": "batchnorm"},
+        },
+        "proprio_encoder": {
+            "encoder": {"type": "mlp", "hidden_dim": 32, "output_dim": 16},
+            "projector": {"type": "identity"},
+        },
+    }
+    ant_model, _ = create_world_model(ant_cfg)
+    ant_model.eval()
+    ant_ckpt = tmp_path / "ant_nadijepa_l2_object.ckpt"
+    torch.save(ant_model, ant_ckpt)
+    ant_report = run_probe_latents(
+        ckpt_path=ant_ckpt, h5_path=ant_h5, device="cpu", frameskip=5, max_episodes=4, max_horizon=2, gd_steps=1
+    )
+    assert "xy" in ant_report["ridge_probes"]["level1"]["post_proj"]
+
+    # 2. Cube HDF5 with 'observation' column (28+ dims, no 'state' or 'xy')
+    cube_h5 = tmp_path / "cube_val.h5"
+    obs = np.random.randn(total, 28).astype(np.float32)
+    with h5py.File(cube_h5, "w") as f:
+        f.create_dataset("ep_len", data=np.asarray(lengths, dtype=np.int64))
+        f.create_dataset("ep_offset", data=offsets)
+        f.create_dataset("pixels", data=pixels, chunks=(1, img_size, img_size, 3))
+        f.create_dataset("action", data=actions)
+        f.create_dataset("observation", data=obs)
+
+    cube_cfg = _make_nadijepa_cfg(num_levels=2, embed_dim=64)
+    cube_model, _ = create_world_model(cube_cfg)
+    cube_model.eval()
+    cube_ckpt = tmp_path / "cube_nadijepa_l2_object.ckpt"
+    torch.save(cube_model, cube_ckpt)
+    cube_report = run_probe_latents(
+        ckpt_path=cube_ckpt, h5_path=cube_h5, device="cpu", frameskip=5, max_episodes=4, max_horizon=2, gd_steps=1
+    )
+    l1_post = cube_report["ridge_probes"]["level1"]["post_proj"]
+    assert "block_pos" in l1_post and "effector_pos" in l1_post and "block_ori" in l1_post
+
+
 def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Path, monkeypatch):
     """Verify scripts/data/download_dataset.py across fourroom, pusht5k, pusht10k, pusht_full, official ckpt, and SHA-256."""
     import hashlib
@@ -1244,6 +1392,52 @@ def test_download_dataset_script_modes_checksums_and_official_ckpt(tmp_path: Pat
         downloader=_fake_download,
     )
     assert calls == [] and decompressed == []
+
+    # 4. Visual AntMaze download (full & skip_train_h5=True)
+    calls.clear()
+    ant_data = tmp_path / "ant_data"
+    ant_assets = tmp_path / "ant_assets"
+    download_dataset_assets(
+        env="ant",
+        dataset_mode="ant_full",
+        data_dir=ant_data,
+        assets_dir=ant_assets,
+        skip_train_h5=False,
+        downloader=_fake_download,
+    )
+    assert ("jepa-world-models/h-jepa", "dataset", "visual_antmaze_medium_explore_stitch_train.h5") in calls
+    assert ("jepa-world-models/h-jepa", "dataset", "visual_antmaze_medium_stitch_val.h5") in calls
+    assert ("jepa-world-models/h-jepa", "dataset", "eval_trajs/ant/expert_grid_d3_n50.pt") in calls
+
+    calls.clear()
+    ant_eval_data = tmp_path / "ant_eval_data"
+    download_dataset_assets(
+        env="ant",
+        dataset_mode="ant_full",
+        data_dir=ant_eval_data,
+        assets_dir=ant_assets,
+        skip_train_h5=True,
+        downloader=_fake_download,
+    )
+    assert ("jepa-world-models/h-jepa", "dataset", "visual_antmaze_medium_explore_stitch_train.h5") not in calls
+    assert ("jepa-world-models/h-jepa", "dataset", "visual_antmaze_medium_stitch_val.h5") in calls
+
+    # 5. OGBench Cube cached splits skip download & fetch eval trajs
+    calls.clear()
+    cube_data = tmp_path / "cube_data"
+    cube_assets = tmp_path / "cube_assets"
+    cube_data.mkdir(parents=True)
+    (cube_data / "cube_single_expert_train.h5").write_bytes(b"train")
+    (cube_data / "cube_single_expert_val.h5").write_bytes(b"val")
+    download_dataset_assets(
+        env="cube",
+        dataset_mode="cube_full",
+        data_dir=cube_data,
+        assets_dir=cube_assets,
+        downloader=_fake_download,
+    )
+    assert ("quentinll/lewm-cube", "dataset", "cube_single_expert.tar.zst") not in calls
+    assert ("jepa-world-models/h-jepa", "dataset", "eval_trajs/ogbench/goal_offset_20_pickup_val.pt") in calls
 
 
 def test_motion_alignment_diagnostics_and_health_flags():

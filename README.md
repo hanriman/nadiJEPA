@@ -32,11 +32,14 @@ uv sync --python 3.11 --extra train --extra env --group dev
 uv run pytest tests/ -v
 ```
 
-### Turnkey Cloud Notebooks (6 Consolidated Parameterized Notebooks)
+### Turnkey Cloud Notebooks (10 Consolidated Parameterized Notebooks)
 - **Kaggle `T4 x2` — Stage 0 Mini & Fast End-to-End Tests (`notebooks/kaggle/test/`):** Single-notebook `Train → Eval → X-Ray → Zip` pipelines (`16-mixed`) producing one downloadable `*_artifacts.zip` in `/kaggle/working/` ([`fourroom_mini_e2e.ipynb`](notebooks/kaggle/test/fourroom_mini_e2e.ipynb) for Stage 0 `fourroom_mini` `250k`, and [`pusht10k_e2e.ipynb`](notebooks/kaggle/test/pusht10k_e2e.ipynb) for `Hanifanrn/pusht-10k` `10k` episodes / `3 ep`). Both expose `ARM`, `SKIP_TRAINING`, `THRESHOLD_MULTIPLIER`, and `EXTRA_EVAL_OVERRIDES`.
-- **Google Colab (`L4` / `A100` `bf16-mixed` + Drive) — Split Train & Eval Full Paper Runs (`notebooks/colab/`):**
-  - **FourRoom Distractors (`1M` transitions):** [`fourroom_train.ipynb`](notebooks/colab/fourroom/fourroom_train.ipynb) trains any FourRoom `ARM` (`"6_nadijepa_l2"`, `"1b_varclip_l2"`, `"1b_varclip_s3_l2"`, ablations, `L=3`) in native `bf16-mixed` matching Official H-JEPA with strict same-GPU `RESUME_MODE` and Tier A/B session diagnostics; once training quality is verified, [`fourroom_eval.ipynb`](notebooks/colab/fourroom/fourroom_eval.ipynb) runs 50-task Planning Eval, detailed Compute/X-Ray reporting, official `1a` baselines, RQ2 `RUN_EVERY_STEP_REPLAN` / `SLIDER_SWEEP`, and `EXTRA_EVAL_OVERRIDES`.
-  - **Push-T (`pusht_full`, `18.5k` eps):** [`pusht_train.ipynb`](notebooks/colab/pusht/pusht_train.ipynb) trains any Push-T `ARM` (`T1 = 16`, `CLIP_START_STRIDE = "auto"`, strict same-GPU `RESUME_MODE`, Tier A/B diagnostics); [`pusht_eval.ipynb`](notebooks/colab/pusht/pusht_eval.ipynb) runs zero-training 50-task FP32 eval, official `1a` anchors, RQ2 `RUN_EVERY_STEP_REPLAN` / `SLIDER_SWEEP`, and detailed Compute/X-Ray reporting.
+- **Google Colab (`L4` / `A100` `bf16-mixed` + Drive) — Split Train & Eval Runners (`notebooks/colab/`):**
+  - **FourRoom Distractors (`1M` transitions):** [`fourroom_train.ipynb`](notebooks/colab/fourroom/fourroom_train.ipynb) → [`fourroom_eval.ipynb`](notebooks/colab/fourroom/fourroom_eval.ipynb)
+  - **Push-T (`pusht_full`, `18.5k` eps):** [`pusht_train.ipynb`](notebooks/colab/pusht/pusht_train.ipynb) → [`pusht_eval.ipynb`](notebooks/colab/pusht/pusht_eval.ipynb)
+  - **Visual AntMaze (`25k` eps):** [`ant_train.ipynb`](notebooks/colab/ant/ant_train.ipynb) → [`ant_eval.ipynb`](notebooks/colab/ant/ant_eval.ipynb)
+  - **OGBench Cube (`9.8k` train eps):** [`cube_train.ipynb`](notebooks/colab/cube/cube_train.ipynb) → [`cube_eval.ipynb`](notebooks/colab/cube/cube_eval.ipynb)
+  - Every `*_train.ipynb` selects any trainable `ARM` (`"6_nadijepa_l2"`, `"1b_varclip_l2"`, `"1b_varclip_s3_l2"`, ablations, `L=3`) in native `bf16-mixed` with strict same-GPU `RESUME_MODE` and Tier A/B diagnostics; every `*_eval.ipynb` runs FP32 planning eval (`--skip-train-h5`), zero-train `1a` anchors, RQ2 `RUN_EVERY_STEP_REPLAN` / `SLIDER_SWEEP`, `EXTRA_EVAL_OVERRIDES`, and detailed Compute/X-Ray reporting.
 
 ---
 

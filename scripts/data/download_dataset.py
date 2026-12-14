@@ -82,13 +82,23 @@ def verify_sha256sums(data_dir: Path) -> None:
         print(f"No matching files found for {sums_path}; skipped SHA-256 check.")
 
 
-def _decompress_zst(zst_path: Path, data_dir: Path) -> None:
+def _ensure_unzstd() -> None:
     if shutil.which("unzstd") is None:
         subprocess.run(
             ["bash", "-lc", "apt-get update -qq && apt-get install -y -qq zstd"],
             check=True,
         )
+
+
+def _decompress_zst(zst_path: Path, data_dir: Path) -> None:
+    _ensure_unzstd()
     subprocess.run(["unzstd", "--rm", str(zst_path)], cwd=data_dir, check=True)
+
+
+def _extract_tar_zst(tar_zst_path: Path, data_dir: Path) -> None:
+    _ensure_unzstd()
+    subprocess.run(["tar", "-I", "unzstd", "-xf", str(tar_zst_path), "-C", str(data_dir)], check=True)
+    tar_zst_path.unlink(missing_ok=True)
 
 
 def download_dataset_assets(
@@ -104,10 +114,16 @@ def download_dataset_assets(
     downloader=hf_hub_download,
 ) -> None:
     """Download datasets, eval trajectories, and optional official checkpoints."""
-    if env not in ("pusht", "fourroom"):
-        raise ValueError(f"Unsupported env={env!r}; expected 'pusht' or 'fourroom'.")
+    if env not in ("pusht", "fourroom", "ant", "cube"):
+        raise ValueError(f"Unsupported env={env!r}; expected 'pusht', 'fourroom', 'ant', or 'cube'.")
 
-    mode = dataset_mode or ("pusht_full" if env == "pusht" else "fourroom_full")
+    default_modes = {
+        "pusht": "pusht_full",
+        "fourroom": "fourroom_full",
+        "ant": "ant_full",
+        "cube": "cube_full",
+    }
+    mode = dataset_mode or default_modes[env]
     data_dir = Path(data_dir)
     assets_dir = Path(assets_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -156,6 +172,85 @@ def download_dataset_assets(
             downloader=downloader,
         )
         verify_sha256sums(data_dir)
+        return
+
+    if env == "ant":
+        if mode not in ("ant_full", "ant_mini"):
+            raise ValueError(
+                f"Unsupported dataset_mode={mode!r} for ant; expected 'ant_full' or 'ant_mini'."
+            )
+        files = (
+            ("visual_antmaze_medium_stitch_val.h5", "SHA256SUMS")
+            if skip_train_h5
+            else (
+                "visual_antmaze_medium_explore_stitch_train.h5",
+                "visual_antmaze_medium_stitch_val.h5",
+                "SHA256SUMS",
+            )
+        )
+        for fname in files:
+            _download_if_missing(
+                repo_id="jepa-world-models/h-jepa",
+                repo_type="dataset",
+                filename=fname,
+                local_dir=data_dir,
+                downloader=downloader,
+            )
+        _download_if_missing(
+            repo_id="jepa-world-models/h-jepa",
+            repo_type="dataset",
+            filename="eval_trajs/ant/expert_grid_d3_n50.pt",
+            local_dir=assets_dir,
+            downloader=downloader,
+        )
+        verify_sha256sums(data_dir)
+        return
+
+    if env == "cube":
+        if mode not in ("cube_full", "cube_mini"):
+            raise ValueError(
+                f"Unsupported dataset_mode={mode!r} for cube; expected 'cube_full' or 'cube_mini'."
+            )
+        train_h5 = data_dir / "cube_single_expert_train.h5"
+        val_h5 = data_dir / "cube_single_expert_val.h5"
+        raw_h5 = data_dir / "cube_single_expert.h5"
+        raw_tar = data_dir / "cube_single_expert.tar.zst"
+        need_split = not val_h5.is_file() or (not skip_train_h5 and not train_h5.is_file())
+        if need_split:
+            if not raw_h5.is_file():
+                if not raw_tar.is_file():
+                    _download_if_missing(
+                        repo_id="quentinll/lewm-cube",
+                        repo_type="dataset",
+                        filename="cube_single_expert.tar.zst",
+                        local_dir=data_dir,
+                        downloader=downloader,
+                    )
+                if raw_tar.is_file():
+                    _extract_tar_zst(raw_tar, data_dir)
+            if raw_h5.is_file():
+                train_h5.unlink(missing_ok=True)
+                val_h5.unlink(missing_ok=True)
+                import os
+
+                split_env = {**os.environ, "HJEPA_HOME": str(data_dir)}
+                subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "scripts" / "data" / "split_cube.py")],
+                    cwd=REPO_ROOT,
+                    env=split_env,
+                    check=True,
+                )
+                raw_h5.unlink(missing_ok=True)
+        else:
+            print("Cached Cube splits found; skipping cube_single_expert.tar.zst download.")
+
+        _download_if_missing(
+            repo_id="jepa-world-models/h-jepa",
+            repo_type="dataset",
+            filename="eval_trajs/ogbench/goal_offset_20_pickup_val.pt",
+            local_dir=assets_dir,
+            downloader=downloader,
+        )
         return
 
     # Push-T (`pusht_full`, `pusht10k`, or `pusht5k`)
@@ -278,10 +373,20 @@ def download_dataset_assets(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Download NadiJEPA datasets and official H-JEPA assets.")
-    parser.add_argument("--env", choices=["pusht", "fourroom"], required=True)
+    parser.add_argument("--env", choices=["pusht", "fourroom", "ant", "cube"], required=True)
     parser.add_argument(
         "--dataset-mode",
-        choices=["pusht_full", "pusht10k", "pusht5k", "fourroom_full", "fourroom_mini"],
+        choices=[
+            "pusht_full",
+            "pusht10k",
+            "pusht5k",
+            "fourroom_full",
+            "fourroom_mini",
+            "ant_full",
+            "ant_mini",
+            "cube_full",
+            "cube_mini",
+        ],
         default=None,
     )
     parser.add_argument("--data-dir", type=Path, required=True)
