@@ -133,7 +133,7 @@ uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
   policy="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt" \
   eval.num_eval=50 nadi_plan.every_step_replan=true output.dir=eval_everystep
 
-# Inference-time threshold slider sweep (r != 1.0 requires explicit eval_calibration_dataset; maps to mean_dt in {4.0, 3.0, 2.5})
+# Inference-time threshold slider sweep (r != 1.0 scales target boundary rate: target_f = r * f_base, so smaller r raises tau_eval and lengthens chunks)
 for R in 0.75 1.20; do
   uv run python eval.py --config-name pusht_nadijepa_l2 seed=42 \
     policy="$HJEPA_HOME/ckpts/pusht/pusht_nadijepa_l2/seed42/pusht_nadijepa_l2_object.ckpt" \
@@ -142,7 +142,21 @@ for R in 0.75 1.20; do
     output.dir="eval_r${R}"
 done
 
-# Zero-training FourRoom horizon-confound eval overrides — PENDING (not yet run as of 2026-12-13; pass BOTH h_cap & level2.horizon when capping NadiJEPA!)
+# FourRoom compute-matched control & NadiJEPA rate-sweep configs (match level1.horizon=4 across arms):
+# 1) Control matched to ~19 L2 calls/ep (rh=2) and ~13 L2 calls/ep (rh=3) at L1_h=4:
+uv run python eval.py --config-name fourroom_varclip_s3_l2_rh2_h4 seed=42 policy="$VARCLIP_S3_CKPT" eval.num_eval=50 output.dir=eval_s3_rh2_h4
+uv run python eval.py --config-name fourroom_varclip_s3_l2_rh3_h4 seed=42 policy="$VARCLIP_S3_CKPT" eval.num_eval=50 output.dir=eval_s3_rh3_h4
+# 2) NadiJEPA rate sweeps (r=0.75 eases dt=2 floor saturation -> T/S ~ 1.61x; r=1.20 -> denser wakeups):
+uv run python eval.py --config-name fourroom_nadijepa_l2_r075 seed=42 policy="$NADI_CKPT" eval.num_eval=50 \
+  nadi_plan.eval_calibration_dataset="$HJEPA_HOME/fourroom_tp35_d1_val.h5" output.dir=eval_nadi_r075
+uv run python eval.py --config-name fourroom_nadijepa_l2_r120 seed=42 policy="$NADI_CKPT" eval.num_eval=50 \
+  nadi_plan.eval_calibration_dataset="$HJEPA_HOME/fourroom_tp35_d1_val.h5" output.dir=eval_nadi_r120
+# 3) Floor-relief training arm (target_ratio=4.5 instead of 3.0):
+# uv run python main_hjepa.py --config-name fourroom_nadijepa_l2_tr45 seed=42
+# 4) Kaggle eval-only via public HF checkpoints (`SKIP_TRAINING=True`, `EVAL_HF_REPO="Hanifanrn/nadijepa-checkpoints"`):
+#    See https://huggingface.co/Hanifanrn/nadijepa-checkpoints (or `--hf-ckpt-repo` / `--hf-ckpt-subdir` in `download_dataset.py`).
+
+# Zero-training FourRoom horizon-confound eval overrides (pass BOTH h_cap & level2.horizon when capping NadiJEPA):
 # 1) Capped NadiJEPA v3 (mean_dt=3.98 pre-fix ckpt -> 120 env steps; use 8 for post-fix mean_dt=3.0 ckpts):
 uv run python eval.py --config-name fourroom_nadijepa_l2 seed=42 \
   policy="$NADI_CKPT" eval.num_eval=50 \
@@ -192,4 +206,4 @@ uv run python scripts/probe_latents.py \
 2. **`open_loop_rollout`:** Level-1 rollout `mse` / `nmse` for `h = 1..20` plus `mean_nmse` (including `2 -> 1` AdaLN conditioning when enabled).
 3. **`goal_monotonicity`:** Per-level Pearson $r$ and Spearman $\rho$ across $\Delta t \in \{5, 15, 30, 50, 75\}$ raw steps.
 4. **`gd_landscape_audit`:** `cost_gt_mean`, `gd_final_mean`, `init_grad_norm_mean`, `gt_planned_cosine_mean` (`SDPBackend.MATH`), `hit_max_iters_fraction`, and `total_tflops`.
-5. **`nadijepa_boundaries`:** Boundary rate $F_\ell$, calibrated/EMA threshold $\tau_\ell$, chunk duration $\Delta t_k^{(\ell)}$ histogram + `dt1_fraction`/`dt_2_to_5_fraction`/`dt_ge_10_fraction` *(note: `dt1_fraction = 0%` is mechanically enforced by `min_chunk_dt=2`, not an emergent router property)*, scale-invariant **`motion_alignment`** (`F(moving/pause/straight/turn/stop_start)`, `turn_over_straight_ratio`, `moving_chunks` vs. `pause_chunks`, `speed_score_spearman`), Push-T `contact_alignment`, and FourRoom `distractor_teleport_immunity` *(key name retained in JSON; reports teleport vs. background boundary rate, i.e., sensitivity rather than literal immunity)*. (`notebook_runner.py` flags `WARNING` on `dt1 > 65%` or anti-aligned `sel < 1.0×` via `router_motion_l2`.)
+5. **`nadijepa_boundaries`:** Boundary rate $F_\ell$, calibrated/EMA threshold $\tau_\ell$, `router_min_chunk_dt`, chunk duration $\Delta t_k^{(\ell)}$ histogram + `dt_mode`, `dt_floor_fraction` (`dt <= min_chunk_dt`), `dt1_fraction`/`dt_2_to_5_fraction`/`dt_ge_10_fraction` *(note: `dt1_fraction = 0%` is mechanically enforced by `min_chunk_dt=2`, not an emergent router property)*, scale-invariant **`motion_alignment`** (`F(moving/pause/straight/turn/stop_start)`, `turn_over_straight_ratio`, true Bayes lifts `*_lift`, Mann-Whitney AUCs `score_turn_vs_straight_auc` / `score_pause_vs_moving_auc` / `score_stop_start_vs_straight_auc`, per-regime score means/medians, `moving_chunks` vs. `pause_chunks`, `speed_score_spearman`), Push-T `contact_alignment`, and FourRoom `distractor_teleport_immunity` *(key name retained in JSON; reports teleport vs. background boundary rate, i.e., sensitivity rather than literal immunity)*. (`--device` supports `auto`, `cuda`, `mps`, `cpu`; `notebook_runner.py` flags `WARNING` on `dt1 > 65%` or anti-aligned `sel < 1.0×` via `router_motion_l2`.)

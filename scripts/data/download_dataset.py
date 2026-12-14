@@ -109,11 +109,14 @@ def download_dataset_assets(
     dataset_mode: str | None = None,
     ckpt_store: Path | None = None,
     official_ckpt: str | None = None,
+    hf_ckpt_repo: str | None = None,
+    hf_ckpt_subdir: str | None = None,
+    hf_model_name: str | None = None,
     seed: int = 42,
     skip_train_h5: bool = False,
     downloader=hf_hub_download,
 ) -> None:
-    """Download datasets, eval trajectories, and optional official checkpoints."""
+    """Download datasets, eval trajectories, and optional official or custom HF checkpoints."""
     if env not in ("pusht", "fourroom", "ant", "cube"):
         raise ValueError(f"Unsupported env={env!r}; expected 'pusht', 'fourroom', 'ant', or 'cube'.")
 
@@ -144,6 +147,36 @@ def download_dataset_assets(
                 local_dir=ckpt_store,
                 downloader=downloader,
             )
+
+    # 1b. Optional custom Hugging Face checkpoint repo + normalizer.pt (placed in ckpt_store/env/model/seed{seed})
+    if hf_ckpt_repo:
+        if ckpt_store is None:
+            raise ValueError("--ckpt-store is required when --hf-ckpt-repo is set.")
+        model_name = hf_model_name or official_ckpt
+        if not model_name:
+            raise ValueError("--hf-model-name is required when --hf-ckpt-repo is set.")
+        ckpt_store = Path(ckpt_store)
+        dest_dir = ckpt_store / env / model_name / f"seed{seed}"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        subdir = (hf_ckpt_subdir or f"{mode}/{model_name}/seed{seed}").strip("/")
+        stage_dir = ckpt_store / "_hf_stage"
+        for fname in (f"{model_name}_object.ckpt", "normalizer.pt"):
+            target = dest_dir / fname
+            if target.exists():
+                print(f"Cached: {target} ({target.stat().st_size / 1e6:.1f} MB)")
+                continue
+            hf_rel = f"{subdir}/{fname}" if subdir else fname
+            staged = _download_if_missing(
+                repo_id=hf_ckpt_repo,
+                repo_type="model",
+                filename=hf_rel,
+                local_dir=stage_dir,
+                downloader=downloader,
+            )
+            if staged.exists() and staged.resolve() != target.resolve():
+                shutil.move(str(staged), str(target))
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     # 2. Environment-specific dataset HDF5s + fixed 50-task eval trajectories
     if env == "fourroom":
@@ -393,6 +426,9 @@ def main() -> None:
     parser.add_argument("--assets-dir", type=Path, default=REPO_ROOT / "h_jepa" / "assets")
     parser.add_argument("--ckpt-store", type=Path, default=None)
     parser.add_argument("--official-ckpt", type=str, default=None)
+    parser.add_argument("--hf-ckpt-repo", type=str, default=None)
+    parser.add_argument("--hf-ckpt-subdir", type=str, default=None)
+    parser.add_argument("--hf-model-name", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--skip-train-h5", action="store_true")
     args = parser.parse_args()
@@ -404,6 +440,9 @@ def main() -> None:
         dataset_mode=args.dataset_mode,
         ckpt_store=args.ckpt_store,
         official_ckpt=args.official_ckpt,
+        hf_ckpt_repo=args.hf_ckpt_repo,
+        hf_ckpt_subdir=args.hf_ckpt_subdir,
+        hf_model_name=args.hf_model_name,
         seed=args.seed,
         skip_train_h5=args.skip_train_h5,
     )

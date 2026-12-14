@@ -39,7 +39,13 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1
 
 def _resolve_device(device_arg: str) -> torch.device:
     if device_arg == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        return torch.device("cpu")
+    if device_arg == "mps":
+        if not (getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()):
+            raise RuntimeError("MPS device requested but torch.backends.mps.is_available() is False.")
+        return torch.device("mps")
     return torch.device(device_arg)
 
 
@@ -559,6 +565,36 @@ def _summarize_dt_list(dts: list[int]) -> dict[str, Any]:
     }
 
 
+def _rank_auc(pos: np.ndarray, neg: np.ndarray) -> float:
+    """Rank-based Mann-Whitney AUC = P(score_pos > score_neg) + 0.5 * P(tie).
+
+    Used to test whether the Level-2 router score separates event regimes better than
+    chance (AUC=0.5). Ties receive average ranks. Returns NaN if either side is empty.
+    """
+    pos = np.asarray(pos, dtype=np.float64).ravel()
+    neg = np.asarray(neg, dtype=np.float64).ravel()
+    pos = pos[np.isfinite(pos)]
+    neg = neg[np.isfinite(neg)]
+    if pos.size == 0 or neg.size == 0:
+        return float("nan")
+    allv = np.concatenate([pos, neg])
+    order = np.argsort(allv, kind="mergesort")
+    ranks = np.empty(allv.size, dtype=np.float64)
+    ranks[order] = np.arange(1, allv.size + 1, dtype=np.float64)
+    sorted_vals = allv[order]
+    i = 0
+    while i < sorted_vals.size:
+        j = i + 1
+        while j < sorted_vals.size and sorted_vals[j] == sorted_vals[i]:
+            j += 1
+        if j - i > 1:
+            avg = (i + 1 + j) / 2.0
+            ranks[order[i:j]] = avg
+        i = j
+    r_pos = ranks[: pos.size].sum()
+    return float((r_pos - pos.size * (pos.size + 1) / 2.0) / (pos.size * neg.size))
+
+
 def _compute_motion_alignment(
     windows: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]],
     *,
@@ -600,6 +636,28 @@ def _compute_motion_alignment(
             "stop_start_over_straight_ratio": float("nan"),
             "moving_over_pause_ratio": float("nan"),
             "speed_score_spearman": float("nan"),
+            "turn_base_rate": float("nan"),
+            "straight_base_rate": float("nan"),
+            "moving_base_rate": float("nan"),
+            "pause_base_rate": float("nan"),
+            "turn_lift": float("nan"),
+            "straight_lift": float("nan"),
+            "stop_start_lift": float("nan"),
+            "moving_lift": float("nan"),
+            "pause_lift": float("nan"),
+            "turn_over_straight_lift_ratio": float("nan"),
+            "pause_over_moving_lift_ratio": float("nan"),
+            "score_turn_vs_straight_auc": float("nan"),
+            "score_pause_vs_moving_auc": float("nan"),
+            "score_stop_start_vs_straight_auc": float("nan"),
+            "turn_score_mean": float("nan"),
+            "straight_score_mean": float("nan"),
+            "pause_score_mean": float("nan"),
+            "moving_score_mean": float("nan"),
+            "turn_score_median": float("nan"),
+            "straight_score_median": float("nan"),
+            "pause_score_median": float("nan"),
+            "moving_score_median": float("nan"),
             "moving_chunks": _summarize_dt_list([]),
             "pause_chunks": _summarize_dt_list([]),
         }
@@ -616,6 +674,11 @@ def _compute_motion_alignment(
     pause_chunk_dts: list[int] = []
     corr_speeds: list[np.ndarray] = []
     corr_scores: list[np.ndarray] = []
+    turn_scores: list[np.ndarray] = []
+    straight_scores: list[np.ndarray] = []
+    stop_start_scores: list[np.ndarray] = []
+    moving_scores: list[np.ndarray] = []
+    pause_scores: list[np.ndarray] = []
 
     for xy_win, b2_full, s2_full in windows:
         T_use = xy_win.shape[0]
@@ -636,6 +699,7 @@ def _compute_motion_alignment(
             pau_hits += int(b_step[paused].sum())
             pau_tot += int(paused.sum())
 
+        score_step: np.ndarray | None = None
         if pair_valid.any():
             score_step = (
                 s2_full[1:T_use].astype(np.float64)
@@ -646,6 +710,13 @@ def _compute_motion_alignment(
             if fin.any():
                 corr_speeds.append(speed[fin].astype(np.float64))
                 corr_scores.append(score_step[fin])
+                if s2_full is not None:
+                    mv = moving & fin
+                    if mv.any():
+                        moving_scores.append(score_step[mv])
+                    pv_match = paused & fin
+                    if pv_match.any():
+                        pause_scores.append(score_step[pv_match])
 
         if T_use >= 4:
             p2 = pair_valid[:-1] & pair_valid[1:]
@@ -666,6 +737,16 @@ def _compute_motion_alignment(
             if stop_start.any():
                 ss_hits += int(b_step2[stop_start].sum())
                 ss_tot += int(stop_start.sum())
+
+            if s2_full is not None and score_step is not None:
+                score_step2 = score_step[1:]
+                fin2 = p2 & np.isfinite(score_step2)
+                if (turn & fin2).any():
+                    turn_scores.append(score_step2[turn & fin2])
+                if (straight & fin2).any():
+                    straight_scores.append(score_step2[straight & fin2])
+                if (stop_start & fin2).any():
+                    stop_start_scores.append(score_step2[stop_start & fin2])
 
         # Per-chunk dt breakdown separated by moving vs paused chunks
         b_idx = np.flatnonzero(b2_full[:T_use].astype(bool))
@@ -712,6 +793,48 @@ def _compute_motion_alignment(
         if sp_cat.size >= 4 and np.std(sp_cat) > 1e-8 and np.std(sc_cat) > 1e-8:
             sp_rho = float(spearmanr(sp_cat, sc_cat)[0])
 
+    def _safe_div(num: float, den: float) -> float:
+        return (
+            float(num / den)
+            if (np.isfinite(num) and np.isfinite(den) and abs(den) > 1e-8)
+            else float("nan")
+        )
+
+    def _cat_stats(chunks: list[np.ndarray]) -> tuple[np.ndarray, float, float]:
+        if not chunks:
+            return np.empty(0, dtype=np.float64), float("nan"), float("nan")
+        arr = np.concatenate(chunks)
+        arr = arr[np.isfinite(arr)]
+        if arr.size == 0:
+            return arr, float("nan"), float("nan")
+        return arr, float(np.mean(arr)), float(np.median(arr))
+
+    trn_str_tot = trn_tot + str_tot
+    mov_pau_tot = mov_tot + pau_tot
+    trn_str_ss_tot = trn_tot + str_tot + ss_tot
+    turn_base = float(trn_tot / trn_str_tot) if trn_str_tot > 0 else float("nan")
+    straight_base = float(str_tot / trn_str_tot) if trn_str_tot > 0 else float("nan")
+    moving_base = float(mov_tot / mov_pau_tot) if mov_pau_tot > 0 else float("nan")
+    pause_base = float(pau_tot / mov_pau_tot) if mov_pau_tot > 0 else float("nan")
+
+    f_ts_overall = float((trn_hits + str_hits) / trn_str_tot) if trn_str_tot > 0 else float("nan")
+    f_tss_overall = float((trn_hits + str_hits + ss_hits) / trn_str_ss_tot) if trn_str_ss_tot > 0 else float("nan")
+    f_mp_overall = float((mov_hits + pau_hits) / mov_pau_tot) if mov_pau_tot > 0 else float("nan")
+
+    # True Bayes lift = P(boundary | regime) / P(boundary) = P(regime | boundary) / P(regime).
+    # Equals 1.0 for a regime-blind random router regardless of class imbalance.
+    turn_lift = _safe_div(f_trn, f_ts_overall)
+    straight_lift = _safe_div(f_str, f_ts_overall)
+    stop_start_lift = _safe_div(f_ss, f_tss_overall)
+    moving_lift = _safe_div(f_mov, f_mp_overall)
+    pause_lift = _safe_div(f_pau, f_mp_overall)
+
+    trn_sc, trn_sc_mean, trn_sc_med = _cat_stats(turn_scores)
+    str_sc, str_sc_mean, str_sc_med = _cat_stats(straight_scores)
+    ss_sc, _, _ = _cat_stats(stop_start_scores)
+    mov_sc, mov_sc_mean, mov_sc_med = _cat_stats(moving_scores)
+    pau_sc, pau_sc_mean, pau_sc_med = _cat_stats(pause_scores)
+
     return {
         "speed_pause_threshold": float(pause_thresh),
         "moving_boundary_rate": f_mov,
@@ -728,6 +851,28 @@ def _compute_motion_alignment(
         "stop_start_over_straight_ratio": ss_over_str,
         "moving_over_pause_ratio": mov_over_pau,
         "speed_score_spearman": sp_rho,
+        "turn_base_rate": turn_base,
+        "straight_base_rate": straight_base,
+        "moving_base_rate": moving_base,
+        "pause_base_rate": pause_base,
+        "turn_lift": turn_lift,
+        "straight_lift": straight_lift,
+        "stop_start_lift": stop_start_lift,
+        "moving_lift": moving_lift,
+        "pause_lift": pause_lift,
+        "turn_over_straight_lift_ratio": _safe_div(turn_lift, straight_lift),
+        "pause_over_moving_lift_ratio": _safe_div(pause_lift, moving_lift),
+        "score_turn_vs_straight_auc": _rank_auc(trn_sc, str_sc),
+        "score_pause_vs_moving_auc": _rank_auc(pau_sc, mov_sc),
+        "score_stop_start_vs_straight_auc": _rank_auc(ss_sc, str_sc),
+        "turn_score_mean": trn_sc_mean,
+        "straight_score_mean": str_sc_mean,
+        "pause_score_mean": pau_sc_mean,
+        "moving_score_mean": mov_sc_mean,
+        "turn_score_median": trn_sc_med,
+        "straight_score_median": str_sc_med,
+        "pause_score_median": pau_sc_med,
+        "moving_score_median": mov_sc_med,
         "moving_chunks": _summarize_dt_list(moving_chunk_dts),
         "pause_chunks": _summarize_dt_list(pause_chunk_dts),
     }
@@ -843,14 +988,24 @@ def _nadijepa_boundary_diagnostics(
         stage = model.get_dc_stage(lvl)
         tau_buf = getattr(stage.router, "tau", None)
         tau_val = float(tau_buf.item()) if torch.is_tensor(tau_buf) else 0.5
+        router_min_dt = int(getattr(stage.router, "min_chunk_dt", 1))
         dt_stats = _summarize_dt_list(dts)
+        dt_floor_frac = float(sum(1 for d in dts if d <= router_min_dt) / len(dts)) if dts else float("nan")
+        dt_mode = (
+            int(max(hist_counts.items(), key=lambda kv: (kv[1], -int(kv[0])))[0])
+            if hist_counts
+            else 0
+        )
         levels_summary[f"level{lvl}"] = {
             "tau": tau_val,
+            "router_min_chunk_dt": router_min_dt,
             "mean_boundary_rate": float(np.mean(per_level_rates[lvl])) if per_level_rates[lvl] else float("nan"),
             "mean_chunk_dt": float(np.mean(dts)) if dts else float("nan"),
             "std_chunk_dt": float(np.std(dts)) if dts else float("nan"),
             "min_chunk_dt": int(min(dts)) if dts else 0,
             "max_chunk_dt": int(max(dts)) if dts else 0,
+            "dt_mode": dt_mode,
+            "dt_floor_fraction": dt_floor_frac,
             "dt1_fraction": dt_stats["dt1_fraction"],
             "dt_2_to_5_fraction": dt_stats["dt_2_to_5_fraction"],
             "dt_ge_10_fraction": dt_stats["dt_ge_10_fraction"],
@@ -1074,7 +1229,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Fast Offline 3-in-1 Latent X-Ray + GD Landscape Audit")
     parser.add_argument("--ckpt", type=Path, required=True, help="Path to *_object.ckpt world model")
     parser.add_argument("--h5", type=Path, required=True, help="Path to held-out validation .h5 file")
-    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
     parser.add_argument("--frameskip", type=int, default=5)
     parser.add_argument("--max-episodes", type=int, default=40)
     parser.add_argument("--max-horizon", type=int, default=20)

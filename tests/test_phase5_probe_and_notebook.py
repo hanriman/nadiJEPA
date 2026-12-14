@@ -105,6 +105,8 @@ def test_probe_latents_end_to_end_nadijepa(tmp_path: Path):
     assert report["nadijepa_boundaries"]["enabled"] is True
     assert "level2" in report["nadijepa_boundaries"]["levels"]
     assert "dt1_fraction" in report["nadijepa_boundaries"]["levels"]["level2"]
+    assert "dt_floor_fraction" in report["nadijepa_boundaries"]["levels"]["level2"]
+    assert "dt_mode" in report["nadijepa_boundaries"]["levels"]["level2"]
     assert "motion_alignment" in report["nadijepa_boundaries"]
     assert report["nadijepa_boundaries"]["motion_alignment"]["moving_frames"] > 0
     assert report["nadijepa_boundaries"]["contact_alignment"]["onset_frames"] > 0
@@ -1476,6 +1478,11 @@ def test_motion_alignment_diagnostics_and_health_flags():
     assert ma_good["stop_start_boundary_rate"] == pytest.approx(1.0)
     assert ma_good["moving_chunks"]["dt1_fraction"] == pytest.approx(0.0)
     assert ma_good["moving_chunks"]["mean_dt"] >= 4.0
+    assert ma_good["turn_score_mean"] == pytest.approx(0.8, abs=1e-5)
+    assert ma_good["straight_score_mean"] == pytest.approx(0.1, abs=1e-5)
+    assert ma_good["score_turn_vs_straight_auc"] == pytest.approx(1.0)
+    assert ma_good["score_stop_start_vs_straight_auc"] == pytest.approx(1.0)
+    assert ma_good["turn_lift"] > ma_good["straight_lift"]
 
     # Case B: Speedometer / pause-cheating router (fires dt=1 on moving, silent on pauses)
     disp = np.linalg.norm(np.diff(xy, axis=0), axis=-1)
@@ -1488,6 +1495,8 @@ def test_motion_alignment_diagnostics_and_health_flags():
     assert ma_cheat["pause_boundary_rate"] == pytest.approx(0.0)
     assert ma_cheat["moving_chunks"]["dt1_fraction"] == pytest.approx(1.0)
     assert ma_cheat["speed_score_spearman"] > 0.5
+    assert ma_cheat["score_pause_vs_moving_auc"] == pytest.approx(0.0)
+    assert ma_cheat["moving_lift"] > ma_cheat["pause_lift"]
 
     # Health flags should mark WARNING for dt1 > 65% and anti-aligned turn/straight ratio
     xray_cheat = {
@@ -1886,3 +1895,71 @@ def test_gd_landscape_audit_measures_final_c_after_last_opt_step():
     assert audit["gd_final_mean"] < c_zero - 1e-3, (
         f"Expected gd_final_mean ({audit['gd_final_mean']}) to reflect post-step cost (< c_zero={c_zero})"
     )
+
+
+def test_hf_ckpt_repo_download_and_runner_eval_validation(tmp_path):
+    import hashlib
+    from scripts.data.download_dataset import download_dataset_assets
+    from scripts.notebook_runner import ExperimentRunner
+
+    with pytest.raises(ValueError, match="hf_ckpt_repo"):
+        ExperimentRunner(
+            platform="kaggle", mode="full", env="fourroom", arm="1b_varclip_s3_l2",
+            repo_dir=ROOT, dataset_mode="fourroom_mini", skip_training=False,
+            hf_ckpt_repo="Hanifanrn/nadijepa-checkpoints",
+            work_root=tmp_path / "w", project_out_dir=tmp_path / "p",
+        )
+
+    runner = ExperimentRunner(
+        platform="kaggle", mode="full", env="fourroom", arm="1b_varclip_s3_l2",
+        repo_dir=ROOT, dataset_mode="fourroom_mini", skip_training=True,
+        hf_ckpt_repo="Hanifanrn/nadijepa-checkpoints",
+        work_root=tmp_path / "w", project_out_dir=tmp_path / "p",
+    )
+    res = runner.validate_resume_state()
+    assert res["action"] == "eval_hf"
+    assert res["subdir"] == "fourroom_mini/1b_varclip_s3_l2/seed42"
+    assert runner.restore_kaggle_input() == []
+
+    # Verify download_dataset_assets stages and places custom HF checkpoints in ckpt_store/env/model/seed42
+    data_dir = tmp_path / "data"
+    assets_dir = tmp_path / "assets"
+    ckpt_store = tmp_path / "ckpts"
+    data_dir.mkdir()
+    val_bytes = b"dummy-val-h5"
+    (data_dir / "fourroom_tp35_d1_val.h5").write_bytes(val_bytes)
+    (data_dir / "SHA256SUMS").write_text(f"{hashlib.sha256(val_bytes).hexdigest()}  fourroom_tp35_d1_val.h5\n")
+    (assets_dir / "eval_trajs" / "fourroom").mkdir(parents=True)
+    (assets_dir / "eval_trajs" / "fourroom" / "fourroom_tp35_cross2_goal75_n50_d1.pt").write_bytes(b"pt")
+
+    downloaded_calls = []
+
+    def _fake_downloader(*, repo_id, repo_type, filename, local_dir):
+        downloaded_calls.append((repo_id, repo_type, filename))
+        out = Path(local_dir) / filename
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"ckpt-bytes")
+        return str(out)
+
+    download_dataset_assets(
+        env="fourroom",
+        data_dir=data_dir,
+        assets_dir=assets_dir,
+        dataset_mode="fourroom_mini",
+        ckpt_store=ckpt_store,
+        hf_ckpt_repo="Hanifanrn/nadijepa-checkpoints",
+        hf_ckpt_subdir="fourroom_mini/1b_varclip_s3_l2/seed42",
+        hf_model_name="fourroommini_1b_varclip_s3_l2",
+        seed=42,
+        skip_train_h5=True,
+        downloader=_fake_downloader,
+    )
+    dest = ckpt_store / "fourroom" / "fourroommini_1b_varclip_s3_l2" / "seed42"
+    assert (dest / "fourroommini_1b_varclip_s3_l2_object.ckpt").is_file()
+    assert (dest / "normalizer.pt").is_file()
+    assert (
+        "Hanifanrn/nadijepa-checkpoints",
+        "model",
+        "fourroom_mini/1b_varclip_s3_l2/seed42/fourroommini_1b_varclip_s3_l2_object.ckpt",
+    ) in downloaded_calls
+

@@ -255,6 +255,8 @@ EXTRA_EVAL_OVERRIDES = ()      # Optional Hydra eval overrides, {cfg['extra_over
 EVAL_TAG_SUFFIX = ""           # Optional output subdir tag, e.g. "hcap8" -> planning_eval_hcap8_n50
 RUN_EVERY_STEP_REPLAN = False  # True to also run Arm 5 (every_step_replan=true) on the same checkpoint
 SLIDER_SWEEP = ()              # Optional tuple of extra slider multipliers, e.g. (0.75, 1.20)
+EVAL_HF_REPO = None            # Optional public HF model repo to pull *_object.ckpt from (e.g. "Hanifanrn/nadijepa-checkpoints")
+EVAL_HF_SUBDIR = None          # Optional subfolder inside EVAL_HF_REPO (None -> <DATASET_MODE>/<ARM>/seed<SEED>)
 RUN_PREFLIGHT_TESTS = True     # Run pytest suite before downloading val data
 
 # Google Drive Output & Logging (reads trained *_object.ckpt & saves eval/xray/report/.zip here)
@@ -295,6 +297,8 @@ runner = ExperimentRunner(
     threshold_multiplier=THRESHOLD_MULTIPLIER,
     extra_eval_overrides=EXTRA_EVAL_OVERRIDES,
     eval_tag_suffix=EVAL_TAG_SUFFIX,
+    hf_ckpt_repo=EVAL_HF_REPO,
+    hf_ckpt_subdir=EVAL_HF_SUBDIR,
     probe_max_episodes=PROBE_MAX_EPISODES,
     run_preflight_tests=RUN_PREFLIGHT_TESTS,
     drive_output_subdir=DRIVE_OUTPUT_SUBDIR,
@@ -519,7 +523,9 @@ def _kaggle_test_config_source(cfg: dict[str, object]) -> str:
         "GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (64/GPU x 2 T4s = 128)",
         "",
         "# Multi-Session Safeguards & Eval / Slider / Horizon Controls",
-        "SKIP_TRAINING = False          # True = skip training & evaluate restored checkpoint",
+        "SKIP_TRAINING = False          # True = skip training & evaluate restored/HF checkpoint",
+        'EVAL_HF_REPO = None            # Optional public HF repo when SKIP_TRAINING=True (e.g. "Hanifanrn/nadijepa-checkpoints")',
+        'EVAL_HF_SUBDIR = None          # Optional subfolder inside EVAL_HF_REPO (None -> <DATASET_MODE>/<ARM>/seed<SEED>)',
         'RESUME_MODE = "fresh"          # "fresh" | "require" (auto-discovers attached Kaggle input)',
         "RESUME_EVERY_N_MINUTES = 15    # Periodic full-state resume checkpoint interval in minutes",
         "MAX_SESSION_MINUTES = None     # Disabled by default (control per-session length via MAX_EPOCHS / MAX_SESSION_EPOCHS)",
@@ -587,6 +593,8 @@ runner = ExperimentRunner(
     threshold_multiplier=THRESHOLD_MULTIPLIER,
     extra_eval_overrides=EXTRA_EVAL_OVERRIDES,
     eval_tag_suffix=EVAL_TAG_SUFFIX,
+    hf_ckpt_repo=EVAL_HF_REPO,
+    hf_ckpt_subdir=EVAL_HF_SUBDIR,
     probe_max_episodes=PROBE_MAX_EPISODES,
     run_preflight_tests=RUN_PREFLIGHT_TESTS,
     use_wandb=USE_WANDB,

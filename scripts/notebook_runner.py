@@ -1138,6 +1138,8 @@ class ExperimentRunner:
         project_out_dir: Path | None = None,
         extra_eval_overrides: tuple[str, ...] | list[str] = (),
         eval_tag_suffix: str = "",
+        hf_ckpt_repo: str | None = None,
+        hf_ckpt_subdir: str | None = None,
     ) -> None:
         if platform not in ("colab", "kaggle"):
             raise ValueError(f"Unsupported platform={platform!r}; expected 'colab' or 'kaggle'.")
@@ -1367,6 +1369,12 @@ class ExperimentRunner:
             )
 
         self.run_dir = self.ckpt_store / self.env / self.model_name / f"seed{self.seed}"
+        self.hf_ckpt_repo = str(hf_ckpt_repo).strip() or None if hf_ckpt_repo else None
+        self.hf_ckpt_subdir = str(hf_ckpt_subdir).strip("/") or None if hf_ckpt_subdir else None
+        if self.hf_ckpt_repo and not self.skip_training:
+            raise ValueError(
+                "hf_ckpt_repo is for eval-only runs (set SKIP_TRAINING=True or mode='eval')."
+            )
 
         self.eval_overrides = list(self.spec.eval_overrides)
         if self.threshold_multiplier != 1.0 and self.spec.is_nadi:
@@ -1678,11 +1686,28 @@ class ExperimentRunner:
             self._validated_resume = result
             return result
 
+    def _resolved_hf_ckpt_subdir(self) -> str:
+        if self.hf_ckpt_subdir:
+            return self.hf_ckpt_subdir
+        ckpt_arm = "6_nadijepa_l2" if self.spec.arm_kind == "eval_only_arm5" else self.arm
+        return f"{self.dataset_mode}/{ckpt_arm}/seed{self.seed}"
+
     def _validate_resume_state_impl(self, *, hardware_info: dict | None = None) -> dict:
         if self.skip_training:
             if self.is_official_1a:
                 print("[RESUME VALIDATION] Official pretrained H-JEPA checkpoint will be downloaded.")
                 return {"action": "eval_official"}
+            if self.hf_ckpt_repo:
+                local_ckpts = self._final_ckpt_candidates(self.run_dir)
+                if local_ckpts:
+                    print(f"[RESUME VALIDATION PASSED] Cached HF eval checkpoint verified: {local_ckpts[-1]}")
+                    return {"action": "eval_local", "source_dir": str(self.run_dir), "ckpt": str(local_ckpts[-1])}
+                subdir = self._resolved_hf_ckpt_subdir()
+                print(
+                    f"[RESUME VALIDATION] Checkpoint will be downloaded from Hugging Face: "
+                    f"{self.hf_ckpt_repo}/{subdir}/{self.model_name}_object.ckpt"
+                )
+                return {"action": "eval_hf", "repo_id": self.hf_ckpt_repo, "subdir": subdir}
             if self.platform == "kaggle":
                 local_ckpts = self._final_ckpt_candidates(self.run_dir)
                 if local_ckpts and not self.resume_from_kaggle_input:
@@ -1838,6 +1863,9 @@ class ExperimentRunner:
             if self.skip_training and self.is_official_1a:
                 print("Official pretrained checkpoint mode -> skipping Kaggle input restore.")
                 return []
+            if self.skip_training and self.hf_ckpt_repo:
+                print("Hugging Face checkpoint mode -> skipping Kaggle input restore.")
+                return []
             if not self.skip_training and self.resume_mode == "fresh":
                 print("RESUME_MODE='fresh' -> skipping Kaggle input restore.")
                 return []
@@ -1926,6 +1954,17 @@ class ExperimentRunner:
             ]
             if self.is_official_1a:
                 dl_cmd.extend(["--official-ckpt", self.spec.train_cfg])
+            elif self.hf_ckpt_repo:
+                dl_cmd.extend(
+                    [
+                        "--hf-ckpt-repo",
+                        self.hf_ckpt_repo,
+                        "--hf-ckpt-subdir",
+                        self._resolved_hf_ckpt_subdir(),
+                        "--hf-model-name",
+                        self.model_name,
+                    ]
+                )
             if skip_train_h5:
                 dl_cmd.append("--skip-train-h5")
             _run(dl_cmd, cwd=self.repo_dir)

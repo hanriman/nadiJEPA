@@ -1,0 +1,9 @@
+# FourRoom Distractors NadiJEPA Sweep (threshold_multiplier=0.75).
+# Offline val-H5 check: F_emp=0.258, mean_dt=3.64, dt_floor=60.4%, T/S=1.613 (~14 L2 calls/ep).
+# Remember to pass nadi_plan.eval_calibration_dataset=<path/to/fourroom_tp35_d1_val.h5> at runtime.
+defaults:
+- fourroom_nadijepa_l2
+- _self_
+
+nadi_plan:
+  threshold_multiplier: 0.75

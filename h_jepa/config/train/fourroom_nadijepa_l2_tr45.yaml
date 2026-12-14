@@ -1,0 +1,15 @@
+# FourRoom Distractors NadiJEPA Floor-Relief Arm (target_ratio=4.5).
+# Addresses dt=2 floor saturation (72.8% at target_ratio=3.0) by raising target chunk span
+# from 3.0 to 4.5 (target_rate ~ 0.222), where offline probe shows T/S ~ 1.74x and dt_floor ~ 54%.
+defaults:
+- fourroom_nadijepa_l2
+- _self_
+
+output_model_name: fourroom_nadijepa_l2_tr45
+
+nadijepa:
+  target_ratio: 4.5
+
+level2:
+  dc:
+    target_ratio: 4.5
