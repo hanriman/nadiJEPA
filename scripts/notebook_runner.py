@@ -1,4 +1,4 @@
-"""Shared stdlib-only notebook runner for NadiJEPA Colab (Push-T) and Kaggle (FourRoom) notebooks.
+"""Shared stdlib-only notebook runner for NadiJEPA Colab (Train/Eval) and Kaggle (Mini/E2E) notebooks.
 
 Every per-arm notebook stays ultra-thin (~5-7 cells) and delegates environment setup, pre-flight
 pytest gating, dataset downloading, training with live VRAM/RAM polling and DDP/NCCL guards,
@@ -591,6 +591,360 @@ def _fmt_opt(val: float | None, fmt: str) -> str:
     return "-" if val is None else format(val, fmt)
 
 
+def _parse_metrics_yaml(path: Path) -> dict[str, object]:
+    """Parse scalars, boolean lists (`episode_successes`), and nested dicts (`eval_taus`) using stdlib only."""
+    if not path.is_file():
+        return {}
+    out: dict[str, object] = {}
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    current_list_key: str | None = None
+    current_dict_key: str | None = None
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if current_list_key is not None and stripped.startswith("- "):
+            item = stripped[2:].strip().lower()
+            target_list = out.setdefault(current_list_key, [])
+            if isinstance(target_list, list):
+                if item == "true":
+                    target_list.append(True)
+                elif item == "false":
+                    target_list.append(False)
+                else:
+                    fv = _safe_float(item)
+                    target_list.append(fv if fv is not None else item)
+            continue
+        if indent > 0 and current_dict_key is not None and ":" in stripped:
+            sk, _, sv = stripped.partition(":")
+            sk = sk.strip()
+            sv = sv.strip()
+            fv = _safe_float(sv)
+            target_dict = out.setdefault(current_dict_key, {})
+            if isinstance(target_dict, dict):
+                target_dict[sk] = fv if fv is not None else sv
+            continue
+        current_list_key = None
+        current_dict_key = None
+        m = re.match(r"^([A-Za-z0-9_./-]+)\s*:\s*(.*)$", stripped)
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if val == "":
+            # Peek whether next lines are `- item` or `k: v`; decide dynamically on child lines
+            current_list_key = key
+            current_dict_key = key
+            continue
+        if val.startswith("[") and val.endswith("]"):
+            inner = [x.strip() for x in val[1:-1].split(",") if x.strip()]
+            parsed_items = []
+            for x in inner:
+                xl = x.lower()
+                if xl == "true":
+                    parsed_items.append(True)
+                elif xl == "false":
+                    parsed_items.append(False)
+                else:
+                    fv = _safe_float(x)
+                    parsed_items.append(fv if fv is not None else x)
+            out[key] = parsed_items
+        elif val.lower() in ("true", "false"):
+            out[key] = val.lower() == "true"
+        elif val.lower() in ("null", "none", "~"):
+            out[key] = None
+        else:
+            fv = _safe_float(val)
+            out[key] = fv if fv is not None else val.strip("'\"")
+    return out
+
+
+def summarize_planning_compute(
+    eval_out_dir: Path | None,
+    *,
+    num_episodes: int | None = None,
+) -> dict[str, object]:
+    """Aggregate per-level TFLOPs, calls/ep, wakeup rate, horizon, and wake reasons from planning_compute.json."""
+    if eval_out_dir is None:
+        return {}
+    pc_path = Path(eval_out_dir) / "planning_compute.json"
+    if not pc_path.is_file():
+        return {}
+    try:
+        records = json.loads(pc_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {}
+    if not isinstance(records, list) or not records:
+        return {}
+
+    n_eps = num_episodes
+    if n_eps is None or n_eps <= 0:
+        metrics_data = _parse_metrics_yaml(Path(eval_out_dir) / "metrics.yaml")
+        ep_succ = metrics_data.get("episode_successes")
+        if isinstance(ep_succ, list) and len(ep_succ) > 0:
+            n_eps = len(ep_succ)
+        else:
+            n_eps = 1
+
+    grouped: dict[int, list[dict]] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        lvl = int(rec.get("level", 1) or 1)
+        grouped.setdefault(lvl, []).append(rec)
+    if not grouped:
+        return {}
+
+    l1_calls = len(grouped.get(1, []))
+    levels_summary: dict[int, dict[str, object]] = {}
+    wake_reasons_all: dict[int, dict[str, int]] = {}
+    total_tflops = 0.0
+    total_wall_s = 0.0
+
+    for lvl in sorted(grouped):
+        recs = grouped[lvl]
+        n_calls = len(recs)
+        horizons = [float(r["horizon"]) for r in recs if _safe_float(r.get("horizon")) is not None]
+        tflops_list = [float(r.get("estimated_tflops", 0.0) or 0.0) for r in recs]
+        wall_list = [float(r.get("wall_clock", 0.0) or 0.0) for r in recs]
+        iters_flat = [int(x) for r in recs for x in (r.get("n_iters") or [])]
+        hits_flat = [int(x) for r in recs for x in (r.get("hit_max_iters") or [])]
+
+        lvl_tflops = float(sum(tflops_list))
+        lvl_wall = float(sum(wall_list))
+        total_tflops += lvl_tflops
+        total_wall_s += lvl_wall
+
+        wakeup_rate = (n_calls / l1_calls) if (lvl >= 2 and l1_calls > 0) else (1.0 if lvl == 1 else None)
+        entry: dict[str, object] = {
+            "total_calls": n_calls,
+            "calls_per_ep": n_calls / n_eps,
+            "wakeup_rate": wakeup_rate,
+            "mean_horizon": (sum(horizons) / len(horizons)) if horizons else None,
+            "mean_iters": (sum(iters_flat) / len(iters_flat)) if iters_flat else None,
+            "hit_max_iters_frac": (sum(hits_flat) / len(hits_flat)) if hits_flat else None,
+            "total_tflops": lvl_tflops,
+            "tflops_per_call": (lvl_tflops / n_calls) if n_calls > 0 else 0.0,
+            "tflops_per_ep": lvl_tflops / n_eps,
+            "total_wall_s": lvl_wall,
+        }
+
+        wr_counts: dict[str, int] = {}
+        for r in recs:
+            wr = r.get("wake_reason")
+            if isinstance(wr, str) and wr:
+                wr_counts[wr] = wr_counts.get(wr, 0) + 1
+        if wr_counts:
+            wake_reasons_all[lvl] = wr_counts
+            post_init_total = sum(v for k, v in wr_counts.items() if k != "init")
+            router_hits = sum(v for k, v in wr_counts.items() if k != "init" and "router" in k)
+            entry["router_participating_frac"] = (
+                router_hits / post_init_total if post_init_total > 0 else None
+            )
+            entry["wake_reasons"] = wr_counts
+
+        levels_summary[lvl] = entry
+
+    return {
+        "num_episodes": int(n_eps),
+        "total_tflops": total_tflops,
+        "tflops_per_ep": total_tflops / n_eps,
+        "total_wall_s": total_wall_s,
+        "levels": levels_summary,
+        "wake_reasons": wake_reasons_all,
+    }
+
+
+def format_detailed_eval_report(
+    eval_out_dir: Path | None,
+    xray_path: Path | None,
+    *,
+    latest_csv: dict[str, float] | None = None,
+) -> str:
+    """Format a multi-section Planning + Compute + Wakeup + X-Ray + Health report."""
+    lines: list[str] = ["=" * 76, "=== Detailed Evaluation, Compute & Latent X-Ray Report ===", "=" * 76]
+    eval_metrics_raw: dict[str, object] = {}
+    eval_scalars: dict[str, float] = {}
+    compute: dict[str, object] = {}
+
+    if eval_out_dir is not None:
+        m_path = Path(eval_out_dir) / "metrics.yaml"
+        eval_metrics_raw = _parse_metrics_yaml(m_path)
+        eval_scalars = _parse_simple_yaml_scalars(m_path)
+        compute = summarize_planning_compute(Path(eval_out_dir))
+
+    # Section A: Planning Summary
+    if eval_metrics_raw:
+        sr = _safe_float(eval_metrics_raw.get("success_rate"))
+        ep_succ = eval_metrics_raw.get("episode_successes")
+        n_tasks = len(ep_succ) if isinstance(ep_succ, list) and ep_succ else compute.get("num_episodes")
+        solved_idxs = (
+            [i for i, ok in enumerate(ep_succ) if ok]
+            if isinstance(ep_succ, list)
+            else []
+        )
+        steps_ok = _safe_float(eval_metrics_raw.get("steps_to_success_success_only"))
+        eval_sec = _safe_float(eval_metrics_raw.get("evaluation_time"))
+        t_mult = _safe_float(eval_metrics_raw.get("threshold_multiplier"))
+        eval_taus = eval_metrics_raw.get("eval_taus")
+        lines.append("[1. Planning Performance]")
+        if sr is not None:
+            solved_part = (
+                f" ({len(solved_idxs)}/{n_tasks} solved)"
+                if isinstance(n_tasks, int) and n_tasks > 0 and isinstance(ep_succ, list)
+                else ""
+            )
+            lines.append(f"  Success Rate          : {sr:.1f}%{solved_part}")
+        if steps_ok is not None:
+            lines.append(f"  Mean Steps (Success)  : {steps_ok:.2f}")
+        if eval_sec is not None:
+            lines.append(f"  Eval Wall Time        : {fmt_duration(eval_sec)}")
+        if t_mult is not None or isinstance(eval_taus, dict):
+            tau_s = (
+                ", ".join(f"{k}={_fmt_opt(_safe_float(v), '.4f')}" for k, v in sorted(eval_taus.items()))
+                if isinstance(eval_taus, dict)
+                else "-"
+            )
+            lines.append(f"  Slider Multiplier     : {_fmt_opt(t_mult, '.2f')} | eval_taus: {tau_s}")
+        if solved_idxs:
+            lines.append(f"  Solved Task Indices   : {solved_idxs}")
+
+    # Section B: Compute & Wakeup Telemetry
+    if compute:
+        lines.append("\n[2. Planner Compute & Wakeup Telemetry]")
+        lines.append(
+            f"  Total Compute         : {float(compute['tflops_per_ep']):.2f} TFLOPs/ep "
+            f"({float(compute['total_tflops']):.1f} total over {compute['num_episodes']} ep, "
+            f"solver wall={fmt_duration(float(compute['total_wall_s']))})"
+        )
+        hdr = f"  {'Lvl':>3} | {'Calls/ep':>8} | {'Wake%':>7} | {'mean_H':>6} | {'Iters':>6} | {'HitMax%':>7} | {'TF/call':>7} | {'TF/ep':>7}"
+        lines.append(hdr)
+        lines.append("  " + "-" * (len(hdr) - 2))
+        levels = compute.get("levels") or {}
+        if isinstance(levels, dict):
+            for lvl in sorted(levels):
+                info = levels[lvl]
+                wake_pct = f"{100.0 * info['wakeup_rate']:.1f}%" if info.get("wakeup_rate") is not None else "-"
+                hit_pct = (
+                    f"{100.0 * info['hit_max_iters_frac']:.1f}%"
+                    if info.get("hit_max_iters_frac") is not None
+                    else "-"
+                )
+                lines.append(
+                    f"  L{lvl:<2} | {info['calls_per_ep']:>8.1f} | {wake_pct:>7} | "
+                    f"{_fmt_opt(_safe_float(info.get('mean_horizon')), '.2f'):>6} | "
+                    f"{_fmt_opt(_safe_float(info.get('mean_iters')), '.1f'):>6} | "
+                    f"{hit_pct:>7} | {info['tflops_per_call']:>7.3f} | {info['tflops_per_ep']:>7.2f}"
+                )
+            for lvl in sorted(levels):
+                info = levels[lvl]
+                wr = info.get("wake_reasons")
+                if isinstance(wr, dict) and wr:
+                    wr_str = ", ".join(f"{k}={v}" for k, v in sorted(wr.items()))
+                    r_frac = info.get("router_participating_frac")
+                    r_note = f" | router-driven(post-init)={100.0 * r_frac:.1f}%" if r_frac is not None else ""
+                    lines.append(f"  L{lvl} Wake Reasons      : {wr_str}{r_note}")
+
+    # Section C: Offline Latent X-Ray
+    xray_data: dict | None = None
+    if xray_path is not None and Path(xray_path).is_file():
+        try:
+            xray_data = json.loads(Path(xray_path).read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            xray_data = None
+    if isinstance(xray_data, dict):
+        lines.append("\n[3. Offline Latent X-Ray Diagnostics]")
+        ol = xray_data.get("open_loop_rollout") or {}
+        gm = xray_data.get("goal_monotonicity") or {}
+        gd = xray_data.get("gd_landscape_audit") or {}
+        if ol:
+            lines.append(f"  Open-Loop NMSE        : {_fmt_opt(_safe_float(ol.get('mean_nmse')), '.4f')}")
+        if gm:
+            gm_parts = []
+            for lk in sorted(gm):
+                if isinstance(gm[lk], dict):
+                    gm_parts.append(
+                        f"{lk}: rho={_fmt_opt(_safe_float(gm[lk].get('spearman_rho')), '.3f')} "
+                        f"(r={_fmt_opt(_safe_float(gm[lk].get('pearson_r')), '.3f')})"
+                    )
+            if gm_parts:
+                lines.append(f"  Goal Monotonicity     : {' | '.join(gm_parts)}")
+        if gd:
+            c_gt = _safe_float(gd.get("cost_gt_mean"))
+            gd_fin = _safe_float(gd.get("gd_final_mean"))
+            ratio = (gd_fin / c_gt) if (c_gt is not None and c_gt > 0 and gd_fin is not None) else None
+            lines.append(
+                f"  GD Landscape          : cost_gt={_fmt_opt(c_gt, '.4f')}, gd_final={_fmt_opt(gd_fin, '.4f')} "
+                f"(ratio={_fmt_opt(ratio, '.2f')}x), cos={_fmt_opt(_safe_float(gd.get('gt_planned_cosine_mean')), '.3f')}, "
+                f"hit_max={_fmt_opt(_safe_float(gd.get('hit_max_iters_fraction')), '.3f')}"
+            )
+
+        rp = xray_data.get("ridge_probes") or {}
+        if isinstance(rp, dict) and rp:
+            lines.append("  Linear Ridge Probes (R^2):")
+            for lvl_key in sorted(rp):
+                stage_map = rp[lvl_key]
+                if not isinstance(stage_map, dict):
+                    continue
+                for stage_key in ("pre_proj", "post_proj"):
+                    targets = stage_map.get(stage_key)
+                    if not isinstance(targets, dict) or not targets:
+                        continue
+                    t_str = ", ".join(
+                        f"{tk}={_fmt_opt(_safe_float((tv or {}).get('r2')), '.3f')}"
+                        for tk, tv in sorted(targets.items())
+                        if isinstance(tv, dict)
+                    )
+                    if t_str:
+                        lines.append(f"    {lvl_key}.{stage_key:<9s}: {t_str}")
+
+        nb = xray_data.get("nadijepa_boundaries") or {}
+        if isinstance(nb, dict) and nb.get("enabled"):
+            lvls = nb.get("levels") or {}
+            for lk in sorted(lvls):
+                info = lvls[lk]
+                if not isinstance(info, dict):
+                    continue
+                lines.append(
+                    f"  Router ({lk})         : tau={_fmt_opt(_safe_float(info.get('tau')), '.4f')}, "
+                    f"F={_fmt_opt(_safe_float(info.get('mean_boundary_rate')), '.3f')}, "
+                    f"mean_dt={_fmt_opt(_safe_float(info.get('mean_chunk_dt')), '.2f')}, "
+                    f"dt1={_fmt_opt(_safe_float(info.get('dt1_fraction')), '.3f')}, "
+                    f"dt2_5={_fmt_opt(_safe_float(info.get('dt_2_to_5_fraction')), '.3f')}, "
+                    f"dt>=10={_fmt_opt(_safe_float(info.get('dt_ge_10_fraction')), '.3f')}"
+                )
+            ma = nb.get("motion_alignment") or {}
+            if isinstance(ma, dict) and ma:
+                mov_dt = _safe_float(((ma.get("moving_chunks") or {}).get("mean_dt")))
+                pau_dt = _safe_float(((ma.get("pause_chunks") or {}).get("mean_dt")))
+                lines.append(
+                    f"  Motion Alignment      : F(mov/pau)={_fmt_opt(_safe_float(ma.get('moving_boundary_rate')), '.3f')}/"
+                    f"{_fmt_opt(_safe_float(ma.get('pause_boundary_rate')), '.3f')}, "
+                    f"F(trn/str)={_fmt_opt(_safe_float(ma.get('turn_boundary_rate')), '.3f')}/"
+                    f"{_fmt_opt(_safe_float(ma.get('straight_boundary_rate')), '.3f')}, "
+                    f"TURN/STR={_fmt_opt(_safe_float(ma.get('turn_over_straight_ratio')), '.2f')}x, "
+                    f"mov_dt={_fmt_opt(mov_dt, '.2f')}, pau_dt={_fmt_opt(pau_dt, '.2f')}, "
+                    f"speed_rho={_fmt_opt(_safe_float(ma.get('speed_score_spearman')), '+.3f')}"
+                )
+            tp = nb.get("distractor_teleport_immunity") or {}
+            if isinstance(tp, dict) and tp:
+                lines.append(
+                    f"  Teleport Boundary     : tp={_fmt_opt(_safe_float(tp.get('teleport_boundary_rate')), '.3f')} "
+                    f"vs non_tp={_fmt_opt(_safe_float(tp.get('non_teleport_boundary_rate')), '.3f')}"
+                )
+
+    # Section D: Automated Health Checks
+    checks = evaluate_diagnostic_health(xray_data, eval_scalars, latest_csv)
+    if checks:
+        lines.append("\n[4. Automated Diagnostic Health Checks]")
+        for level, name, detail in checks:
+            icon = "✅" if level == "OK" else "⚠️ "
+            lines.append(f"  {icon} [{level:<7s}] {name:<22s} {detail}")
+
+    lines.append("=" * 76)
+    return "\n".join(lines)
+
+
 def evaluate_diagnostic_health(
     xray: dict | None,
     eval_metrics: dict[str, float] | None,
@@ -720,7 +1074,7 @@ def evaluate_diagnostic_health(
 
 
 class ExperimentRunner:
-    """Unified runner for all Colab Push-T (12) and Kaggle FourRoom train/eval (8 + 12) notebooks."""
+    """Unified runner for Colab Train/Eval and Kaggle Mini/E2E NadiJEPA notebooks."""
 
     FOURROOM_MINI_TRANSITIONS = 250_000
 
@@ -1792,10 +2146,14 @@ class ExperimentRunner:
         eval_out_dir: Path,
         num_tasks: int,
         log_prefix: str = "eval",
+        overrides_override: list[str] | tuple[str, ...] | None = None,
     ) -> Path:
         n_gpus = self.gpu_count()
         num_shards = max(1, min(n_gpus, int(num_tasks))) if n_gpus > 0 else 1
         eval_out_dir.mkdir(parents=True, exist_ok=True)
+        active_overrides = (
+            list(overrides_override) if overrides_override is not None else list(self.eval_overrides)
+        )
 
         if num_shards == 1:
             log_path = self.log_dir / f"{log_prefix}_shard0.log"
@@ -1814,7 +2172,7 @@ class ExperimentRunner:
                 f"policy={ckpt_path}",
                 f"eval.num_eval={num_tasks}",
                 f"output.dir={eval_out_dir}",
-                *self.eval_overrides,
+                *active_overrides,
             ]
             with open(log_path, "w") as lf:
                 proc = subprocess.Popen(
@@ -1849,7 +2207,7 @@ class ExperimentRunner:
                     f"+eval.num_shards={num_shards}",
                     f"+eval.shard_idx={shard_idx}",
                     f"output.dir={eval_out_dir}",
-                    *self.eval_overrides,
+                    *active_overrides,
                 ]
                 log_path = self.log_dir / f"{log_prefix}_shard{shard_idx}.log"
                 lf = open(log_path, "w")
@@ -1898,7 +2256,7 @@ class ExperimentRunner:
                         f"policy={ckpt_path}",
                         f"eval.num_eval={num_tasks}",
                         f"output.dir={eval_out_dir}",
-                        *self.eval_overrides,
+                        *active_overrides,
                     ],
                     cwd=self.repo_dir / "h_jepa",
                     env=agg_env,
@@ -2056,6 +2414,13 @@ class ExperimentRunner:
         )
         return ckpts[-1]
 
+    def _detected_gpu_name(self) -> str:
+        try:
+            hw = self.detect_hardware_info()
+            return str(hw.get("gpu_name", ""))
+        except Exception:
+            return ""
+
     def run_eval(self) -> tuple[Path | None, Path | None]:
         """Run (sharded) planning evaluation on the final completed checkpoint."""
         with self.cell_timer("Planning Eval"):
@@ -2068,6 +2433,16 @@ class ExperimentRunner:
                     "Reconnect to the same GPU with RESUME_MODE='require' and click Run All to continue."
                 )
                 return None, None
+            if (
+                self.platform == "colab"
+                and self.spec.is_nadi
+                and int(self.eval_num_tasks) >= 20
+                and "T4" in self._detected_gpu_name().upper()
+            ):
+                print(
+                    "ℹ️  Running NadiJEPA 50-task FP32 eval on 1× T4: math matches L4/A100, "
+                    "but expect ~3-4h wall time (L4 is faster for full NadiJEPA evals)."
+                )
             ckpt_path = self.locate_final_ckpt()
             print("Evaluating checkpoint:", ckpt_path)
             eval_tag = self._eval_tag()
@@ -2079,6 +2454,154 @@ class ExperimentRunner:
                 log_prefix="eval",
             )
             return ckpt_path, eval_out_dir
+
+    def run_eval_suite(
+        self,
+        *,
+        run_main: bool = True,
+        run_every_step_replan: bool = False,
+        slider_multipliers: tuple[float, ...] | list[float] = (),
+    ) -> list[dict[str, object]]:
+        """Run main Planning Eval plus optional Arm 5 every-step replan and threshold slider sweeps."""
+        results: list[dict[str, object]] = []
+        ckpt_path: Path | None = None
+
+        if run_main:
+            ckpt_path, main_dir = self.run_eval()
+            if main_dir is not None:
+                results.append(
+                    {
+                        "tag": self._eval_tag().rstrip("_") or "main",
+                        "ckpt_path": ckpt_path,
+                        "eval_out_dir": main_dir,
+                        "metrics": _parse_metrics_yaml(main_dir / "metrics.yaml"),
+                        "compute": summarize_planning_compute(main_dir),
+                    }
+                )
+        elif not self.is_training_paused():
+            ckpt_path = self.locate_final_ckpt()
+
+        if ckpt_path is None:
+            return results
+
+        if run_every_step_replan:
+            if not self.spec.is_nadi:
+                print(f"Skipping RUN_EVERY_STEP_REPLAN: arm={self.arm!r} is not dynamic-chunking.")
+            elif self.arm == "5_every_step_replan_l2":
+                print("Skipping extra every_step_replan run: main run is already 5_every_step_replan_l2.")
+            else:
+                with self.cell_timer("Planning Eval (Arm 5 Every-Step Replan)"):
+                    out_dir = self.run_dir / f"planning_eval_everystep_n{self.eval_num_tasks}"
+                    base_ov = [
+                        o
+                        for o in self.spec.eval_overrides
+                        if not o.startswith("nadi_plan.every_step_replan=")
+                    ]
+                    base_ov.append("nadi_plan.every_step_replan=true")
+                    self._run_planning_eval_for_ckpt(
+                        ckpt_path=ckpt_path,
+                        eval_out_dir=out_dir,
+                        num_tasks=self.eval_num_tasks,
+                        log_prefix="eval_everystep",
+                        overrides_override=base_ov,
+                    )
+                    results.append(
+                        {
+                            "tag": "everystep",
+                            "ckpt_path": ckpt_path,
+                            "eval_out_dir": out_dir,
+                            "metrics": _parse_metrics_yaml(out_dir / "metrics.yaml"),
+                            "compute": summarize_planning_compute(out_dir),
+                        }
+                    )
+
+        for r_raw in slider_multipliers or ():
+            r_val = float(r_raw)
+            if not self.spec.is_nadi:
+                print(f"Skipping slider r={r_val:.2f}: arm={self.arm!r} is not dynamic-chunking.")
+                continue
+            if run_main and abs(r_val - float(self.threshold_multiplier)) < 1e-6:
+                continue
+            tag = f"r{r_val:.2f}"
+            with self.cell_timer(f"Planning Eval (Slider {tag})"):
+                out_dir = self.run_dir / f"planning_eval_{tag}_n{self.eval_num_tasks}"
+                sl_ov = list(self.spec.eval_overrides)
+                if abs(r_val - 1.0) >= 1e-6:
+                    sl_ov.extend(
+                        [
+                            f"nadi_plan.threshold_multiplier={r_val}",
+                            f"nadi_plan.eval_calibration_dataset={self.data_dir / self.val_h5_name}",
+                        ]
+                    )
+                self._run_planning_eval_for_ckpt(
+                    ckpt_path=ckpt_path,
+                    eval_out_dir=out_dir,
+                    num_tasks=self.eval_num_tasks,
+                    log_prefix=f"eval_{tag}",
+                    overrides_override=sl_ov,
+                )
+                results.append(
+                    {
+                        "tag": tag,
+                        "ckpt_path": ckpt_path,
+                        "eval_out_dir": out_dir,
+                        "metrics": _parse_metrics_yaml(out_dir / "metrics.yaml"),
+                        "compute": summarize_planning_compute(out_dir),
+                    }
+                )
+
+        if len(results) > 1:
+            print("\n=== Eval Suite Side-by-Side Comparison ===")
+            hdr = f"{'Tag':<14} | {'SR %':>6} | {'Steps':>7} | {'Total TF/ep':>11} | {'L2 TF/ep':>9} | {'L2 Wake%':>8}"
+            print(hdr)
+            print("-" * len(hdr))
+            for item in results:
+                m = item.get("metrics") or {}
+                c = item.get("compute") or {}
+                lvls = (c.get("levels") or {}) if isinstance(c, dict) else {}
+                l2 = lvls.get(2) or {}
+                sr_s = _fmt_opt(_safe_float(m.get("success_rate")), ".1f")
+                st_s = _fmt_opt(_safe_float(m.get("steps_to_success_success_only")), ".2f")
+                tot_s = _fmt_opt(_safe_float(c.get("tflops_per_ep") if isinstance(c, dict) else None), ".2f")
+                l2_tf = _fmt_opt(_safe_float(l2.get("tflops_per_ep")), ".2f")
+                l2_wk = (
+                    f"{100.0 * float(l2['wakeup_rate']):.1f}%"
+                    if _safe_float(l2.get("wakeup_rate")) is not None
+                    else "-"
+                )
+                print(
+                    f"{str(item['tag']):<14} | {sr_s:>6} | {st_s:>7} | {tot_s:>11} | {l2_tf:>9} | {l2_wk:>8}"
+                )
+            print("-" * len(hdr))
+
+        return results
+
+    def print_detailed_eval_report(
+        self,
+        *,
+        eval_out_dir: Path | None = None,
+        xray_path: Path | None = None,
+    ) -> str:
+        """Print and persist a comprehensive Planning + Compute + Wakeup + X-Ray report."""
+        eval_tag = self._eval_tag()
+        if eval_out_dir is None:
+            cand = self.run_dir / f"planning_eval_{eval_tag}n{self.eval_num_tasks}"
+            eval_out_dir = cand if cand.is_dir() else None
+        if xray_path is None:
+            cand_x = self.run_dir / f"probe_xray_{eval_tag}n{self.eval_num_tasks}.json"
+            xray_path = cand_x if cand_x.is_file() else None
+        latest_csv, _ = parse_training_metrics_csv(self.run_dir)
+        report_text = format_detailed_eval_report(
+            eval_out_dir,
+            xray_path,
+            latest_csv=latest_csv or None,
+        )
+        print("\n" + report_text)
+        report_path = self.run_dir / f"eval_report_{eval_tag}n{self.eval_num_tasks}.txt"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(report_text + "\n", encoding="utf-8")
+        print(f"Saved detailed eval report: {report_path}")
+        return report_text
 
     def run_xray(
         self,
@@ -2137,15 +2660,30 @@ class ExperimentRunner:
                 f"Status        : ⏸️  PAUSED ({st.get('reason')}, boundary={st.get('boundary')}) "
                 f"at epoch {st.get('epoch')}/{st.get('max_epochs')}, step={st.get('global_step')}"
             )
-            print("Next Step     : Attach this notebook's output under Kaggle 'Add Input', set RESUME_MODE='require',")
-            print("                and click 'Save & Run All' to continue training (input is auto-discovered).")
+            if self.platform == "colab":
+                print(
+                    "Next Step     : Reconnect to the same GPU type, set RESUME_MODE='require', "
+                    "and click 'Run All' to continue training (checkpoint persisted on Google Drive)."
+                )
+            else:
+                print(
+                    "Next Step     : Attach this notebook's output under Kaggle 'Add Input', set RESUME_MODE='require',"
+                )
+                print("                and click 'Save & Run All' to continue training (input is auto-discovered).")
         elif self._is_training_completed(self.run_dir):
             final_ckpt = self.locate_final_ckpt()
             print(f"Status        : ✅ TRAINING COMPLETE ({final_ckpt.name})")
-            print(
-                f"Next Step     : Run Eval & X-Ray in this notebook with "
-                f"SKIP_TRAINING=True (ARM={self.arm!r})."
-            )
+            if self.platform == "colab":
+                print(
+                    f"Next Step     : Open notebooks/colab/{self.env}/{self.env}_eval.ipynb "
+                    f"(with ARM={self.arm!r}, SEED={self.seed}, DATASET_MODE={self.dataset_mode!r}) "
+                    "to run full Eval & detailed X-Ray."
+                )
+            else:
+                print(
+                    f"Next Step     : Run Eval & X-Ray in this notebook with "
+                    f"SKIP_TRAINING=True (ARM={self.arm!r})."
+                )
         else:
             print(f"Status        : {st.get('status') if st else 'unknown'}")
         print("-" * 68)

@@ -1,13 +1,13 @@
-"""Deterministically generate the 4 consolidated NadiJEPA notebooks:
-- 2 Google Colab (`L4`/`A100` `bf16-mixed` + Drive) all-in-one parameterized notebooks:
-  - `notebooks/colab/fourroom/fourroom_nadijepa.ipynb` (FourRoom full 1M paper runs)
-  - `notebooks/colab/pusht/pusht_nadijepa.ipynb` (Push-T full 18.5k paper runs)
+"""Deterministically generate the 6 consolidated NadiJEPA notebooks:
+- 4 Google Colab (`L4`/`A100` `bf16-mixed` + Drive) split Train & Eval notebooks:
+  - `notebooks/colab/fourroom/fourroom_train.ipynb` & `fourroom_eval.ipynb` (FourRoom full 1M paper runs)
+  - `notebooks/colab/pusht/pusht_train.ipynb` & `pusht_eval.ipynb` (Push-T full 18.5k paper runs)
 - 2 Kaggle (`T4 x2`) end-to-end mini/pilot test notebooks under `notebooks/kaggle/test/`:
   - `notebooks/kaggle/test/fourroom_mini_e2e.ipynb` (`fourroom_mini` 250k Stage-0 gate)
   - `notebooks/kaggle/test/pusht10k_e2e.ipynb` (`pusht10k` pilot test)
 
 Usage:
-    python scripts/generate_notebooks.py           # Generate all 4 notebooks & prune stale files
+    python scripts/generate_notebooks.py           # Generate all 6 notebooks & prune stale files
     python scripts/generate_notebooks.py --check   # Verify checked-in notebooks match generator output
 """
 
@@ -48,24 +48,28 @@ COLAB_SPECS: tuple[dict[str, str], ...] = (
     {
         "env": "fourroom",
         "env_label": "FourRoom Distractors",
-        "filename": "fourroom_nadijepa.ipynb",
+        "train_filename": "fourroom_train.ipynb",
+        "eval_filename": "fourroom_eval.ipynb",
         "dataset_mode": "fourroom_full",
         "dataset_options": '"fourroom_full" (1M transitions, paper parity) | "fourroom_mini" (250k fast A/B)',
         "epochs_comment": '"auto" (7 for FourRoom) | int (e.g. 1 for a quick smoke test)',
         "extra_override_example": 'e.g. ("nadi_plan.h_cap=8",) or ("hierarchical_plan_config.level2.horizon=24",)',
         "session_hint": "~3-4h/epoch on L4 in exact paper bf16-mixed precision",
         "download_desc": "Download official FourRoom Distractors dataset (`1M`) & 50-task eval trajectories",
+        "download_val_desc": "Download FourRoom val HDF5 & 50-task eval trajectories (`--skip-train-h5` automatic)",
     },
     {
         "env": "pusht",
         "env_label": "Push-T",
-        "filename": "pusht_nadijepa.ipynb",
+        "train_filename": "pusht_train.ipynb",
+        "eval_filename": "pusht_eval.ipynb",
         "dataset_mode": "pusht_full",
         "dataset_options": '"pusht_full" (18,487-ep paper parity) | "pusht10k" (10k-ep) | "pusht5k" (5k-ep)',
         "epochs_comment": '"auto" (9 for Push-T) | int (e.g. 1 for a quick smoke test)',
         "extra_override_example": 'e.g. ("nadi_plan.h_cap=8",)',
         "session_hint": "e.g. MAX_SESSION_EPOCHS = 2 for ~6.4h L4 chunks in bf16-mixed",
         "download_desc": "Download public Push-T dataset & 50-task eval trajectories",
+        "download_val_desc": "Download Push-T val HDF5 & 50-task eval trajectories (`--skip-train-h5` automatic)",
     },
 )
 
@@ -100,46 +104,37 @@ print(f'Google Drive mounted: {Path("/content/drive/MyDrive").exists()}')""",
     )
 
 
-def _colab_config_source(cfg: dict[str, str]) -> str:
-    return f"""# === Cell 2: User Configuration — {cfg['env_label']} Parameterized Runner (All Arms) ===
+def _colab_train_config_source(cfg: dict[str, str]) -> str:
+    return f"""# === Cell 2: User Configuration — {cfg['env_label']} Training Notebook (Trainable Arms) ===
 
 REPO_URL = "https://github.com/hanriman/nadiJEPA.git"
 REPO_BRANCH = "main"
 
-# Arm & Dataset Selection ({cfg['env_label']}):
+# Trainable Arm & Dataset Selection ({cfg['env_label']}):
 #   Main L=2   : "6_nadijepa_l2" (Full NadiJEPA) | "1b_varclip_l2" (Control s=2) | "1b_varclip_s3_l2" (Control s=3)
-#   Official 1a: "1a_baseline_l2" | "1a_lewm" | "1a_baseline_l3" (downloads official ckpt when TRAIN_FROM_SCRATCH=False)
-#   Eval-only  : "5_every_step_replan_l2" (reuses trained 6_nadijepa_l2 ckpt)
 #   Ablations  : "2_no_adaln_l2" | "4_pointwise_only_l2" | "4b_uncalibrated_l2" | "3_no_dechunk_loss_l2"
 #   L=3        : "6_nadijepa_l3" | "1b_varclip_l3"
+#   (Zero-train 1a baselines, Arm 5 every-step replan, and slider/horizon evals run in {cfg['eval_filename']})
 ARM = "6_nadijepa_l2"
-SEED = 42                      # 42 | 43 | 44 (official H-JEPA checkpoints exist for 42, 43, 44)
+SEED = 42                      # 42 | 43 | 44
 DATASET_MODE = "{cfg['dataset_mode']}" # {cfg['dataset_options']}
 TOTAL_TRANSITIONS = None       # None (DATASET_MODE default) | int (custom transition cap)
 
 # Training Schedule (keep MAX_EPOCHS fixed across resumed sessions for cosine LR)
-TRAIN_FROM_SCRATCH = False     # Only applies to 1a_* arms: False downloads official ckpt, True trains from scratch
+TRAIN_FROM_SCRATCH = False     # Only applies if selecting 1a_* explicitly
 MAX_EPOCHS = "auto"            # {cfg['epochs_comment']}
 TRAIN_STEPS_PER_EPOCH = "all"  # "all" (full dataset) | int (e.g. 100 steps for a ~2-min test)
 VAL_STEPS_PER_EPOCH = "all"    # "all" (full val set) | int (e.g. 10 steps for a quick test)
 CLIP_START_STRIDE = "auto"     # "auto" (3 for varclip/nadi, 1 for 1a) | int override
 GLOBAL_BATCH_SIZE = 128        # Clips per optimizer step (keep 128 for SIGReg parity)
-SKIP_TRAINING = False          # True to skip training and evaluate an existing checkpoint on Drive
 
 # Multi-Session Resume & Post-Session Diagnostics (validated BEFORE pre-flight tests & data download)
 RESUME_MODE = "fresh"          # "fresh" (Session 1; fails if ckpt exists) | "require" (Session 2+; fails if missing/wrong GPU)
 RESUME_EVERY_N_MINUTES = 15    # Background Drive safety checkpoint interval in minutes
 MAX_SESSION_EPOCHS = None      # Optional per-session epoch cap ({cfg['session_hint']})
 MAX_SESSION_MINUTES = None     # Optional wall-clock pause cap in minutes (e.g. 360)
-SESSION_XRAY_EPISODES = 16     # Tier A fast Latent X-Ray on paused session checkpoints (0 = off)
-SESSION_EVAL_TASKS = 2         # Tier B mini planning eval on paused session checkpoints (0 = off)
-
-# Evaluation & Probing (Threshold Slider & Horizon Controls)
-EVAL_NUM_TASKS = 50            # 50 (full paper benchmark) | 20 | 2 (quick test)
-THRESHOLD_MULTIPLIER = 1.0     # Inference slider r in {{0.75, 1.0, 1.20}} (1.0 uses checkpoint tau directly)
-EXTRA_EVAL_OVERRIDES = ()      # Optional Hydra eval overrides, {cfg['extra_override_example']}
-EVAL_TAG_SUFFIX = ""           # Optional output subdir tag, e.g. "hcap8" -> planning_eval_hcap8_n50
-PROBE_MAX_EPISODES = 40        # Validation episodes for Offline Latent X-Ray: 40 (full) | 8 (quick test)
+SESSION_XRAY_EPISODES = 16     # Tier A fast Latent X-Ray on paused/final session checkpoint (0 = off)
+SESSION_EVAL_TASKS = 2         # Tier B mini planning eval on paused/final session checkpoint (0 = off)
 RUN_PREFLIGHT_TESTS = True     # Run pytest suite before downloading data
 
 # Hardware & DataLoader Overrides (L4 / A100 uses bf16-mixed matching Official H-JEPA paper precision)
@@ -155,8 +150,8 @@ DRIVE_OUTPUT_SUBDIR = "Document/research/nadiJEPA"
 USE_WANDB = False"""
 
 
-def _colab_setup_source(cfg: dict[str, str]) -> str:
-    return f'''# === Cell 3: Clone Repo, Setup `uv` & Initialize Runner ===
+def _colab_train_setup_source(cfg: dict[str, str]) -> str:
+    return f'''# === Cell 3: Clone Repo, Setup `uv` & Initialize Training Runner ===
 import subprocess
 import sys
 
@@ -178,6 +173,7 @@ from scripts.notebook_runner import ExperimentRunner
 
 runner = ExperimentRunner(
     platform="colab",
+    mode="train",
     env="{cfg['env']}",
     arm=ARM,
     repo_dir=REPO_DIR,
@@ -190,18 +186,12 @@ runner = ExperimentRunner(
     val_steps_per_epoch=VAL_STEPS_PER_EPOCH,
     clip_start_stride=CLIP_START_STRIDE,
     global_batch_size=GLOBAL_BATCH_SIZE,
-    skip_training=SKIP_TRAINING,
     resume_mode=RESUME_MODE,
     resume_every_n_minutes=RESUME_EVERY_N_MINUTES,
     max_session_epochs=MAX_SESSION_EPOCHS,
     max_session_minutes=MAX_SESSION_MINUTES,
     session_xray_episodes=SESSION_XRAY_EPISODES,
     session_eval_tasks=SESSION_EVAL_TASKS,
-    eval_num_tasks=EVAL_NUM_TASKS,
-    threshold_multiplier=THRESHOLD_MULTIPLIER,
-    extra_eval_overrides=EXTRA_EVAL_OVERRIDES,
-    eval_tag_suffix=EVAL_TAG_SUFFIX,
-    probe_max_episodes=PROBE_MAX_EPISODES,
     run_preflight_tests=RUN_PREFLIGHT_TESTS,
     precision=PRECISION,
     grad_checkpointing=GRAD_CHECKPOINTING,
@@ -215,42 +205,110 @@ runner = ExperimentRunner(
 runner.setup_env()'''
 
 
-def build_colab_notebook(cfg: dict[str, str]) -> nbf.NotebookNode:
+def _colab_eval_config_source(cfg: dict[str, str]) -> str:
+    return f"""# === Cell 2: User Configuration — {cfg['env_label']} Evaluation & X-Ray Notebook ===
+
+REPO_URL = "https://github.com/hanriman/nadiJEPA.git"
+REPO_BRANCH = "main"
+
+# Arm & Dataset Selection ({cfg['env_label']}):
+#   Trained    : "6_nadijepa_l2" | "1b_varclip_l2" | "1b_varclip_s3_l2" | "2_no_adaln_l2" | "4_pointwise_only_l2" | "6_nadijepa_l3" | "1b_varclip_l3"
+#   Zero-train : "1a_baseline_l2" | "1a_lewm" | "1a_baseline_l3" | "5_every_step_replan_l2"
+ARM = "6_nadijepa_l2"
+SEED = 42                      # 42 | 43 | 44
+DATASET_MODE = "{cfg['dataset_mode']}" # {cfg['dataset_options']}
+TOTAL_TRANSITIONS = None       # Match training notebook (usually None)
+
+# Planning Evaluation, X-Ray & Optional RQ2 / Horizon Sweeps
+EVAL_NUM_TASKS = 50            # 50 (full paper benchmark) | 20 | 2 (quick test)
+PROBE_MAX_EPISODES = 40        # Validation episodes for Offline Latent X-Ray: 40 (full) | 8 (quick test)
+THRESHOLD_MULTIPLIER = 1.0     # Inference slider r (1.0 uses checkpoint tau directly)
+EXTRA_EVAL_OVERRIDES = ()      # Optional Hydra eval overrides, {cfg['extra_override_example']}
+EVAL_TAG_SUFFIX = ""           # Optional output subdir tag, e.g. "hcap8" -> planning_eval_hcap8_n50
+RUN_EVERY_STEP_REPLAN = False  # True to also run Arm 5 (every_step_replan=true) on the same checkpoint
+SLIDER_SWEEP = ()              # Optional tuple of extra slider multipliers, e.g. (0.75, 1.20)
+RUN_PREFLIGHT_TESTS = True     # Run pytest suite before downloading val data
+
+# Google Drive Output & Logging (reads trained *_object.ckpt & saves eval/xray/report/.zip here)
+DRIVE_OUTPUT_SUBDIR = "Document/research/nadiJEPA\""""
+
+
+def _colab_eval_setup_source(cfg: dict[str, str]) -> str:
+    return f'''# === Cell 3: Clone Repo, Setup `uv` & Initialize Eval Runner ===
+import subprocess
+import sys
+
+WORK_ROOT = Path("/content") if Path("/content").exists() else Path.cwd() / "_colab_local"
+WORK_ROOT.mkdir(parents=True, exist_ok=True)
+REPO_DIR = WORK_ROOT / "nadiJEPA"
+
+if not (REPO_DIR / ".git").exists():
+    subprocess.run(["git", "clone", "--branch", REPO_BRANCH, REPO_URL, str(REPO_DIR)], check=True)
+else:
+    subprocess.run(["git", "fetch", "origin", REPO_BRANCH], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "checkout", REPO_BRANCH], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "pull", "--ff-only", "origin", REPO_BRANCH], cwd=REPO_DIR, check=True)
+
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+
+from scripts.notebook_runner import ExperimentRunner
+
+runner = ExperimentRunner(
+    platform="colab",
+    mode="eval",
+    env="{cfg['env']}",
+    arm=ARM,
+    repo_dir=REPO_DIR,
+    seed=SEED,
+    dataset_mode=DATASET_MODE,
+    total_transitions=TOTAL_TRANSITIONS,
+    eval_num_tasks=EVAL_NUM_TASKS,
+    threshold_multiplier=THRESHOLD_MULTIPLIER,
+    extra_eval_overrides=EXTRA_EVAL_OVERRIDES,
+    eval_tag_suffix=EVAL_TAG_SUFFIX,
+    probe_max_episodes=PROBE_MAX_EPISODES,
+    run_preflight_tests=RUN_PREFLIGHT_TESTS,
+    drive_output_subdir=DRIVE_OUTPUT_SUBDIR,
+)
+runner.setup_env()'''
+
+
+def build_colab_train_notebook(cfg: dict[str, str]) -> nbf.NotebookNode:
     nb = nbf.v4.new_notebook()
     nb.metadata = {
         "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
         "language_info": {"name": "python", "version": "3.11"},
     }
     env = cfg["env"]
-    prefix = f"colab_{env}_nadijepa"
+    prefix = f"colab_{env}_train"
     nb.cells = [
         _md_cell(
             f"{prefix}_md",
-            f"""# NadiJEPA (Colab `L4`/`A100` `bf16-mixed`) — {cfg['env_label']} Parameterized Runner
+            f"""# NadiJEPA (Colab `L4`/`A100` `bf16-mixed`) — {cfg['env_label']} Training Notebook
 
-Single parameterized Google Colab notebook covering every full-benchmark **{cfg['env_label']}** run in [`docs/experiment_design.md`](../../../docs/experiment_design.md) in **exact `bf16-mixed` precision parity** with Official H-JEPA:
-- **Main Controls & Proposed (`RQ1`):** `ARM = "6_nadijepa_l2"` vs. `"1b_varclip_l2"` (`s=2`) & `"1b_varclip_s3_l2"` (`s=3`), plus zero-training official anchors (`"1a_baseline_l2"`, `"1a_lewm"`) and horizon controls (`EXTRA_EVAL_OVERRIDES`).
-- **Compute & Slider Sweeps (`RQ2`, zero training):** `"5_every_step_replan_l2"` or `"6_nadijepa_l2"` with `SKIP_TRAINING = True` and `THRESHOLD_MULTIPLIER` in `{{0.75, 1.20}}`.
-- **Ablations & Depth Scaling (`RQ3` / optional `L=3`):** `"2_no_adaln_l2"`, `"4_pointwise_only_l2"`, `"6_nadijepa_l3"`, `"1b_varclip_l3"`, etc.
+Dedicated **training-only** Google Colab notebook covering every trainable **{cfg['env_label']}** arm in [`docs/experiment_design.md`](../../../docs/experiment_design.md) in **exact `bf16-mixed` precision parity** with Official H-JEPA:
+- **Main Controls & Proposed (`RQ1`):** `ARM = "6_nadijepa_l2"` vs. `"1b_varclip_l2"` (`s=2`) & `"1b_varclip_s3_l2"` (`s=3`).
+- **Ablations & Depth Scaling (`RQ3` / optional `L=3`):** `"2_no_adaln_l2"`, `"4_pointwise_only_l2"`, `"4b_uncalibrated_l2"`, `"3_no_dechunk_loss_l2"`, `"6_nadijepa_l3"`, `"1b_varclip_l3"`.
 
-> **Persistent Output & Multi-Session Resume:** Checkpoints, logs, eval metrics, Latent X-Ray reports, and lean `.zip` archives persist on Google Drive (`/content/drive/MyDrive/Document/research/nadiJEPA`). Keep `MAX_EPOCHS` fixed across sessions ({cfg['session_hint']}), use `RESUME_MODE = "fresh"` on Session 1 and `RESUME_MODE = "require"` on Session 2+ (same GPU required). All downloads are public and token-free.
+> **Verify Training Quality Before Full Eval:** This notebook ends with post-session health diagnostics (`run_session_diagnostics()`) and prints a session summary. Once `TRAINING COMPLETE` is verified, open [`{cfg['eval_filename']}`](./{cfg['eval_filename']}) (Zero training compute; `--skip-train-h5` automatic) to run 50-task Planning Eval, detailed Compute/X-Ray reporting, RQ2 sweeps, and `.zip` packaging.
+>
+> **Persistent Multi-Session Resume:** Checkpoints persist on Google Drive (`/content/drive/MyDrive/Document/research/nadiJEPA`). Keep `MAX_EPOCHS` fixed across sessions ({cfg['session_hint']}), use `RESUME_MODE = "fresh"` on Session 1 and `RESUME_MODE = "require"` on Session 2+ (same GPU required). Zero tokens needed.
 
-### Notebook Flow
+### Notebook Flow (9 Cells)
 1. **Cell 1:** Session start timestamp, GPU check, and Google Drive mount.
-2. **Cell 2 *(Edit Here)*:** Select `ARM`, `SEED`, `DATASET_MODE`, training/resume settings, and eval/slider overrides.
-3. **Cell 3:** Clone/update repo, setup `uv` Python 3.11 environment, and initialize `ExperimentRunner`.
+2. **Cell 2 *(Edit Here)*:** Select trainable `ARM`, `SEED`, `DATASET_MODE`, training/resume caps, and hardware overrides.
+3. **Cell 3:** Clone/update repo, setup `uv` Python 3.11 environment, and initialize `ExperimentRunner(..., mode="train")`.
 4. **Cell 4:** Fail-loud resume/checkpoint & same-GPU fingerprint validation (`runner.validate_resume_state()`).
 5. **Cell 5:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).
 6. **Cell 6:** {cfg['download_desc']} (`runner.download_data()`).
-7. **Cell 7:** Train model in `bf16-mixed` (auto-skipped for eval-only `5_*` / official `1a_*` / `SKIP_TRAINING=True`).
-8. **Cell 8:** Post-session diagnostics on paused runs (Tier B 2-task eval + Tier A 16-ep X-Ray).
-9. **Cell 9:** Final 50-task {cfg['env_label']} Planning Eval (`runner.run_eval()`, skipped cleanly if paused).
-10. **Cell 10:** Final Offline Latent X-Ray (`runner.run_xray()`, skipped cleanly if paused).
-11. **Cell 11:** Package lean artifact `.zip` to Google Drive and print session timing summary.""",
+7. **Cell 7:** Train model in `bf16-mixed` with 15-min atomic Drive resume checkpoints (`runner.train()`).
+8. **Cell 8:** Post-session diagnostics (Tier B 2-task eval + Tier A 16-ep X-Ray + `[OK]/[WARNING]` health flags).
+9. **Cell 9:** Print session summary (`PAUSED` vs `TRAINING COMPLETE`) and next-step instructions for [`{cfg['eval_filename']}`](./{cfg['eval_filename']}).""",
         ),
         _colab_startup_cell(f"{prefix}_c1"),
-        _code_cell(f"{prefix}_c2", _colab_config_source(cfg)),
-        _code_cell(f"{prefix}_c3", _colab_setup_source(cfg)),
+        _code_cell(f"{prefix}_c2", _colab_train_config_source(cfg)),
+        _code_cell(f"{prefix}_c3", _colab_train_setup_source(cfg)),
         _code_cell(
             f"{prefix}_c4_validate",
             "# === Cell 4: Validate Resume State & Hardware Lock (Fail Loud Before Pre-Flight & Download) ===\nrunner.validate_resume_state()",
@@ -269,23 +327,90 @@ Single parameterized Google Colab notebook covering every full-benchmark **{cfg[
         ),
         _code_cell(
             f"{prefix}_c8_diag",
-            "# === Cell 8: Post-Session Diagnostics (Tier B Mini Eval + Tier A Latent X-Ray) ===\nSESSION_DIAG = runner.run_session_diagnostics()",
+            "# === Cell 8: Post-Session Diagnostics (Tier B Mini Eval + Tier A Latent X-Ray Gate) ===\nSESSION_DIAG = runner.run_session_diagnostics()",
         ),
         _code_cell(
-            f"{prefix}_c9_eval",
-            f"# === Cell 9: {cfg['env_label']} Planning Eval ===\nCKPT_PATH, EVAL_OUT_DIR = runner.run_eval()",
+            f"{prefix}_c9_summary",
+            """# === Cell 9: Print Training Session Summary & Next Steps ===
+SESSION_STATUS = runner.summarize_train_session(
+    session_start_time=NOTEBOOK_START_TIME,
+    session_start_str=NOTEBOOK_START_STR,
+)""",
+        ),
+    ]
+    return nb
+
+
+def build_colab_eval_notebook(cfg: dict[str, str]) -> nbf.NotebookNode:
+    nb = nbf.v4.new_notebook()
+    nb.metadata = {
+        "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+        "language_info": {"name": "python", "version": "3.11"},
+    }
+    env = cfg["env"]
+    prefix = f"colab_{env}_eval"
+    nb.cells = [
+        _md_cell(
+            f"{prefix}_md",
+            f"""# NadiJEPA (Colab FP32 Evaluation & X-Ray) — {cfg['env_label']} Eval Notebook
+
+Dedicated **evaluation-only** Google Colab notebook for trained checkpoints saved on Google Drive by [`{cfg['train_filename']}`](./{cfg['train_filename']}), plus zero-training baselines & sweeps:
+- **Main Eval:** Set `ARM`, `SEED`, and `DATASET_MODE` matching your trained checkpoint (`"6_nadijepa_l2"`, `"1b_varclip_l2"`, `"1b_varclip_s3_l2"`, `"2_no_adaln_l2"`, `"4_pointwise_only_l2"`, `"6_nadijepa_l3"`, etc.).
+- **Official Anchors (`1a`):** `ARM = "1a_baseline_l2"`, `"1a_lewm"`, or `"1a_baseline_l3"` downloads upstream checkpoints automatically.
+- **RQ2 & Horizon Controls:** Set `RUN_EVERY_STEP_REPLAN = True`, `SLIDER_SWEEP = (0.75, 1.20)`, or `EXTRA_EVAL_OVERRIDES` + `EVAL_TAG_SUFFIX`.
+
+> **Safe & Zero-Waste:** `mode="eval"` has no training step, verifies your final `*_object.ckpt` on Drive **before** downloading val data, and passes `--skip-train-h5` automatically. `eval.py` runs pure IEEE FP32 across `L4`/`A100`/`T4` (note: light `1a_*` runs fast on `T4` ~36m, while full 50-task NadiJEPA evals are much faster on `L4` ~1–1.5h vs ~3–4h on `1× T4`).
+
+### Notebook Flow (9 Cells)
+1. **Cell 1:** Session start timestamp, GPU check, and Google Drive mount.
+2. **Cell 2 *(Edit Here)*:** Select `ARM`, `SEED`, `DATASET_MODE`, task counts, slider/horizon controls, and optional `RUN_EVERY_STEP_REPLAN` / `SLIDER_SWEEP`.
+3. **Cell 3:** Clone/update repo, setup `uv` Python 3.11 environment, and initialize `ExperimentRunner(..., mode="eval")`.
+4. **Cell 4:** Fail-loud checkpoint check on Google Drive (`runner.validate_resume_state()`).
+5. **Cell 5:** Pre-flight `pytest` gate (`runner.run_preflight_tests()`).
+6. **Cell 6:** {cfg['download_val_desc']} (`runner.download_data()`).
+7. **Cell 7:** Run 50-task {cfg['env_label']} Planning Eval + optional RQ2 sweeps (`runner.run_eval_suite(...)`).
+8. **Cell 8:** Offline Latent X-Ray (`runner.run_xray()`) + Detailed Eval/Compute/X-Ray Report (`runner.print_detailed_eval_report(...)`).
+9. **Cell 9:** Package lean artifact `.zip` (including `eval_report_*.txt`) to Google Drive and print timing summary.""",
+        ),
+        _colab_startup_cell(f"{prefix}_c1"),
+        _code_cell(f"{prefix}_c2", _colab_eval_config_source(cfg)),
+        _code_cell(f"{prefix}_c3", _colab_eval_setup_source(cfg)),
+        _code_cell(
+            f"{prefix}_c4_validate",
+            "# === Cell 4: Verify Trained Checkpoint on Google Drive (Before Download) ===\nrunner.validate_resume_state()",
         ),
         _code_cell(
-            f"{prefix}_c10_xray",
-            "# === Cell 10: Offline Latent X-Ray ===\nXRAY_OUT = runner.run_xray(ckpt_path=CKPT_PATH, eval_out_dir=EVAL_OUT_DIR)",
+            f"{prefix}_c5_pytest",
+            "# === Cell 5: Pre-Flight pytest Gate ===\nrunner.run_preflight_tests()",
         ),
         _code_cell(
-            f"{prefix}_c11_zip",
-            """# === Cell 11: Package Lean Artifact `.zip` to Google Drive & Timing Summary ===
+            f"{prefix}_c6_download",
+            f"# === Cell 6: {cfg['download_val_desc']} ===\nrunner.download_data()",
+        ),
+        _code_cell(
+            f"{prefix}_c7_eval",
+            f"""# === Cell 7: {cfg['env_label']} Planning Eval Suite ===
+EVAL_RESULTS = runner.run_eval_suite(
+    run_main=True,
+    run_every_step_replan=RUN_EVERY_STEP_REPLAN,
+    slider_multipliers=SLIDER_SWEEP,
+)
+MAIN_RES = EVAL_RESULTS[0] if EVAL_RESULTS else {{}}
+CKPT_PATH = MAIN_RES.get("ckpt_path")
+EVAL_OUT_DIR = MAIN_RES.get("eval_out_dir")""",
+        ),
+        _code_cell(
+            f"{prefix}_c8_xray_report",
+            """# === Cell 8: Offline Latent X-Ray & Detailed Eval/Compute Report ===
+XRAY_OUT = runner.run_xray(ckpt_path=CKPT_PATH, eval_out_dir=EVAL_OUT_DIR)
+EVAL_REPORT = runner.print_detailed_eval_report(eval_out_dir=EVAL_OUT_DIR, xray_path=XRAY_OUT)""",
+        ),
+        _code_cell(
+            f"{prefix}_c9_zip",
+            """# === Cell 9: Package Lean Artifact `.zip` to Google Drive & Timing Summary ===
 ZIP_PATH = runner.package_and_summarize(
     session_start_time=NOTEBOOK_START_TIME,
     session_start_str=NOTEBOOK_START_STR,
-    fraction_train_times=FRACTION_TRAIN_TIMES,
 )""",
         ),
     ]
@@ -516,10 +641,15 @@ def generate_all_notebooks(*, check: bool = False) -> list[Path]:
     targets: list[tuple[Path, nbf.NotebookNode]] = []
 
     for colab_cfg in COLAB_SPECS:
-        colab_nb = build_colab_notebook(colab_cfg)
-        nbf.validate(colab_nb)
+        train_nb = build_colab_train_notebook(colab_cfg)
+        nbf.validate(train_nb)
         targets.append(
-            (REPO_ROOT / "notebooks" / "colab" / colab_cfg["env"] / colab_cfg["filename"], colab_nb)
+            (REPO_ROOT / "notebooks" / "colab" / colab_cfg["env"] / colab_cfg["train_filename"], train_nb)
+        )
+        eval_nb = build_colab_eval_notebook(colab_cfg)
+        nbf.validate(eval_nb)
+        targets.append(
+            (REPO_ROOT / "notebooks" / "colab" / colab_cfg["env"] / colab_cfg["eval_filename"], eval_nb)
         )
 
     for test_cfg in KAGGLE_TEST_SPECS:
@@ -574,14 +704,14 @@ def generate_all_notebooks(*, check: bool = False) -> list[Path]:
                 obsolete_dir.rmdir()
         print(
             f"Generated {len(written)} consolidated notebooks "
-            "(2 Colab FourRoom/Push-T + 2 Kaggle Mini/E2E tests) "
+            "(4 Colab Train/Eval + 2 Kaggle Mini/E2E tests) "
             f"and removed {len(stale)} stale notebook(s)."
         )
     return [p for p, _ in targets]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate or verify all 4 consolidated NadiJEPA notebooks.")
+    parser = argparse.ArgumentParser(description="Generate or verify all 6 consolidated NadiJEPA notebooks.")
     parser.add_argument("--check", action="store_true", help="Exit non-zero if any notebook differs from generator output.")
     args = parser.parse_args()
     generate_all_notebooks(check=args.check)

@@ -118,7 +118,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert not (ROOT / "notebooks" / "kaggle" / "kaggle_fourroom_nadijepa.ipynb").exists()
     assert not (ROOT / "notebooks" / "kaggle" / "fourroom").exists()
 
-    # Zero drift & zero stale files across all 4 consolidated notebooks
+    # Zero drift & zero stale files across all 6 consolidated notebooks
     generate_all_notebooks(check=True)
 
     # Shared runner module operational guardrails
@@ -137,7 +137,7 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
     assert "loader.pin_memory=" in runner_src
     assert "zipfile.ZipFile" in runner_src
     assert "validate_resume_state" in runner_src
-    assert "fourroom_eval.ipynb" not in runner_src
+    assert "notebooks/kaggle/fourroom/" not in runner_src
 
     # 2 Kaggle end-to-end test notebooks ONLY (Stage 0 mini & fast E2E pipelines)
     expected_kaggle_test = {
@@ -198,27 +198,36 @@ def test_kaggle_notebook_schema_syntax_and_guardrails():
 
 def test_colab_notebook_schema_syntax_and_guardrails():
     assert not (ROOT / "notebooks" / "colab" / "colab_pusht_nadijepa.ipynb").exists()
+    assert not (ROOT / "notebooks" / "colab" / "fourroom" / "fourroom_nadijepa.ipynb").exists()
+    assert not (ROOT / "notebooks" / "colab" / "pusht" / "pusht_nadijepa.ipynb").exists()
 
-    actual_colab_files = sorted(str(p.relative_to(ROOT / "notebooks" / "colab")) for p in (ROOT / "notebooks" / "colab").rglob("*.ipynb"))
-    assert actual_colab_files == ["fourroom/fourroom_nadijepa.ipynb", "pusht/pusht_nadijepa.ipynb"]
-
-    expected_colab = [
-        ("fourroom", "fourroom_nadijepa.ipynb", "fourroom_full"),
-        ("pusht", "pusht_nadijepa.ipynb", "pusht_full"),
+    actual_colab_files = sorted(
+        str(p.relative_to(ROOT / "notebooks" / "colab"))
+        for p in (ROOT / "notebooks" / "colab").rglob("*.ipynb")
+    )
+    assert actual_colab_files == [
+        "fourroom/fourroom_eval.ipynb",
+        "fourroom/fourroom_train.ipynb",
+        "pusht/pusht_eval.ipynb",
+        "pusht/pusht_train.ipynb",
     ]
-    for colab_env, nb_name, exp_ds in expected_colab:
-        nb_path = ROOT / "notebooks" / "colab" / colab_env / nb_name
-        nb = nbformat.read(nb_path, as_version=4)
-        nbformat.validate(nb)
 
-        code_cells = [c for c in nb.cells if c.cell_type == "code"]
-        assert len(code_cells) == 11, f"{colab_env}/{nb_name}: expected 11 code cells"
+    expected_envs = [
+        ("fourroom", "fourroom_full"),
+        ("pusht", "pusht_full"),
+    ]
+    for colab_env, exp_ds in expected_envs:
+        # 1. Colab Train notebook (9 code cells, mode="train", no full eval/xray)
+        train_path = ROOT / "notebooks" / "colab" / colab_env / f"{colab_env}_train.ipynb"
+        train_nb = nbformat.read(train_path, as_version=4)
+        nbformat.validate(train_nb)
+        train_cells = [c for c in train_nb.cells if c.cell_type == "code"]
+        assert len(train_cells) == 9, f"{colab_env}_train: expected 9 code cells"
+        train_src = "\n".join(c.source for c in train_cells)
+        for idx, cell in enumerate(train_cells):
+            ast.parse(cell.source, filename=f"colab_{colab_env}_train_cell_{idx}")
 
-        full_source = "\n".join(c.source for c in code_cells)
-        for idx, cell in enumerate(code_cells):
-            ast.parse(cell.source, filename=f"colab_{colab_env}_cell_{idx}")
-
-        c1 = code_cells[0].source
+        tc1 = train_cells[0].source
         for expected in (
             "NOTEBOOK_START_TIME",
             "NOTEBOOK_START_STR",
@@ -227,48 +236,292 @@ def test_colab_notebook_schema_syntax_and_guardrails():
             "from google.colab import drive",
             "drive.mount('/content/drive', force_remount=False)",
         ):
-            assert expected in c1, f"Missing startup check in Colab {colab_env} Cell 1: {expected}"
+            assert expected in tc1, f"Missing startup check in Colab {colab_env}_train Cell 1: {expected}"
 
-        c2 = code_cells[1].source
-        assert "def " not in c2
+        tc2 = train_cells[1].source
+        assert "def " not in tc2
         for expected in (
             'ARM = "6_nadijepa_l2"',
             "1b_varclip_s3_l2",
             f'DATASET_MODE = "{exp_ds}"',
             'MAX_EPOCHS = "auto"',
             'CLIP_START_STRIDE = "auto"',
-            "TRAIN_FROM_SCRATCH = False",
-            "SKIP_TRAINING = False",
-            "EVAL_NUM_TASKS = 50",
-            "THRESHOLD_MULTIPLIER = 1.0",
-            "EXTRA_EVAL_OVERRIDES = ()",
-            'EVAL_TAG_SUFFIX = ""',
+            'RESUME_MODE = "fresh"',
+            "SESSION_XRAY_EPISODES = 16",
+            "SESSION_EVAL_TASKS = 2",
             'PRECISION = "auto"',
             'NUM_WORKERS = "auto"',
             'DRIVE_OUTPUT_SUBDIR = "Document/research/nadiJEPA"',
         ):
-            assert expected in c2, f"Missing expected config knob in Colab {colab_env} Cell 2: {expected}"
+            assert expected in tc2, f"Missing expected config knob in Colab {colab_env}_train Cell 2: {expected}"
         for clutter in ("RUN_SMOKE_TEST", "SMOKE_DATASET_MODE", "SMOKE_TRAIN_BATCHES", "LIMIT_TRAIN_BATCHES", "dl_script"):
-            assert clutter not in full_source
-
-        assert "Document/research/nadiJEPA" in full_source
-        assert "foveaJEPA" not in full_source
+            assert clutter not in train_src
+        assert "Document/research/nadiJEPA" in train_src
+        assert "foveaJEPA" not in train_src
         for forbidden in ("HF_TOKEN", "UserSecretsClient", "userdata", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
-            assert forbidden not in full_source
-        assert re.search(r"hf_[A-Za-z0-9]{20,}", full_source) is None
+            assert forbidden not in train_src
+        assert re.search(r"hf_[A-Za-z0-9]{20,}", train_src) is None
 
-        assert "ExperimentRunner" in full_source
-        assert "arm=ARM" in full_source and f'env="{colab_env}"' in full_source
-        assert "extra_eval_overrides=EXTRA_EVAL_OVERRIDES" in full_source
-        assert "runner.setup_env()" in code_cells[2].source
-        assert "runner.validate_resume_state()" in code_cells[3].source
-        assert "runner.run_preflight_tests()" in code_cells[4].source
-        assert "runner.download_data()" in code_cells[5].source
-        assert "runner.train(" in code_cells[6].source
-        assert "runner.run_session_diagnostics()" in code_cells[7].source
-        assert "runner.run_eval()" in code_cells[8].source
-        assert "runner.run_xray(" in code_cells[9].source
-        assert "runner.package_and_summarize(" in code_cells[10].source
+        assert "ExperimentRunner" in train_src
+        assert 'mode="train"' in train_src and "arm=ARM" in train_src and f'env="{colab_env}"' in train_src
+        assert "runner.setup_env()" in train_cells[2].source
+        assert "runner.validate_resume_state()" in train_cells[3].source
+        assert "runner.run_preflight_tests()" in train_cells[4].source
+        assert "runner.download_data()" in train_cells[5].source
+        assert "runner.train(" in train_cells[6].source
+        assert "runner.run_session_diagnostics()" in train_cells[7].source
+        assert "runner.summarize_train_session(" in train_cells[8].source
+        assert "runner.run_eval(" not in train_src
+        assert "runner.run_xray(" not in train_src
+
+        # 2. Colab Eval notebook (9 code cells, mode="eval", detailed compute/X-Ray report, no training)
+        eval_path = ROOT / "notebooks" / "colab" / colab_env / f"{colab_env}_eval.ipynb"
+        eval_nb = nbformat.read(eval_path, as_version=4)
+        nbformat.validate(eval_nb)
+        eval_cells = [c for c in eval_nb.cells if c.cell_type == "code"]
+        assert len(eval_cells) == 9, f"{colab_env}_eval: expected 9 code cells"
+        eval_src = "\n".join(c.source for c in eval_cells)
+        for idx, cell in enumerate(eval_cells):
+            ast.parse(cell.source, filename=f"colab_{colab_env}_eval_cell_{idx}")
+
+        ec1 = eval_cells[0].source
+        for expected in (
+            "NOTEBOOK_START_TIME",
+            "NOTEBOOK_START_STR",
+            "torch.cuda.get_device_name(0)",
+            "from google.colab import drive",
+            "drive.mount('/content/drive', force_remount=False)",
+        ):
+            assert expected in ec1, f"Missing startup check in Colab {colab_env}_eval Cell 1: {expected}"
+
+        ec2 = eval_cells[1].source
+        assert "def " not in ec2
+        for expected in (
+            'ARM = "6_nadijepa_l2"',
+            "1b_varclip_s3_l2",
+            f'DATASET_MODE = "{exp_ds}"',
+            "EVAL_NUM_TASKS = 50",
+            "PROBE_MAX_EPISODES = 40",
+            "THRESHOLD_MULTIPLIER = 1.0",
+            "EXTRA_EVAL_OVERRIDES = ()",
+            'EVAL_TAG_SUFFIX = ""',
+            "RUN_EVERY_STEP_REPLAN = False",
+            "SLIDER_SWEEP = ()",
+            'DRIVE_OUTPUT_SUBDIR = "Document/research/nadiJEPA"',
+        ):
+            assert expected in ec2, f"Missing expected config knob in Colab {colab_env}_eval Cell 2: {expected}"
+        for clutter in ("RUN_SMOKE_TEST", "SMOKE_DATASET_MODE", "SMOKE_TRAIN_BATCHES", "LIMIT_TRAIN_BATCHES", "dl_script"):
+            assert clutter not in eval_src
+        for forbidden in ("HF_TOKEN", "UserSecretsClient", "userdata", "UPLOAD_TO_HF", "HF_CKPT_REPO", "HfApi"):
+            assert forbidden not in eval_src
+        assert re.search(r"hf_[A-Za-z0-9]{20,}", eval_src) is None
+
+        assert "ExperimentRunner" in eval_src
+        assert 'mode="eval"' in eval_src and "arm=ARM" in eval_src and f'env="{colab_env}"' in eval_src
+        assert "extra_eval_overrides=EXTRA_EVAL_OVERRIDES" in eval_src
+        assert "runner.setup_env()" in eval_cells[2].source
+        assert "runner.validate_resume_state()" in eval_cells[3].source
+        assert "runner.run_preflight_tests()" in eval_cells[4].source
+        assert "runner.download_data()" in eval_cells[5].source
+        assert "runner.run_eval_suite(" in eval_cells[6].source
+        assert "runner.run_xray(" in eval_cells[7].source
+        assert "runner.print_detailed_eval_report(" in eval_cells[7].source
+        assert "runner.package_and_summarize(" in eval_cells[8].source
+        assert "runner.train(" not in eval_src
+
+
+def test_detailed_eval_report_and_planning_compute_summary(tmp_path: Path, capsys):
+    from scripts.notebook_runner import (
+        ExperimentRunner,
+        format_detailed_eval_report,
+        summarize_planning_compute,
+    )
+
+    eval_dir = tmp_path / "planning_eval_n4"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "metrics.yaml").write_text(
+        "\n".join(
+            [
+                "success_rate: 75.0",
+                "steps_to_success_success_only: 142.5",
+                "evaluation_time: 120.0",
+                "threshold_multiplier: 1.0",
+                "episode_successes:",
+                "- true",
+                "- false",
+                "- true",
+                "- true",
+                "eval_taus:",
+                "  level2: 0.0952",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    solve_records = [
+        {
+            "level": 1,
+            "horizon": 4,
+            "n_iters": [20],
+            "hit_max_iters": [0],
+            "estimated_tflops": 2.0,
+            "wall_clock": 1.5,
+        },
+        {
+            "level": 1,
+            "horizon": 5,
+            "n_iters": [30],
+            "hit_max_iters": [1],
+            "estimated_tflops": 2.0,
+            "wall_clock": 1.5,
+        },
+        {
+            "level": 2,
+            "horizon": 8,
+            "n_iters": [25],
+            "hit_max_iters": [0],
+            "estimated_tflops": 6.0,
+            "wall_clock": 3.0,
+            "wake_reason": "init",
+        },
+        {
+            "level": 2,
+            "horizon": 7,
+            "n_iters": [35],
+            "hit_max_iters": [0],
+            "estimated_tflops": 6.0,
+            "wall_clock": 3.0,
+            "wake_reason": "router",
+        },
+        {
+            "level": 2,
+            "horizon": 6,
+            "n_iters": [40],
+            "hit_max_iters": [1],
+            "estimated_tflops": 6.0,
+            "wall_clock": 3.0,
+            "wake_reason": "sched",
+        },
+    ]
+    (eval_dir / "planning_compute.json").write_text(json.dumps(solve_records), encoding="utf-8")
+
+    compute = summarize_planning_compute(eval_dir)
+    assert compute["num_episodes"] == 4
+    assert compute["total_tflops"] == pytest.approx(22.0)
+    assert compute["tflops_per_ep"] == pytest.approx(5.5)
+    assert compute["levels"][1]["total_calls"] == 2
+    assert compute["levels"][1]["calls_per_ep"] == pytest.approx(0.5)
+    assert compute["levels"][1]["mean_horizon"] == pytest.approx(4.5)
+    assert compute["levels"][2]["total_calls"] == 3
+    assert compute["levels"][2]["wakeup_rate"] == pytest.approx(1.5)
+    assert compute["levels"][2]["tflops_per_ep"] == pytest.approx(4.5)
+    assert compute["levels"][2]["router_participating_frac"] == pytest.approx(0.5)
+
+    xray_path = tmp_path / "probe_xray_n4.json"
+    xray_payload = {
+        "open_loop_rollout": {"mean_nmse": 0.105},
+        "goal_monotonicity": {
+            "level1": {"spearman_rho": 0.93, "pearson_r": 0.89},
+            "level2": {"spearman_rho": 0.90, "pearson_r": 0.85},
+        },
+        "gd_landscape_audit": {
+            "cost_gt_mean": 0.08,
+            "gd_final_mean": 0.05,
+            "init_grad_norm_mean": 0.25,
+            "gt_planned_cosine_mean": 0.72,
+            "hit_max_iters_fraction": 0.05,
+        },
+        "ridge_probes": {
+            "level1": {
+                "pre_proj": {"xy": {"r2": 0.96}, "distractor0_xy": {"r2": 0.88}},
+                "post_proj": {"xy": {"r2": 0.92}, "distractor0_xy": {"r2": 0.14}},
+            },
+            "level2": {"post_proj": {"xy": {"r2": 0.89}, "distractor0_xy": {"r2": -1.2}}},
+        },
+        "nadijepa_boundaries": {
+            "enabled": True,
+            "levels": {
+                "level2": {
+                    "tau": 0.11,
+                    "mean_boundary_rate": 0.33,
+                    "mean_chunk_dt": 3.01,
+                    "dt1_fraction": 0.0,
+                    "dt_2_to_5_fraction": 0.88,
+                    "dt_ge_10_fraction": 0.03,
+                }
+            },
+            "motion_alignment": {
+                "moving_boundary_rate": 0.35,
+                "pause_boundary_rate": 0.10,
+                "turn_boundary_rate": 0.45,
+                "straight_boundary_rate": 0.25,
+                "turn_over_straight_ratio": 1.80,
+                "turn_frames": 100,
+                "straight_frames": 200,
+                "speed_score_spearman": 0.41,
+                "moving_chunks": {"mean_dt": 2.95, "dt1_fraction": 0.0},
+                "pause_chunks": {"mean_dt": 5.50},
+            },
+            "distractor_teleport_immunity": {
+                "teleport_boundary_rate": 0.28,
+                "non_teleport_boundary_rate": 0.24,
+            },
+        },
+    }
+    xray_path.write_text(json.dumps(xray_payload), encoding="utf-8")
+
+    report = format_detailed_eval_report(eval_dir, xray_path)
+    assert "75.0% (3/4 solved)" in report
+    assert "5.50 TFLOPs/ep" in report
+    assert "router-driven(post-init)=50.0%" in report
+    assert "Open-Loop NMSE" in report and "0.1050" in report
+    assert "Linear Ridge Probes (R^2):" in report
+    assert "TURN/STR=1.80x" in report
+    assert "[OK" in report
+
+    # Verify ExperimentRunner.print_detailed_eval_report saves report file and mode='eval' sets skip_training
+    r_eval = ExperimentRunner(
+        platform="colab",
+        mode="eval",
+        env="fourroom",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        eval_num_tasks=4,
+        work_root=tmp_path / "cw",
+        project_out_dir=tmp_path / "cd",
+    )
+    assert r_eval.skip_training is True
+    r_eval.print_detailed_eval_report(eval_out_dir=eval_dir, xray_path=xray_path)
+    assert (r_eval.run_dir / "eval_report_n4.txt").is_file()
+
+    # Verify Colab train summarize_train_session emits Colab-specific Drive & *_eval.ipynb messages
+    r_train = ExperimentRunner(
+        platform="colab",
+        mode="train",
+        env="pusht",
+        arm="6_nadijepa_l2",
+        repo_dir=ROOT,
+        work_root=tmp_path / "cw2",
+        project_out_dir=tmp_path / "cd2",
+    )
+    r_train.run_dir.mkdir(parents=True, exist_ok=True)
+    (r_train.run_dir / "train_status.json").write_text(
+        json.dumps({"status": "paused", "reason": "max_session_epochs", "epoch": 2, "max_epochs": 9, "global_step": 100}),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    r_train.summarize_train_session(session_start_time=0.0, session_start_str="2026-12-14 00:00:00")
+    out_paused = capsys.readouterr().out
+    assert "Google Drive" in out_paused and "Kaggle" not in out_paused
+
+    (r_train.run_dir / "train_status.json").write_text(
+        json.dumps({"status": "completed", "reason": "finished", "epoch": 9, "max_epochs": 9, "global_step": 900}),
+        encoding="utf-8",
+    )
+    (r_train.run_dir / "pushtfull_6_nadijepa_l2_object.ckpt").write_bytes(b"ckpt")
+    r_train.summarize_train_session(session_start_time=0.0, session_start_str="2026-12-14 00:00:00")
+    out_done = capsys.readouterr().out
+    assert "notebooks/colab/pusht/pusht_eval.ipynb" in out_done
 
 
 def test_experiment_runner_paths_step_limits_and_commands(tmp_path: Path):
